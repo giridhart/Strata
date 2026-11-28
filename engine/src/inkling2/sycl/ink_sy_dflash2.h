@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <string>
@@ -55,8 +56,8 @@ constexpr int   kV       = 200058;
 
 inline bool df2_file_exists(const std::string& p) {
     if (p.empty()) return false;
-    std::ifstream f(p, std::ios::binary);
-    return f.good();
+    std::error_code ec;
+    return std::filesystem::is_regular_file(p, ec) && !ec;
 }
 
 // DFlash 2 on SYCL loads by itself (a dflash2.safetensors beside the model, no switch) only when this is true. It is false for 0.2.23: the port is proven on one hybrid Arc card
@@ -465,14 +466,17 @@ inline void k_df2_select7_sg16(
             sycl::group_barrier(grp);
 
             for (int d = 0; d < 7; ++d) {
-                const int32_t prev = sh_prev[0];
+                const int32_t prev_raw = sh_prev[0];
+                const int32_t prev = (prev_raw >= 0 && prev_raw < df2_cfg::kV) ? prev_raw : 0;
                 const float pg = bf16_to_f32(pred_cb_bf16[(size_t)prev * df2_cfg::kRank + k])
                                * g_proj[(size_t)d * df2_cfg::kRank + k];
                 for (int c = 0; c < df2_cfg::kTopK; ++c) {
-                    const int32_t cid = top_idx[(size_t)d * df2_cfg::kTopK + c];
-                    const float prod = pg * bf16_to_f32(succ_cb_bf16[(size_t)cid * df2_cfg::kRank + k]);
+                    const int32_t cid_raw = top_idx[(size_t)d * df2_cfg::kTopK + c];
+                    const bool valid_cid = (cid_raw >= 0 && cid_raw < df2_cfg::kV);
+                    const int32_t cid = valid_cid ? cid_raw : 0;
+                    const float prod = valid_cid ? (pg * bf16_to_f32(succ_cb_bf16[(size_t)cid * df2_cfg::kRank + k])) : 0.0f;
                     const float dot = wg_sum16(it, prod, sh_red);
-                    if (k == 0) sh_sc[c] = top_val[(size_t)d * df2_cfg::kTopK + c] + dot;
+                    if (k == 0) sh_sc[c] = valid_cid ? (top_val[(size_t)d * df2_cfg::kTopK + c] + dot) : -1e38f;
                     sycl::group_barrier(grp);
                 }
                 if (k == 0) {

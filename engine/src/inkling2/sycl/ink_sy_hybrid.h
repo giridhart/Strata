@@ -588,7 +588,9 @@ struct InkSyHybridEngine {
     }
 
     // Schedule async promotion of a hot cold expert on Q_copy() (3x-loop Pass 0 gets immediate boost!)
-    void maybe_schedule_promote(int gid, bool is_loop_pass0) {
+    // pinned_vram_gids: active-layer VRAM experts that must NOT be evicted before GPU launch.
+    void maybe_schedule_promote(int gid, bool is_loop_pass0,
+                                const int* pinned_vram_uexp = nullptr, int n_pinned_uexp = 0, int layer_gid_base = 0) {
         static const bool is_opencl = (dev_caps().platform.find("OpenCL") != std::string::npos);
         if (is_opencl) return;
         if (!active || n_cache_slots <= 0 || mod->h_ed[gid].in_vram != 0) return;
@@ -601,6 +603,13 @@ struct InkSyHybridEngine {
             if (slot_inflight[s]) continue;
             const int og = gid_of_slot[s];
             if (og < 0) { victim = s; best_freq = -1.0f; break; }
+            bool in_use_now = false;
+            if (pinned_vram_uexp && n_pinned_uexp > 0) {
+                for (int u = 0; u < n_pinned_uexp; ++u) {
+                    if (layer_gid_base + pinned_vram_uexp[u] == og) { in_use_now = true; break; }
+                }
+            }
+            if (in_use_now) continue;
             if (use_freq[og] < best_freq) { best_freq = use_freq[og]; victim = s; }
         }
         if (victim < 0) return;
@@ -724,7 +733,8 @@ struct InkSyHybridEngine {
                 }
                 // Schedule predictive async promotions for hot/3x-loop misses on Q_copy() in parallel!
                 for (int cg = 0; cg < n_cpu_g; ++cg) {
-                    maybe_schedule_promote(cur_groups[cg].gid, is_loop_pass0);
+                    maybe_schedule_promote(cur_groups[cg].gid, is_loop_pass0,
+                                           acfg.active ? bell->vram_uexp : h_uexp, n_vram_u, ip * E);
                 }
             }
 

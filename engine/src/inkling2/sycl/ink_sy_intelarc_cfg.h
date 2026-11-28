@@ -79,10 +79,53 @@ inline int env_tristate_arc(const char* name) noexcept {
     return -1;
 }
 
+// Pre-device-init Xe2 IGC workaround + persistent SPIR-V cache (ported from Qwen device.cpp).
+// Runs in a static constructor before SYCL enumerates devices / loads libigc.
+inline void ink_pre_init_sycl_env() noexcept {
+#if defined(__linux__)
+    if (!std::getenv("SYCL_CACHE_PERSISTENT")) {
+        setenv("SYCL_CACHE_PERSISTENT", "1", 0);
+    }
+    if (!std::getenv("IGC_EnableGEPSimplification")) {
+        // Detect Intel Xe2 (Battlemage 0xE2xx, Lunar Lake 0x64xx) via sysfs PCI IDs
+        // without opening SYCL or loading Level Zero / libigc.
+        bool is_xe2 = false;
+        for (int card = 0; card < 8 && !is_xe2; ++card) {
+            char vpath[64], dpath[64];
+            std::snprintf(vpath, sizeof(vpath), "/sys/class/drm/card%d/device/vendor", card);
+            std::snprintf(dpath, sizeof(dpath), "/sys/class/drm/card%d/device/device", card);
+            FILE* fv = std::fopen(vpath, "r");
+            FILE* fd = std::fopen(dpath, "r");
+            unsigned int ven = 0, dev = 0;
+            if (fv && fd && std::fscanf(fv, "%x", &ven) == 1 && std::fscanf(fd, "%x", &dev) == 1) {
+                if (ven == 0x8086u && ((dev & 0xFF00u) == 0xE200u || (dev & 0xFF00u) == 0x6400u)) {
+                    is_xe2 = true;
+                }
+            }
+            if (fv) std::fclose(fv);
+            if (fd) std::fclose(fd);
+        }
+        if (is_xe2) {
+            setenv("IGC_EnableGEPSimplification", "0", 0);
+        }
+    }
+#endif
+}
+
+struct InkPreInitSyclEnvGuard {
+    InkPreInitSyclEnvGuard() noexcept { ink_pre_init_sycl_env(); }
+};
+inline const InkPreInitSyclEnvGuard g_ink_pre_init_sycl_env{};
+
 inline int intelarc_graph_cap_env(int default_cap = 16) noexcept {
     const char* e = std::getenv("STRATA_INK_SYCL_GRAPH_CAP");
     if (!e || !e[0]) return default_cap;
-    return std::atoi(e);
+    if (e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' || e[0] == 'F' ||
+        e[0] == 'o' || e[0] == 'O') {
+        return -1;  // explicitly disabled (never unbounded!)
+    }
+    const int v = std::atoi(e);
+    return (v <= 0) ? -1 : v;
 }
 
 inline bool intelarc_env_requested() noexcept {
@@ -194,6 +237,7 @@ inline IntelArcCfg probe_intelarc_card(const sycl::device& dev, int ordinal) {
                          "[ink_sycl] STRATA_INK_INTELARC=1 refused on ordinal %d (%s, vendor=%s): not a supported Intel Arc Battlemage/Alchemist/Core Ultra GPU; using default path\n",
                          ordinal, cfg.dev_name.c_str(), dev.get_info<sycl::info::device::vendor>().c_str());
         }
+        apply_granular_sycl_overrides(cfg);
         return cfg;
     }
 

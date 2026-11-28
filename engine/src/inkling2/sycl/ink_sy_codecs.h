@@ -29,24 +29,65 @@ namespace ink_sycl {
 
 // Opt-in Xe2 / Arc B580 kernel optimization flags (all OFF by default so default path stays byte-identical)
 inline bool ink_sycl_moe_vec_enabled() noexcept {
-    const char* e = std::getenv("STRATA_INK_SYCL_MOE_VEC");
-    return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T');
+    static const bool enabled = []() {
+        const char* e = std::getenv("STRATA_INK_SYCL_MOE_VEC");
+        return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T');
+    }();
+    return enabled;
 }
 
 inline int ink_sycl_kreg_mode() noexcept {
-    const char* e = std::getenv("STRATA_INK_SYCL_KREG");
-    if (!e || !e[0]) return 1;
-    const int v = std::atoi(e);
-    if (v == 2 || v == 4) return v;
-    return 1;
+    static const int mode = []() {
+        const char* e = std::getenv("STRATA_INK_SYCL_KREG");
+        if (!e || !e[0]) return 1;
+        const int v = std::atoi(e);
+        if (v == 2 || v == 4) return v;
+        return 1;
+    }();
+    return mode;
 }
 
 // -1 = unset (compiler default), 0 = force 128 GRF, 1 = force 256 GRF
 inline int ink_sycl_256grf_mode() noexcept {
-    const char* e = std::getenv("STRATA_INK_SYCL_256GRF");
-    if (!e || !e[0]) return -1;
-    return (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T') ? 1 : 0;
+    static const int mode = []() {
+        const char* e = std::getenv("STRATA_INK_SYCL_256GRF");
+        if (!e || !e[0]) return -1;
+        return (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T') ? 1 : 0;
+    }();
+    return mode;
 }
+
+// Opt-in L3 streaming cache hint for weight loads (ported from Qwen bf16_gemv.cpp / native_mmvq.cpp).
+// Keeps single-use decode weights from evicting reusable activations & KV from Xe2 L3 cache.
+inline bool ink_sycl_stream_l3_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("STRATA_INK_SYCL_STREAM_L3");
+        return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T');
+    }();
+    return enabled;
+}
+
+#if defined(SYCL_EXT_INTEL_CACHE_CONTROLS) && defined(SYCL_EXT_ONEAPI_ANNOTATED_PTR)
+template <bool STREAM_L3, typename T>
+inline T ink_ld_weight(const T* ptr) {
+    if constexpr (STREAM_L3) {
+        namespace ext_oneapi = sycl::ext::oneapi::experimental;
+        namespace ext_intel = sycl::ext::intel::experimental;
+        ext_oneapi::annotated_ptr<const T, decltype(ext_oneapi::properties{
+            ext_intel::read_hint<ext_intel::cache_control<ext_intel::cache_mode::streaming, ext_intel::cache_level::L3>>
+        })> ap(ptr);
+        return *ap;
+    } else {
+        return *ptr;
+    }
+}
+#else
+template <bool STREAM_L3, typename T>
+inline T ink_ld_weight(const T* ptr) {
+    (void)STREAM_L3;
+    return *ptr;
+}
+#endif
 
 #if INK_SY_HAS_GRF_PROP
 template <unsigned int Grf, int Dims, typename KernelFn>
@@ -191,41 +232,7 @@ inline uint8_t sy_iq3_xxs_sign(uint32_t i) {
 }
 
 inline uint32_t sy_iq3_xxs_grid(uint32_t i) {
-    constexpr uint32_t kGrid[256] = {
-        0x00000000u, 0x00000002u, 0x00000200u, 0x00000202u, 0x00020000u, 0x00020002u, 0x00020200u, 0x00020202u,
-        0x02000000u, 0x02000002u, 0x02000200u, 0x02000202u, 0x02020000u, 0x02020002u, 0x02020200u, 0x02020202u,
-        0x00000004u, 0x00000204u, 0x00020004u, 0x00020204u, 0x02000004u, 0x02000204u, 0x02020004u, 0x02020204u,
-        0x00000400u, 0x00000402u, 0x00000404u, 0x00020400u, 0x00020402u, 0x00020404u, 0x02000400u, 0x02000402u,
-        0x02000404u, 0x02020400u, 0x02020402u, 0x02020404u, 0x00040000u, 0x00040002u, 0x00040004u, 0x00040200u,
-        0x00040202u, 0x00040204u, 0x00040400u, 0x00040402u, 0x00040404u, 0x02040000u, 0x02040002u, 0x02040004u,
-        0x02040200u, 0x02040202u, 0x02040204u, 0x02040400u, 0x02040402u, 0x02040404u, 0x04000000u, 0x04000002u,
-        0x04000004u, 0x04000200u, 0x04000202u, 0x04000204u, 0x04000400u, 0x04000402u, 0x04000404u, 0x04020000u,
-        0x04020002u, 0x04020004u, 0x04020200u, 0x04020202u, 0x04020204u, 0x04020400u, 0x04020402u, 0x04020404u,
-        0x04040000u, 0x04040002u, 0x04040004u, 0x04040200u, 0x04040202u, 0x04040204u, 0x04040400u, 0x04040402u,
-        0x04040404u, 0x00000006u, 0x00000206u, 0x00000406u, 0x00020006u, 0x00020206u, 0x00020406u, 0x00040006u,
-        0x00040206u, 0x00040406u, 0x02000006u, 0x02000206u, 0x02000406u, 0x02020006u, 0x02020206u, 0x02020406u,
-        0x02040006u, 0x02040206u, 0x02040406u, 0x04000006u, 0x04000206u, 0x04000406u, 0x04020006u, 0x04020206u,
-        0x04020406u, 0x04040006u, 0x04040206u, 0x04040406u, 0x00000600u, 0x00000602u, 0x00000604u, 0x00000606u,
-        0x00020600u, 0x00020602u, 0x00020604u, 0x00020606u, 0x00040600u, 0x00040602u, 0x00040604u, 0x00040606u,
-        0x02000600u, 0x02000602u, 0x02000604u, 0x02000606u, 0x02020600u, 0x02020602u, 0x02020604u, 0x02020606u,
-        0x02040600u, 0x02040602u, 0x02040604u, 0x02040606u, 0x04000600u, 0x04000602u, 0x04000604u, 0x04000606u,
-        0x04020600u, 0x04020602u, 0x04020604u, 0x04020606u, 0x04040600u, 0x04040602u, 0x04040604u, 0x04040606u,
-        0x00060000u, 0x00060002u, 0x00060004u, 0x00060006u, 0x00060200u, 0x00060202u, 0x00060204u, 0x00060206u,
-        0x00060400u, 0x00060402u, 0x00060404u, 0x00060406u, 0x00060600u, 0x00060602u, 0x00060604u, 0x00060606u,
-        0x02060000u, 0x02060002u, 0x02060004u, 0x02060006u, 0x02060200u, 0x02060202u, 0x02060204u, 0x02060206u,
-        0x02060400u, 0x02060402u, 0x02060404u, 0x02060406u, 0x02060600u, 0x02060602u, 0x02060604u, 0x02060606u,
-        0x04060000u, 0x04060002u, 0x04060004u, 0x04060006u, 0x04060200u, 0x04060202u, 0x04060204u, 0x04060206u,
-        0x04060400u, 0x04060402u, 0x04060404u, 0x04060406u, 0x04060600u, 0x04060602u, 0x04060604u, 0x04060606u,
-        0x06000000u, 0x06000002u, 0x06000004u, 0x06000006u, 0x06000200u, 0x06000202u, 0x06000204u, 0x06000206u,
-        0x06000400u, 0x06000402u, 0x06000404u, 0x06000406u, 0x06000600u, 0x06000602u, 0x06000604u, 0x06000606u,
-        0x06020000u, 0x06020002u, 0x06020004u, 0x06020006u, 0x06020200u, 0x06020202u, 0x06020204u, 0x06020206u,
-        0x06020400u, 0x06020402u, 0x06020404u, 0x06020406u, 0x06020600u, 0x06020602u, 0x06020604u, 0x06020606u,
-        0x06040000u, 0x06040002u, 0x06040004u, 0x06040006u, 0x06040200u, 0x06040202u, 0x06040204u, 0x06040206u,
-        0x06040400u, 0x06040402u, 0x06040404u, 0x06040406u, 0x06040600u, 0x06040602u, 0x06040604u, 0x06040606u,
-        0x06060000u, 0x06060002u, 0x06060004u, 0x06060006u, 0x06060200u, 0x06060202u, 0x06060204u, 0x06060206u,
-        0x06060400u, 0x06060402u, 0x06060404u, 0x06060406u, 0x06060600u, 0x06060602u, 0x06060604u, 0x06060606u
-    };
-    return kGrid[i & 255u];
+    return iq_host_tables::kInkIq3XxsGrid[i & 255u];
 }
 
 inline int sy_gguf_q3k_scale(const uint8_t* sc, int is) {
@@ -331,8 +338,8 @@ inline void sy_gguf_decode_8(uint32_t t, const uint8_t* row, int col, float ext_
         const uint32_t gi = sy_ld32(q);
         const uint32_t sw = sy_ld32(q + 4);
         const float dl = d * (0.5f + (float)(sw >> 28)) * 0.25f;
-        const uint8_t sg = iq_grids->ksigns_iq2[(sw >> (7 * l4)) & 127u];
-        const uint64_t g = iq_grids->iq2xxs_grid[(gi >> (8 * l4)) & 0xFFu];
+        const uint8_t sg = iq_grids ? iq_grids->ksigns_iq2[(sw >> (7 * l4)) & 127u] : 0u;
+        const uint64_t g = iq_grids ? iq_grids->iq2xxs_grid[(gi >> (8 * l4)) & 0xFFu] : 0ull;
         for (int i = 0; i < 8; ++i) {
             const float v = (float)((g >> (i * 8)) & 0xFFu) * dl;
             out[i] = (sg & (1u << i)) ? -v : v;
@@ -344,8 +351,8 @@ inline void sy_gguf_decode_8(uint32_t t, const uint8_t* row, int col, float ext_
         const uint16_t qv = ld16(b + 2 + sub * 8 + l4 * 2);
         const uint8_t sc = b[66 + sub];
         const float dl = d * (0.5f + (float)((sc >> (4 * (l4 >> 1))) & 0xFu)) * 0.25f;
-        const uint8_t sg = iq_grids->ksigns_iq2[qv >> 9];
-        const uint64_t g = iq_grids->iq2xs_grid[qv & 511u];
+        const uint8_t sg = iq_grids ? iq_grids->ksigns_iq2[qv >> 9] : 0u;
+        const uint64_t g = iq_grids ? iq_grids->iq2xs_grid[qv & 511u] : 0ull;
         for (int i = 0; i < 8; ++i) {
             const float v = (float)((g >> (i * 8)) & 0xFFu) * dl;
             out[i] = (sg & (1u << i)) ? -v : v;
@@ -359,7 +366,7 @@ inline void sy_gguf_decode_8(uint32_t t, const uint8_t* row, int col, float ext_
         const uint32_t gi = (uint32_t)b[2 + sub * 4 + l4] | (((uint32_t)qh << (8 - 2 * l4)) & 0x300u);
         const uint8_t sg = b[34 + sub * 4 + l4];  // raw 8-bit sign mask
         const float dl = d * (0.5f + (float)((sc >> (4 * (l4 >> 1))) & 0xFu)) * 0.25f;
-        const uint64_t g = iq_grids->iq2s_grid[gi];
+        const uint64_t g = iq_grids ? iq_grids->iq2s_grid[gi] : 0ull;
         for (int i = 0; i < 8; ++i) {
             const float v = (float)((g >> (i * 8)) & 0xFFu) * dl;
             out[i] = (sg & (1u << i)) ? -v : v;
@@ -375,8 +382,8 @@ inline void sy_gguf_decode_8(uint32_t t, const uint8_t* row, int col, float ext_
         const uint8_t sg = b[74 + sub * 4 + l4];  // raw 8-bit sign mask
         const uint8_t scb = b[106 + (sub >> 1)];
         const float dl = d * (float)(1 + 2 * (int)((scb >> (4 * (sub & 1))) & 0xFu));
-        const uint32_t w0 = iq_grids->iq3s_grid[i1];
-        const uint32_t w1 = iq_grids->iq3s_grid[i2];
+        const uint32_t w0 = iq_grids ? iq_grids->iq3s_grid[i1] : 0u;
+        const uint32_t w1 = iq_grids ? iq_grids->iq3s_grid[i2] : 0u;
         for (int i = 0; i < 4; ++i) {
             const float v0 = (float)((w0 >> (i * 8)) & 0xFFu) * dl;
             const float v1 = (float)((w1 >> (i * 8)) & 0xFFu) * dl;
@@ -391,7 +398,7 @@ inline void sy_gguf_decode_8(uint32_t t, const uint8_t* row, int col, float ext_
         const float dl = d * (float)(2 * (int)((qh >> 12) & 7u) + 1);
         const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
         const uint32_t gi = (uint32_t)b[2 + sub * 4 + l4] | (((uint32_t)(qh >> (3 * l4)) & 7u) << 8);
-        const uint64_t g = iq_grids->iq1s_grid[gi];
+        const uint64_t g = iq_grids ? iq_grids->iq1s_grid[gi] : 0ull;
         for (int i = 0; i < 8; ++i) {
             const int8_t qv = (int8_t)((g >> (i * 8)) & 0xFFu);
             out[i] = dl * ((float)qv + delta);
@@ -467,6 +474,7 @@ inline void sy_gguf_decode_8(uint32_t t, const uint8_t* row, int col, float ext_
 
 // BF16 SG16 GEMV (16 SGs = 256 threads/WG -> 16 rows/WG)
 inline void k_linear_bf16_sg16(const uint16_t* W, int N, int K, const float* X, float* Y, int M) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     Q().parallel_for(NR((N + 15) / 16, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
         const int sg = (int)it.get_local_id(0) >> 4;
         const int lane = (int)it.get_local_id(0) & 15;
@@ -477,11 +485,18 @@ inline void k_linear_bf16_sg16(const uint16_t* W, int N, int K, const float* X, 
             const int mm = sycl::min(4, M - m0);
             float a[4] = {0, 0, 0, 0};
             for (int k = lane * 4; k < K; k += 64) {
-                const float w0 = bf16_to_f32(wp[k + 0]), w1 = bf16_to_f32(wp[k + 1]);
-                const float w2 = bf16_to_f32(wp[k + 2]), w3 = bf16_to_f32(wp[k + 3]);
-                for (int i = 0; i < mm; ++i) {
-                    const float* xp = X + (size_t)(m0 + i) * K + k;
-                    a[i] += w0 * xp[0] + w1 * xp[1] + w2 * xp[2] + w3 * xp[3];
+                if (k + 4 <= K) {
+                    const float w0 = bf16_to_f32(wp[k + 0]), w1 = bf16_to_f32(wp[k + 1]);
+                    const float w2 = bf16_to_f32(wp[k + 2]), w3 = bf16_to_f32(wp[k + 3]);
+                    for (int i = 0; i < mm; ++i) {
+                        const float* xp = X + (size_t)(m0 + i) * K + k;
+                        a[i] += w0 * xp[0] + w1 * xp[1] + w2 * xp[2] + w3 * xp[3];
+                    }
+                } else {
+                    for (int j = 0; k + j < K; ++j) {
+                        const float wj = bf16_to_f32(wp[k + j]);
+                        for (int i = 0; i < mm; ++i) a[i] += wj * X[(size_t)(m0 + i) * K + k + j];
+                    }
                 }
             }
             for (int i = 0; i < mm; ++i) {
@@ -565,16 +580,70 @@ inline void k_quantize_x_q8_sg16(const float* X, int M, int K, int8_t* xq, float
 }
 
 // Opt-in multi-row (KREG=1|2|4) + 16B int4 LSC Q8_ROW SG16 dp4a GEMV (bit-exact to default)
-template <int R>
-inline void k_linear_q8row_dp4a_kreg_sg16(const uint8_t* W, int N, int K, const int8_t* xq, const float* xsc,
+// Includes M==1 decode specialization (zero dynamic-index IGC spills) and optional L3 streaming hint.
+template <int R, bool STREAM_L3 = false>
+inline void k_linear_q8row_dp4a_kreg_impl(const uint8_t* W, int N, int K, const int8_t* xq, const float* xsc,
                                           float* Y, int M, int N_total, int grf_mode) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     const int n_scales = (N_total > 0) ? N_total : N;
     const float* scales = reinterpret_cast<const float*>(W);
     const int32_t* qw4 = reinterpret_cast<const int32_t*>(W + (size_t)n_scales * 4);
     const int32_t* xq4 = reinterpret_cast<const int32_t*>(xq);
     const int K4 = K >> 2;
     const int n_groups = (N + 16 * R - 1) / (16 * R);
-    const bool vec16 = ((K4 & 3) == 0);
+    // Must check 16B pointer alignment on BOTH qw4 and xq4 (e.g. V_un=200058 has n_scales%4==2 -> 8B aligned!)
+    const bool vec16 = ((K4 & 3) == 0) && (((uintptr_t)qw4 & 15u) == 0u) && (((uintptr_t)xq4 & 15u) == 0u);
+    if (M == 1) {
+        ink_parallel_for_grf(Q(), NR((size_t)n_groups, 256), grf_mode, [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const int sg = (int)it.get_local_id(0) >> 4, lane = (int)it.get_local_id(0) & 15;
+            const int row0 = ((int)it.get_group(0) * 16 + sg) * R;
+            if (row0 >= N) return;
+            const int nr = sycl::min(R, N - row0);
+            float wsc[R];
+            const int32_t* wp[R];
+            int32_t acc[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int rr = (r < nr) ? (row0 + r) : (N - 1);
+                wsc[r] = scales[rr];
+                wp[r] = qw4 + (size_t)rr * K4;
+                acc[r] = 0;
+            }
+            if (vec16) {
+                const int K16 = K4 >> 2;
+                for (int k16 = lane; k16 < K16; k16 += 16) {
+                    const sycl::int4 xv = *reinterpret_cast<const sycl::int4*>(xq4 + (k16 << 2));
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const sycl::int4 wv = ink_ld_weight<STREAM_L3>(
+                            reinterpret_cast<const sycl::int4*>(wp[r] + (k16 << 2)));
+                        int32_t a = acc[r];
+                        a = dp4a_s8(wv.x(), xv.x(), a);
+                        a = dp4a_s8(wv.y(), xv.y(), a);
+                        a = dp4a_s8(wv.z(), xv.z(), a);
+                        a = dp4a_s8(wv.w(), xv.w(), a);
+                        acc[r] = a;
+                    }
+                }
+            } else {
+                for (int k = lane; k < K4; k += 16) {
+                    const int32_t xv = xq4[k];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        acc[r] = dp4a_s8(ink_ld_weight<STREAM_L3>(wp[r] + k), xv, acc[r]);
+                    }
+                }
+            }
+            auto subg = it.get_sub_group();
+            const float xs = xsc[0];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int32_t s = sycl::reduce_over_group(subg, acc[r], sycl::plus<int32_t>());
+                if (lane == 0 && r < nr) Y[row0 + r] = (float)s * (wsc[r] * xs);
+            }
+        });
+        return;
+    }
     ink_parallel_for_grf(Q(), NR((size_t)n_groups, 256), grf_mode, [=](sycl::nd_item<1> it) INK_REQD_SG16 {
         const int sg = (int)it.get_local_id(0) >> 4, lane = (int)it.get_local_id(0) & 15;
         const int row0 = ((int)it.get_group(0) * 16 + sg) * R;
@@ -603,7 +672,7 @@ inline void k_linear_q8row_dp4a_kreg_sg16(const uint8_t* W, int N, int K, const 
                     sycl::int4 wv[R];
 #pragma unroll
                     for (int r = 0; r < R; ++r) {
-                        wv[r] = *reinterpret_cast<const sycl::int4*>(wp[r] + (k16 << 2));
+                        wv[r] = ink_ld_weight<STREAM_L3>(reinterpret_cast<const sycl::int4*>(wp[r] + (k16 << 2)));
                     }
                     for (int i = 0; i < mm; ++i) {
                         const sycl::int4 xv = *reinterpret_cast<const sycl::int4*>(xq4 + (size_t)(m0 + i) * K4 + (k16 << 2));
@@ -622,7 +691,7 @@ inline void k_linear_q8row_dp4a_kreg_sg16(const uint8_t* W, int N, int K, const 
                 for (int k = lane; k < K4; k += 16) {
                     int32_t wv[R];
 #pragma unroll
-                    for (int r = 0; r < R; ++r) wv[r] = wp[r][k];
+                    for (int r = 0; r < R; ++r) wv[r] = ink_ld_weight<STREAM_L3>(wp[r] + k);
                     for (int i = 0; i < mm; ++i) {
                         const int32_t xv = xq4[(size_t)(m0 + i) * K4 + k];
 #pragma unroll
@@ -642,13 +711,25 @@ inline void k_linear_q8row_dp4a_kreg_sg16(const uint8_t* W, int N, int K, const 
     });
 }
 
+template <int R>
+inline void k_linear_q8row_dp4a_kreg_sg16(const uint8_t* W, int N, int K, const int8_t* xq, const float* xsc,
+                                          float* Y, int M, int N_total, int grf_mode) {
+    if (ink_sycl_stream_l3_enabled()) {
+        k_linear_q8row_dp4a_kreg_impl<R, true>(W, N, K, xq, xsc, Y, M, N_total, grf_mode);
+    } else {
+        k_linear_q8row_dp4a_kreg_impl<R, false>(W, N, K, xq, xsc, Y, M, N_total, grf_mode);
+    }
+}
+
 // Q8_ROW SG16 dp4a GEMV (deterministic dot_acc on int8x4!)
 inline void k_linear_q8row_dp4a_sg16(const uint8_t* W, int N, int K, const int8_t* xq, const float* xsc, float* Y, int M, int N_total = -1) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     const int kreg = ink_sycl_kreg_mode();
     const int grf = ink_sycl_256grf_mode();
+    const bool stream_l3 = ink_sycl_stream_l3_enabled();
     if (kreg == 4) { k_linear_q8row_dp4a_kreg_sg16<4>(W, N, K, xq, xsc, Y, M, N_total, grf); return; }
     if (kreg == 2) { k_linear_q8row_dp4a_kreg_sg16<2>(W, N, K, xq, xsc, Y, M, N_total, grf); return; }
-    if (grf >= 0)  { k_linear_q8row_dp4a_kreg_sg16<1>(W, N, K, xq, xsc, Y, M, N_total, grf); return; }
+    if (grf >= 0 || stream_l3) { k_linear_q8row_dp4a_kreg_sg16<1>(W, N, K, xq, xsc, Y, M, N_total, grf); return; }
     const int n_scales = (N_total > 0) ? N_total : N;
     const float* scales = reinterpret_cast<const float*>(W);
     const int32_t* qw4 = reinterpret_cast<const int32_t*>(W + (size_t)n_scales * 4);
@@ -804,14 +885,67 @@ inline void k_linear_f32_sg16(const float* W, int N, int K, const float* X, floa
     });
 }
 
-// Opt-in multi-row (KREG=1|2|4) MX8 SG16 Linear with float4 X reuse across rows
-template <int R>
-inline void k_linear_mx8_kreg_sg16(const uint8_t* W, int N, int K, const float* X, float* Y, int M,
+// Opt-in multi-row (KREG=1|2|4) MX8 SG16 Linear with float4 X reuse across rows.
+// Specializes M==1 to eliminate 64-float x0..x3[4] dynamic-indexed stack arrays (prevents IGC GRF spills).
+template <int R, bool STREAM_L3 = false>
+inline void k_linear_mx8_kreg_impl(const uint8_t* W, int N, int K, const float* X, float* Y, int M,
                                    int N_total, int grf_mode) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     const int n_tot = (N_total > 0) ? N_total : N;
     const int n_blk = K >> 5;
     const uint8_t* S = W + (size_t)n_tot * (size_t)K;
     const int n_groups = (N + 16 * R - 1) / (16 * R);
+    if (M == 1) {
+        ink_parallel_for_grf(Q(), NR((size_t)n_groups, 256), grf_mode, [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const int sg = (int)it.get_local_id(0) >> 4, lane = (int)it.get_local_id(0) & 15;
+            const int row0 = ((int)it.get_group(0) * 16 + sg) * R;
+            if (row0 >= N) return;
+            const int nr = sycl::min(R, N - row0);
+            const uint8_t* wr[R];
+            const uint8_t* sr[R];
+            float acc[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int rr = (r < nr) ? (row0 + r) : (N - 1);
+                wr[r] = W + (size_t)rr * (size_t)K;
+                sr[r] = S + (size_t)rr * (size_t)n_blk;
+                acc[r] = 0.0f;
+            }
+            for (int blk0 = 0; blk0 < n_blk; blk0 += 8) {
+                const int blk = blk0 + (lane >> 1);
+                if (blk < n_blk) {
+                    const int col0 = (blk << 5) + ((lane & 1) << 4);
+                    const float* xp = X + col0;
+                    const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xp + 0);
+                    const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(xp + 4);
+                    const sycl::float4 x2 = *reinterpret_cast<const sycl::float4*>(xp + 8);
+                    const sycl::float4 x3 = *reinterpret_cast<const sycl::float4*>(xp + 12);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const float sc = ue8m0_to_f32(sr[r][blk]);
+                        const sycl::uchar16 w16 = ink_ld_weight<STREAM_L3>(
+                            reinterpret_cast<const sycl::uchar16*>(wr[r] + col0));
+                        float p = 0.0f;
+                        p = sycl::fma(e4m3_to_f32(w16[0]),  x0.x(), p); p = sycl::fma(e4m3_to_f32(w16[1]),  x0.y(), p);
+                        p = sycl::fma(e4m3_to_f32(w16[2]),  x0.z(), p); p = sycl::fma(e4m3_to_f32(w16[3]),  x0.w(), p);
+                        p = sycl::fma(e4m3_to_f32(w16[4]),  x1.x(), p); p = sycl::fma(e4m3_to_f32(w16[5]),  x1.y(), p);
+                        p = sycl::fma(e4m3_to_f32(w16[6]),  x1.z(), p); p = sycl::fma(e4m3_to_f32(w16[7]),  x1.w(), p);
+                        p = sycl::fma(e4m3_to_f32(w16[8]),  x2.x(), p); p = sycl::fma(e4m3_to_f32(w16[9]),  x2.y(), p);
+                        p = sycl::fma(e4m3_to_f32(w16[10]), x2.z(), p); p = sycl::fma(e4m3_to_f32(w16[11]), x2.w(), p);
+                        p = sycl::fma(e4m3_to_f32(w16[12]), x3.x(), p); p = sycl::fma(e4m3_to_f32(w16[13]), x3.y(), p);
+                        p = sycl::fma(e4m3_to_f32(w16[14]), x3.z(), p); p = sycl::fma(e4m3_to_f32(w16[15]), x3.w(), p);
+                        acc[r] = sycl::fma(p, sc, acc[r]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float v = sg_sum(it, acc[r]);
+                if (lane == 0 && r < nr) Y[row0 + r] = v;
+            }
+        });
+        return;
+    }
     ink_parallel_for_grf(Q(), NR((size_t)n_groups, 256), grf_mode, [=](sycl::nd_item<1> it) INK_REQD_SG16 {
         const int sg = (int)it.get_local_id(0) >> 4, lane = (int)it.get_local_id(0) & 15;
         const int row0 = ((int)it.get_group(0) * 16 + sg) * R;
@@ -848,7 +982,8 @@ inline void k_linear_mx8_kreg_sg16(const uint8_t* W, int N, int K, const float* 
 #pragma unroll
                     for (int r = 0; r < R; ++r) {
                         const float sc = ue8m0_to_f32(sr[r][blk]);
-                        const sycl::uchar16 w16 = *reinterpret_cast<const sycl::uchar16*>(wr[r] + col0);
+                        const sycl::uchar16 w16 = ink_ld_weight<STREAM_L3>(
+                            reinterpret_cast<const sycl::uchar16*>(wr[r] + col0));
                         const sycl::float4 w0(e4m3_to_f32(w16[0]),  e4m3_to_f32(w16[1]),  e4m3_to_f32(w16[2]),  e4m3_to_f32(w16[3]));
                         const sycl::float4 w1(e4m3_to_f32(w16[4]),  e4m3_to_f32(w16[5]),  e4m3_to_f32(w16[6]),  e4m3_to_f32(w16[7]));
                         const sycl::float4 w2(e4m3_to_f32(w16[8]),  e4m3_to_f32(w16[9]),  e4m3_to_f32(w16[10]), e4m3_to_f32(w16[11]));
@@ -879,15 +1014,27 @@ inline void k_linear_mx8_kreg_sg16(const uint8_t* W, int N, int K, const float* 
     });
 }
 
+template <int R>
+inline void k_linear_mx8_kreg_sg16(const uint8_t* W, int N, int K, const float* X, float* Y, int M,
+                                   int N_total, int grf_mode) {
+    if (ink_sycl_stream_l3_enabled()) {
+        k_linear_mx8_kreg_impl<R, true>(W, N, K, X, Y, M, N_total, grf_mode);
+    } else {
+        k_linear_mx8_kreg_impl<R, false>(W, N, K, X, Y, M, N_total, grf_mode);
+    }
+}
+
 // MX8 SG16 Linear (P0 fix for SQv2-20 model.llm.unembed.weight [201024, 2304], fmt == FMT_MX8!)
 // Layout: [N_total, K] FP8_E4M3 bytes followed by [N_total, K/32] UE8M0 shared exponents at W + N_total * K.
 // Uses 16-byte uchar16 coalesced LSC loads (2 lanes per 32-weight block -> 8 blocks = 256 cols per step!).
 inline void k_linear_mx8_sg16(const uint8_t* W, int N, int K, const float* X, float* Y, int M, int N_total = -1) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     const int kreg = ink_sycl_kreg_mode();
     const int grf = ink_sycl_256grf_mode();
+    const bool stream_l3 = ink_sycl_stream_l3_enabled();
     if (kreg == 4) { k_linear_mx8_kreg_sg16<4>(W, N, K, X, Y, M, N_total, grf); return; }
     if (kreg == 2) { k_linear_mx8_kreg_sg16<2>(W, N, K, X, Y, M, N_total, grf); return; }
-    if (grf >= 0)  { k_linear_mx8_kreg_sg16<1>(W, N, K, X, Y, M, N_total, grf); return; }
+    if (grf >= 0 || stream_l3) { k_linear_mx8_kreg_sg16<1>(W, N, K, X, Y, M, N_total, grf); return; }
     const int n_tot = (N_total > 0) ? N_total : N;
     const int n_blk = K >> 5;
     const uint8_t* S = W + (size_t)n_tot * (size_t)K;
@@ -1156,6 +1303,7 @@ inline void k_moe_gu_situ_sg16_vec_q(
     const InkSyExpertDev* ex_layer, const float* x_in,
     const int* uexp, const int* uoff, const int* ucnt, const int* pair_list, const int* n_uniq_dev,
     int max_uniq, float* h_act, int grf_mode) {
+    if (max_uniq <= 0) return;
     const InkSyIqGridTable* iq_grids = iq_grid_table_dev_q(q);
     ink_parallel_for_grf(q, NR2(72, (size_t)max_uniq, 256), grf_mode, [=](sycl::nd_item<2> it) INK_REQD_SG16 {
         const int y = (int)it.get_group(0);
@@ -1168,7 +1316,8 @@ inline void k_moe_gu_situ_sg16_vec_q(
         const InkSyExpertDev ed = ex_layer[e];
         const uint8_t* body = ed.body_ptr;
         const bool is_sk_dn = (ed.dn_code != FMT_SF4 && ed.dn_code != FMT_MX8 && ed.dn_code != FMT_GGUF_RAW);
-        const float inv_sq = is_sk_dn ? (1.0f / h2f_bits(ld16(body + 2 * r))) : 1.0f;
+        const float sq_val = is_sk_dn ? h2f_bits(ld16(body + 2 * r)) : 1.0f;
+        const float inv_sq = (is_sk_dn && sq_val != 0.0f) ? (1.0f / sq_val) : 1.0f;
 
         for (int t0 = 0; t0 < n; t0 += 4) {
             const int mm = sycl::min(4, n - t0);
@@ -1178,7 +1327,7 @@ inline void k_moe_gu_situ_sg16_vec_q(
 
             if (ed.gu_code == FMT_SF4) {
                 const float* hdr = reinterpret_cast<const float*>(body);
-                const float outer = hdr[0] / hdr[1];
+                const float outer = (hdr[1] != 0.0f) ? (hdr[0] / hdr[1]) : 0.0f;
                 const uint8_t* pb = body + 16;
                 const uint8_t* sb = pb + 2654208;
                 const uint8_t* pg = pb + (size_t)(2 * r) * 1152;
@@ -1191,14 +1340,14 @@ inline void k_moe_gu_situ_sg16_vec_q(
                     const sycl::uint2 bg2 = *reinterpret_cast<const sycl::uint2*>(pg + b * 8);
                     const sycl::uint2 bu2 = *reinterpret_cast<const sycl::uint2*>(pu + b * 8);
                     const uint32_t g0 = bg2.x(), g1 = bg2.y(), u0 = bu2.x(), u1 = bu2.y();
-                    const sycl::float4 wg0(e2m1_lut((g0 >> 0) & 15u),  e2m1_lut((g0 >> 4) & 15u),  e2m1_lut((g0 >> 8) & 15u),  e2m1_lut((g0 >> 12) & 15u));
-                    const sycl::float4 wg1(e2m1_lut((g0 >> 16) & 15u), e2m1_lut((g0 >> 20) & 15u), e2m1_lut((g0 >> 24) & 15u), e2m1_lut((g0 >> 28) & 15u));
-                    const sycl::float4 wg2(e2m1_lut((g1 >> 0) & 15u),  e2m1_lut((g1 >> 4) & 15u),  e2m1_lut((g1 >> 8) & 15u),  e2m1_lut((g1 >> 12) & 15u));
-                    const sycl::float4 wg3(e2m1_lut((g1 >> 16) & 15u), e2m1_lut((g1 >> 20) & 15u), e2m1_lut((g1 >> 24) & 15u), e2m1_lut((g1 >> 28) & 15u));
-                    const sycl::float4 wu0(e2m1_lut((u0 >> 0) & 15u),  e2m1_lut((u0 >> 4) & 15u),  e2m1_lut((u0 >> 8) & 15u),  e2m1_lut((u0 >> 12) & 15u));
-                    const sycl::float4 wu1(e2m1_lut((u0 >> 16) & 15u), e2m1_lut((u0 >> 20) & 15u), e2m1_lut((u0 >> 24) & 15u), e2m1_lut((u0 >> 28) & 15u));
-                    const sycl::float4 wu2(e2m1_lut((u1 >> 0) & 15u),  e2m1_lut((u1 >> 4) & 15u),  e2m1_lut((u1 >> 8) & 15u),  e2m1_lut((u1 >> 12) & 15u));
-                    const sycl::float4 wu3(e2m1_lut((u1 >> 16) & 15u), e2m1_lut((u1 >> 20) & 15u), e2m1_lut((u1 >> 24) & 15u), e2m1_lut((u1 >> 28) & 15u));
+                    const sycl::float4 wg0(e2m1_fast((g0 >> 0) & 15u),  e2m1_fast((g0 >> 4) & 15u),  e2m1_fast((g0 >> 8) & 15u),  e2m1_fast((g0 >> 12) & 15u));
+                    const sycl::float4 wg1(e2m1_fast((g0 >> 16) & 15u), e2m1_fast((g0 >> 20) & 15u), e2m1_fast((g0 >> 24) & 15u), e2m1_fast((g0 >> 28) & 15u));
+                    const sycl::float4 wg2(e2m1_fast((g1 >> 0) & 15u),  e2m1_fast((g1 >> 4) & 15u),  e2m1_fast((g1 >> 8) & 15u),  e2m1_fast((g1 >> 12) & 15u));
+                    const sycl::float4 wg3(e2m1_fast((g1 >> 16) & 15u), e2m1_fast((g1 >> 20) & 15u), e2m1_fast((g1 >> 24) & 15u), e2m1_fast((g1 >> 28) & 15u));
+                    const sycl::float4 wu0(e2m1_fast((u0 >> 0) & 15u),  e2m1_fast((u0 >> 4) & 15u),  e2m1_fast((u0 >> 8) & 15u),  e2m1_fast((u0 >> 12) & 15u));
+                    const sycl::float4 wu1(e2m1_fast((u0 >> 16) & 15u), e2m1_fast((u0 >> 20) & 15u), e2m1_fast((u0 >> 24) & 15u), e2m1_fast((u0 >> 28) & 15u));
+                    const sycl::float4 wu2(e2m1_fast((u1 >> 0) & 15u),  e2m1_fast((u1 >> 4) & 15u),  e2m1_fast((u1 >> 8) & 15u),  e2m1_fast((u1 >> 12) & 15u));
+                    const sycl::float4 wu3(e2m1_fast((u1 >> 16) & 15u), e2m1_fast((u1 >> 20) & 15u), e2m1_fast((u1 >> 24) & 15u), e2m1_fast((u1 >> 28) & 15u));
                     for (int i = 0; i < mm; ++i) {
                         const float* xp = x_in + (size_t)tk[i] * 2304 + b * 16;
                         const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xp + 0);
@@ -1226,6 +1375,7 @@ inline void k_moe_gu_situ_sg16_vec_q(
                 const uint8_t* wu = wb + (size_t)(2 * r + 1) * 2304;
                 const uint8_t* su_p = sb + (size_t)(2 * r + 1) * 72;
                 // 2 lanes per 32-weight block -> 8 blocks = 256 cols per step (coalesced 16B uchar16 LSC loads!)
+                // Hoist FP8->FP32 conversion outside the mm loop (avoids up to 4x redundant dequant ALU).
                 for (int blk0 = 0; blk0 < 72; blk0 += 8) {
                     const int blk = blk0 + (lane >> 1);
                     const int col0 = (blk << 5) + ((lane & 1) << 4);
@@ -1233,6 +1383,14 @@ inline void k_moe_gu_situ_sg16_vec_q(
                     const float scu = ue8m0_to_f32(su_p[blk]);
                     const sycl::uchar16 wg16 = *reinterpret_cast<const sycl::uchar16*>(wg + col0);
                     const sycl::uchar16 wu16 = *reinterpret_cast<const sycl::uchar16*>(wu + col0);
+                    const sycl::float4 wg0(e4m3_to_f32(wg16[0]),  e4m3_to_f32(wg16[1]),  e4m3_to_f32(wg16[2]),  e4m3_to_f32(wg16[3]));
+                    const sycl::float4 wg1(e4m3_to_f32(wg16[4]),  e4m3_to_f32(wg16[5]),  e4m3_to_f32(wg16[6]),  e4m3_to_f32(wg16[7]));
+                    const sycl::float4 wg2(e4m3_to_f32(wg16[8]),  e4m3_to_f32(wg16[9]),  e4m3_to_f32(wg16[10]), e4m3_to_f32(wg16[11]));
+                    const sycl::float4 wg3(e4m3_to_f32(wg16[12]), e4m3_to_f32(wg16[13]), e4m3_to_f32(wg16[14]), e4m3_to_f32(wg16[15]));
+                    const sycl::float4 wu0(e4m3_to_f32(wu16[0]),  e4m3_to_f32(wu16[1]),  e4m3_to_f32(wu16[2]),  e4m3_to_f32(wu16[3]));
+                    const sycl::float4 wu1(e4m3_to_f32(wu16[4]),  e4m3_to_f32(wu16[5]),  e4m3_to_f32(wu16[6]),  e4m3_to_f32(wu16[7]));
+                    const sycl::float4 wu2(e4m3_to_f32(wu16[8]),  e4m3_to_f32(wu16[9]),  e4m3_to_f32(wu16[10]), e4m3_to_f32(wu16[11]));
+                    const sycl::float4 wu3(e4m3_to_f32(wu16[12]), e4m3_to_f32(wu16[13]), e4m3_to_f32(wu16[14]), e4m3_to_f32(wu16[15]));
                     for (int i = 0; i < mm; ++i) {
                         const float* xp = x_in + (size_t)tk[i] * 2304 + col0;
                         const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xp + 0);
@@ -1240,22 +1398,22 @@ inline void k_moe_gu_situ_sg16_vec_q(
                         const sycl::float4 x2 = *reinterpret_cast<const sycl::float4*>(xp + 8);
                         const sycl::float4 x3 = *reinterpret_cast<const sycl::float4*>(xp + 12);
                         float dg = 0.0f, du = 0.0f;
-                        dg = sycl::fma(e4m3_to_f32(wg16[0]),  x0.x(), dg); du = sycl::fma(e4m3_to_f32(wu16[0]),  x0.x(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[1]),  x0.y(), dg); du = sycl::fma(e4m3_to_f32(wu16[1]),  x0.y(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[2]),  x0.z(), dg); du = sycl::fma(e4m3_to_f32(wu16[2]),  x0.z(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[3]),  x0.w(), dg); du = sycl::fma(e4m3_to_f32(wu16[3]),  x0.w(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[4]),  x1.x(), dg); du = sycl::fma(e4m3_to_f32(wu16[4]),  x1.x(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[5]),  x1.y(), dg); du = sycl::fma(e4m3_to_f32(wu16[5]),  x1.y(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[6]),  x1.z(), dg); du = sycl::fma(e4m3_to_f32(wu16[6]),  x1.z(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[7]),  x1.w(), dg); du = sycl::fma(e4m3_to_f32(wu16[7]),  x1.w(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[8]),  x2.x(), dg); du = sycl::fma(e4m3_to_f32(wu16[8]),  x2.x(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[9]),  x2.y(), dg); du = sycl::fma(e4m3_to_f32(wu16[9]),  x2.y(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[10]), x2.z(), dg); du = sycl::fma(e4m3_to_f32(wu16[10]), x2.z(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[11]), x2.w(), dg); du = sycl::fma(e4m3_to_f32(wu16[11]), x2.w(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[12]), x3.x(), dg); du = sycl::fma(e4m3_to_f32(wu16[12]), x3.x(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[13]), x3.y(), dg); du = sycl::fma(e4m3_to_f32(wu16[13]), x3.y(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[14]), x3.z(), dg); du = sycl::fma(e4m3_to_f32(wu16[14]), x3.z(), du);
-                        dg = sycl::fma(e4m3_to_f32(wg16[15]), x3.w(), dg); du = sycl::fma(e4m3_to_f32(wu16[15]), x3.w(), du);
+                        dg = sycl::fma(wg0.x(), x0.x(), dg); du = sycl::fma(wu0.x(), x0.x(), du);
+                        dg = sycl::fma(wg0.y(), x0.y(), dg); du = sycl::fma(wu0.y(), x0.y(), du);
+                        dg = sycl::fma(wg0.z(), x0.z(), dg); du = sycl::fma(wu0.z(), x0.z(), du);
+                        dg = sycl::fma(wg0.w(), x0.w(), dg); du = sycl::fma(wu0.w(), x0.w(), du);
+                        dg = sycl::fma(wg1.x(), x1.x(), dg); du = sycl::fma(wu1.x(), x1.x(), du);
+                        dg = sycl::fma(wg1.y(), x1.y(), dg); du = sycl::fma(wu1.y(), x1.y(), du);
+                        dg = sycl::fma(wg1.z(), x1.z(), dg); du = sycl::fma(wu1.z(), x1.z(), du);
+                        dg = sycl::fma(wg1.w(), x1.w(), dg); du = sycl::fma(wu1.w(), x1.w(), du);
+                        dg = sycl::fma(wg2.x(), x2.x(), dg); du = sycl::fma(wu2.x(), x2.x(), du);
+                        dg = sycl::fma(wg2.y(), x2.y(), dg); du = sycl::fma(wu2.y(), x2.y(), du);
+                        dg = sycl::fma(wg2.z(), x2.z(), dg); du = sycl::fma(wu2.z(), x2.z(), du);
+                        dg = sycl::fma(wg2.w(), x2.w(), dg); du = sycl::fma(wu2.w(), x2.w(), du);
+                        dg = sycl::fma(wg3.x(), x3.x(), dg); du = sycl::fma(wu3.x(), x3.x(), du);
+                        dg = sycl::fma(wg3.y(), x3.y(), dg); du = sycl::fma(wu3.y(), x3.y(), du);
+                        dg = sycl::fma(wg3.z(), x3.z(), dg); du = sycl::fma(wu3.z(), x3.z(), du);
+                        dg = sycl::fma(wg3.w(), x3.w(), dg); du = sycl::fma(wu3.w(), x3.w(), du);
                         ag[i] = sycl::fma(dg, scg, ag[i]);
                         au[i] = sycl::fma(du, scu, au[i]);
                     }
@@ -1324,7 +1482,7 @@ inline void k_moe_dn_sg16_vec_q(
 
             if (ed.dn_code == FMT_SF4) {
                 const float* hdr = reinterpret_cast<const float*>(body);
-                const float outer = hdr[2] / hdr[3];
+                const float outer = (hdr[3] != 0.0f) ? (hdr[2] / hdr[3]) : 0.0f;
                 const uint8_t* pb = body + ed.dn_off;
                 const uint8_t* sb = pb + 1327104;
                 const uint8_t* p0 = pb + (size_t)(2 * rp) * 576;
@@ -1337,14 +1495,14 @@ inline void k_moe_dn_sg16_vec_q(
                     const sycl::uint2 b0_2 = *reinterpret_cast<const sycl::uint2*>(p0 + b * 8);
                     const sycl::uint2 b1_2 = *reinterpret_cast<const sycl::uint2*>(p1 + b * 8);
                     const uint32_t g0 = b0_2.x(), g1 = b0_2.y(), u0 = b1_2.x(), u1 = b1_2.y();
-                    const sycl::float4 w0_0(e2m1_lut((g0 >> 0) & 15u),  e2m1_lut((g0 >> 4) & 15u),  e2m1_lut((g0 >> 8) & 15u),  e2m1_lut((g0 >> 12) & 15u));
-                    const sycl::float4 w0_1(e2m1_lut((g0 >> 16) & 15u), e2m1_lut((g0 >> 20) & 15u), e2m1_lut((g0 >> 24) & 15u), e2m1_lut((g0 >> 28) & 15u));
-                    const sycl::float4 w0_2(e2m1_lut((g1 >> 0) & 15u),  e2m1_lut((g1 >> 4) & 15u),  e2m1_lut((g1 >> 8) & 15u),  e2m1_lut((g1 >> 12) & 15u));
-                    const sycl::float4 w0_3(e2m1_lut((g1 >> 16) & 15u), e2m1_lut((g1 >> 20) & 15u), e2m1_lut((g1 >> 24) & 15u), e2m1_lut((g1 >> 28) & 15u));
-                    const sycl::float4 w1_0(e2m1_lut((u0 >> 0) & 15u),  e2m1_lut((u0 >> 4) & 15u),  e2m1_lut((u0 >> 8) & 15u),  e2m1_lut((u0 >> 12) & 15u));
-                    const sycl::float4 w1_1(e2m1_lut((u0 >> 16) & 15u), e2m1_lut((u0 >> 20) & 15u), e2m1_lut((u0 >> 24) & 15u), e2m1_lut((u0 >> 28) & 15u));
-                    const sycl::float4 w1_2(e2m1_lut((u1 >> 0) & 15u),  e2m1_lut((u1 >> 4) & 15u),  e2m1_lut((u1 >> 8) & 15u),  e2m1_lut((u1 >> 12) & 15u));
-                    const sycl::float4 w1_3(e2m1_lut((u1 >> 16) & 15u), e2m1_lut((u1 >> 20) & 15u), e2m1_lut((u1 >> 24) & 15u), e2m1_lut((u1 >> 28) & 15u));
+                    const sycl::float4 w0_0(e2m1_fast((g0 >> 0) & 15u),  e2m1_fast((g0 >> 4) & 15u),  e2m1_fast((g0 >> 8) & 15u),  e2m1_fast((g0 >> 12) & 15u));
+                    const sycl::float4 w0_1(e2m1_fast((g0 >> 16) & 15u), e2m1_fast((g0 >> 20) & 15u), e2m1_fast((g0 >> 24) & 15u), e2m1_fast((g0 >> 28) & 15u));
+                    const sycl::float4 w0_2(e2m1_fast((g1 >> 0) & 15u),  e2m1_fast((g1 >> 4) & 15u),  e2m1_fast((g1 >> 8) & 15u),  e2m1_fast((g1 >> 12) & 15u));
+                    const sycl::float4 w0_3(e2m1_fast((g1 >> 16) & 15u), e2m1_fast((g1 >> 20) & 15u), e2m1_fast((g1 >> 24) & 15u), e2m1_fast((g1 >> 28) & 15u));
+                    const sycl::float4 w1_0(e2m1_fast((u0 >> 0) & 15u),  e2m1_fast((u0 >> 4) & 15u),  e2m1_fast((u0 >> 8) & 15u),  e2m1_fast((u0 >> 12) & 15u));
+                    const sycl::float4 w1_1(e2m1_fast((u0 >> 16) & 15u), e2m1_fast((u0 >> 20) & 15u), e2m1_fast((u0 >> 24) & 15u), e2m1_fast((u0 >> 28) & 15u));
+                    const sycl::float4 w1_2(e2m1_fast((u1 >> 0) & 15u),  e2m1_fast((u1 >> 4) & 15u),  e2m1_fast((u1 >> 8) & 15u),  e2m1_fast((u1 >> 12) & 15u));
+                    const sycl::float4 w1_3(e2m1_fast((u1 >> 16) & 15u), e2m1_fast((u1 >> 20) & 15u), e2m1_fast((u1 >> 24) & 15u), e2m1_fast((u1 >> 28) & 15u));
                     for (int i = 0; i < mm; ++i) {
                         const float* xp = h_act + (size_t)pid[i] * 1152 + b * 16;
                         const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xp + 0);
@@ -1379,6 +1537,14 @@ inline void k_moe_dn_sg16_vec_q(
                         const float sc1 = ue8m0_to_f32(s1[blk]);
                         const sycl::uchar16 w0_16 = *reinterpret_cast<const sycl::uchar16*>(w0 + col0);
                         const sycl::uchar16 w1_16 = *reinterpret_cast<const sycl::uchar16*>(w1 + col0);
+                        const sycl::float4 w0_0(e4m3_to_f32(w0_16[0]),  e4m3_to_f32(w0_16[1]),  e4m3_to_f32(w0_16[2]),  e4m3_to_f32(w0_16[3]));
+                        const sycl::float4 w0_1(e4m3_to_f32(w0_16[4]),  e4m3_to_f32(w0_16[5]),  e4m3_to_f32(w0_16[6]),  e4m3_to_f32(w0_16[7]));
+                        const sycl::float4 w0_2(e4m3_to_f32(w0_16[8]),  e4m3_to_f32(w0_16[9]),  e4m3_to_f32(w0_16[10]), e4m3_to_f32(w0_16[11]));
+                        const sycl::float4 w0_3(e4m3_to_f32(w0_16[12]), e4m3_to_f32(w0_16[13]), e4m3_to_f32(w0_16[14]), e4m3_to_f32(w0_16[15]));
+                        const sycl::float4 w1_0(e4m3_to_f32(w1_16[0]),  e4m3_to_f32(w1_16[1]),  e4m3_to_f32(w1_16[2]),  e4m3_to_f32(w1_16[3]));
+                        const sycl::float4 w1_1(e4m3_to_f32(w1_16[4]),  e4m3_to_f32(w1_16[5]),  e4m3_to_f32(w1_16[6]),  e4m3_to_f32(w1_16[7]));
+                        const sycl::float4 w1_2(e4m3_to_f32(w1_16[8]),  e4m3_to_f32(w1_16[9]),  e4m3_to_f32(w1_16[10]), e4m3_to_f32(w1_16[11]));
+                        const sycl::float4 w1_3(e4m3_to_f32(w1_16[12]), e4m3_to_f32(w1_16[13]), e4m3_to_f32(w1_16[14]), e4m3_to_f32(w1_16[15]));
                         for (int i = 0; i < mm; ++i) {
                             const float* xp = h_act + (size_t)pid[i] * 1152 + col0;
                             const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xp + 0);
@@ -1386,22 +1552,22 @@ inline void k_moe_dn_sg16_vec_q(
                             const sycl::float4 x2 = *reinterpret_cast<const sycl::float4*>(xp + 8);
                             const sycl::float4 x3 = *reinterpret_cast<const sycl::float4*>(xp + 12);
                             float d0 = 0.0f, d1 = 0.0f;
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[0]),  x0.x(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[0]),  x0.x(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[1]),  x0.y(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[1]),  x0.y(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[2]),  x0.z(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[2]),  x0.z(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[3]),  x0.w(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[3]),  x0.w(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[4]),  x1.x(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[4]),  x1.x(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[5]),  x1.y(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[5]),  x1.y(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[6]),  x1.z(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[6]),  x1.z(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[7]),  x1.w(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[7]),  x1.w(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[8]),  x2.x(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[8]),  x2.x(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[9]),  x2.y(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[9]),  x2.y(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[10]), x2.z(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[10]), x2.z(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[11]), x2.w(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[11]), x2.w(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[12]), x3.x(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[12]), x3.x(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[13]), x3.y(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[13]), x3.y(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[14]), x3.z(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[14]), x3.z(), d1);
-                            d0 = sycl::fma(e4m3_to_f32(w0_16[15]), x3.w(), d0); d1 = sycl::fma(e4m3_to_f32(w1_16[15]), x3.w(), d1);
+                            d0 = sycl::fma(w0_0.x(), x0.x(), d0); d1 = sycl::fma(w1_0.x(), x0.x(), d1);
+                            d0 = sycl::fma(w0_0.y(), x0.y(), d0); d1 = sycl::fma(w1_0.y(), x0.y(), d1);
+                            d0 = sycl::fma(w0_0.z(), x0.z(), d0); d1 = sycl::fma(w1_0.z(), x0.z(), d1);
+                            d0 = sycl::fma(w0_0.w(), x0.w(), d0); d1 = sycl::fma(w1_0.w(), x0.w(), d1);
+                            d0 = sycl::fma(w0_1.x(), x1.x(), d0); d1 = sycl::fma(w1_1.x(), x1.x(), d1);
+                            d0 = sycl::fma(w0_1.y(), x1.y(), d0); d1 = sycl::fma(w1_1.y(), x1.y(), d1);
+                            d0 = sycl::fma(w0_1.z(), x1.z(), d0); d1 = sycl::fma(w1_1.z(), x1.z(), d1);
+                            d0 = sycl::fma(w0_1.w(), x1.w(), d0); d1 = sycl::fma(w1_1.w(), x1.w(), d1);
+                            d0 = sycl::fma(w0_2.x(), x2.x(), d0); d1 = sycl::fma(w1_2.x(), x2.x(), d1);
+                            d0 = sycl::fma(w0_2.y(), x2.y(), d0); d1 = sycl::fma(w1_2.y(), x2.y(), d1);
+                            d0 = sycl::fma(w0_2.z(), x2.z(), d0); d1 = sycl::fma(w1_2.z(), x2.z(), d1);
+                            d0 = sycl::fma(w0_2.w(), x2.w(), d0); d1 = sycl::fma(w1_2.w(), x2.w(), d1);
+                            d0 = sycl::fma(w0_3.x(), x3.x(), d0); d1 = sycl::fma(w1_3.x(), x3.x(), d1);
+                            d0 = sycl::fma(w0_3.y(), x3.y(), d0); d1 = sycl::fma(w1_3.y(), x3.y(), d1);
+                            d0 = sycl::fma(w0_3.z(), x3.z(), d0); d1 = sycl::fma(w1_3.z(), x3.z(), d1);
+                            d0 = sycl::fma(w0_3.w(), x3.w(), d0); d1 = sycl::fma(w1_3.w(), x3.w(), d1);
                             a0[i] = sycl::fma(d0, sc0, a0[i]);
                             a1[i] = sycl::fma(d1, sc1, a1[i]);
                         }

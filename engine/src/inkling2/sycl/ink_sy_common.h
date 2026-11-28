@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -338,6 +339,11 @@ inline const SyDevCaps& dev_caps() {
 }
 
 inline size_t& dev_bytes_allocated() { static size_t b = 0; return b; }
+inline std::unordered_map<const void*, size_t>& dev_alloc_sizes() {
+    static std::unordered_map<const void*, size_t> m;
+    return m;
+}
+inline std::mutex& dev_alloc_mutex() { static std::mutex mu; return mu; }
 
 template <class T>
 inline T* dalloc(size_t n) {
@@ -348,7 +354,12 @@ inline T* dalloc(size_t n) {
         std::snprintf(what, sizeof(what), "[ink_sycl] dalloc (%zu bytes, total=%zu)", cnt * sizeof(T), dev_bytes_allocated());
         strata::core::exit_device_error(what, "out of device memory");
     }
-    dev_bytes_allocated() += cnt * sizeof(T);
+    const size_t bytes = cnt * sizeof(T);
+    {
+        std::lock_guard<std::mutex> lk(dev_alloc_mutex());
+        dev_alloc_sizes()[p] = bytes;
+        dev_bytes_allocated() += bytes;
+    }
     return p;
 }
 
@@ -364,7 +375,20 @@ inline T* halloc(size_t n) {
     return p;
 }
 
-inline void dfree(void* p) { if (p) sycl::free(p, Q()); }
+inline void dfree(void* p) {
+    if (!p) return;
+    {
+        std::lock_guard<std::mutex> lk(dev_alloc_mutex());
+        auto& m = dev_alloc_sizes();
+        auto it = m.find(p);
+        if (it != m.end()) {
+            if (dev_bytes_allocated() >= it->second) dev_bytes_allocated() -= it->second;
+            else dev_bytes_allocated() = 0;
+            m.erase(it);
+        }
+    }
+    sycl::free(p, Q());
+}
 inline void h2d(void* d, const void* h, size_t b) { if (b) Q().memcpy(d, h, b); }
 inline void h2d_sync(void* d, const void* h, size_t b) { if (b) Q().memcpy(d, h, b).wait(); }
 inline void d2h(void* h, const void* d, size_t b) { if (b) Q().memcpy(h, d, b); }

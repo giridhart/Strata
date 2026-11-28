@@ -378,7 +378,7 @@ struct InkSyRunner {
                 sc_tot += (2 * sc_kv + 2 * sc_d) * 2;
             }
         }
-        if (max_batch > c.swa_win) {
+        if (max_batch >= 2) {
             b_k_chunk = dalloc<half>((size_t)max_batch * 1024);
             b_v_chunk = dalloc<half>((size_t)max_batch * 1024);
         }
@@ -483,6 +483,7 @@ struct InkSyRunner {
 
     void reset_slot(int s) {
         if (s < 0 || s >= max_slots || !mod) return;
+        if (last_ver_slot == s) { last_ver_slot = -1; last_ver_pos0 = -1; last_ver_m = 0; }
         if (use_dflash2) df2.reset_slot(s);
         if (!use_bf16_sc) {
             if (sc_hist_k.empty()) return;
@@ -642,25 +643,41 @@ struct InkSyRunner {
 #if defined(SYCL_EXT_ONEAPI_GRAPH)
         namespace sx = sycl::ext::oneapi::experimental;
         const int cap = arc_cfg().graph_cap;
-        if (cap < 0) return false;
+        if (cap <= 0) return false;
+        static const bool native_rec = []() {
+            const char* e = std::getenv("STRATA_INK_SYCL_GRAPH_NATIVE");
+            return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+        }();
         try {
             auto it = graphs.find(key);
             if (it != graphs.end()) {
                 graph_lru.splice(graph_lru.begin(), graph_lru, it->second.lru_it);
             } else {
                 wait();
-                if (cap > 0 && graphs.size() >= (size_t)cap) {
+                if (graphs.size() >= (size_t)cap) {
                     const uint64_t victim = graph_lru.back();
                     graph_lru.pop_back();
                     graphs.erase(victim);
                     ++graph_evictions;
                 }
-                sx::command_graph<sx::graph_state::modifiable> g(Q().get_context(), Q().get_device());
+                auto make_graph = [&]() {
+#if defined(SYCL_EXT_ONEAPI_GRAPH) && defined(__LIBSYCL_MAJOR_VERSION)
+                    if (native_rec) {
+                        return sx::command_graph<sx::graph_state::modifiable>(
+                            Q().get_context(), Q().get_device(),
+                            sycl::property_list{sx::property::graph::no_cycle_check{}});
+                    }
+#endif
+                    (void)native_rec;
+                    return sx::command_graph<sx::graph_state::modifiable>(Q().get_context(), Q().get_device());
+                };
+                auto g = make_graph();
                 g.begin_recording(Q());
                 try { enqueue(); } catch (...) { try { g.end_recording(Q()); } catch (...) {} throw; }
                 g.end_recording(Q());
+                auto exec = g.finalize();
                 graph_lru.push_front(key);
-                it = graphs.emplace(key, GraphCacheEntry{g.finalize(), graph_lru.begin()}).first;
+                it = graphs.emplace(key, GraphCacheEntry{std::move(exec), graph_lru.begin()}).first;
                 fprintf(stderr, "[ink_sycl] SYCL graph recorded (key %llu, cached=%zu/%d)\n",
                         (unsigned long long)key, graphs.size(), cap);
             }
@@ -753,22 +770,25 @@ struct InkSyRunner {
             last_ver_pos0 = positions[0];
             last_ver_m = M;
         }
-        // Check if this batch is a single-slot contiguous chunk (enables intra-chunk SWA >1024 safety!)
-        bool single_contig = (n_active_slots == 1 && M > c.swa_win && b_k_chunk != nullptr);
+        // Check if this batch is a single-slot contiguous chunk (enables intra-chunk SWA safety
+        // for BOTH M > swa_win and 2 <= M <= swa_win when pos0 + M > swa_win!)
+        bool single_contig = (n_active_slots == 1 && M >= 2 && b_k_chunk != nullptr);
         if (single_contig) {
             for (int m = 1; m < M; ++m) {
                 if (positions[m] != positions[0] + m) { single_contig = false; break; }
             }
         }
         const int swa_chunk_pos0 = single_contig ? positions[0] : -1;
+        const bool swa_ring_wraps = single_contig && (positions[0] + M > c.swa_win);
 
+        // Async H2D on in-order Q() from persistent scratch_* members (eliminates 4x h2d_sync roundtrips/token)
         h2d(b_tok_ids, tok_ids, (size_t)M * 4);
         h2d(b_slot_ids, slot_ids, (size_t)M * 4);
         h2d(b_pos, positions, (size_t)M * 4);
-        h2d_sync(b_active_slots, scratch_as.data(), (size_t)n_active_slots * 4);
-        h2d_sync(b_slot_tok_off, scratch_off.data(), (size_t)n_active_slots * 4);
-        h2d_sync(b_slot_tok_cnt, scratch_cnt.data(), (size_t)n_active_slots * 4);
-        h2d_sync(b_slot_tok_idx, scratch_idx.data(), (size_t)M * 4);
+        h2d(b_active_slots, scratch_as.data(), (size_t)n_active_slots * 4);
+        h2d(b_slot_tok_off, scratch_off.data(), (size_t)n_active_slots * 4);
+        h2d(b_slot_tok_cnt, scratch_cnt.data(), (size_t)n_active_slots * 4);
+        h2d(b_slot_tok_idx, scratch_idx.data(), (size_t)M * 4);
         if (is_img_host && img_emb_host) {
             h2d(b_is_img, is_img_host, (size_t)M);
             h2d(b_img_emb, img_emb_host, (size_t)M * D * 4);
@@ -776,17 +796,24 @@ struct InkSyRunner {
             dzero(b_is_img, (size_t)M);
         }
 
-        const bool dbg = (std::getenv("INK_SY_DEBUG") && std::getenv("INK_SY_DEBUG")[0] == '1' && M == 1);
+        static const bool dbg_env = []() {
+            const char* e = std::getenv("INK_SY_DEBUG");
+            return e && e[0] == '1';
+        }();
+        const bool dbg = dbg_env && (M == 1);
         const bool want_graph = sy_graph_enabled() || (acfg.active && acfg.use_graph);
         const bool graph_m_ok = (M == 1) || (acfg.active && n_active_slots == 1 &&
                                 (M == 4 || M == 5 || M == 6 || M == 8 || M == 12 || M == 16));
+        // Allow graph capture for logits_mode <= 2 (including candidate-mode decode & DFlash2 verify!)
+        // Exclude swa_ring_wraps chunks because swa_chunk_pos0 is baked into kernel args per call.
         const bool graph_ok = want_graph && !graph_failed && graph_m_ok && !dbg && !sy_prof().on && !hybrid.active &&
-                              !(mod->ep2_active && mod->q_peer) && logits_mode <= 1 && !out_cand_val && !out_taps4_host &&
-                              !(is_img_host && img_emb_host);
+                              !(mod->ep2_active && mod->q_peer) && logits_mode <= 2 && !out_taps4_host &&
+                              !swa_ring_wraps && !(is_img_host && img_emb_host);
         const uint64_t graph_key = (uint64_t)(record_dspark_ctx && (use_dspark || use_dflash2) ? 1 : 0) |
-                                   ((uint64_t)logits_mode << 1) |
+                                   ((uint64_t)(logits_mode & 3) << 1) |
                                    ((uint64_t)(out_argmax_host ? 1 : 0) << 3) |
                                    ((uint64_t)(out_logits_host ? 1 : 0) << 4) |
+                                   ((uint64_t)(out_cand_val ? 1 : 0) << 5) |
                                    ((uint64_t)(M & 0xFF) << 8) |
                                    ((uint64_t)((record_dspark_ctx && use_dspark) ? (slot_ids[0] + 1) : 0) << 16);
         auto enqueue_all = [&](bool capturing) {
@@ -935,11 +962,12 @@ struct InkSyRunner {
             k_qr_clip_tau_sg16(b_q, tf32(p + ".attn.q_l2_clip.scale"),
                                b_r, tf32(p + ".attn.rel_l2_clip.scale"),
                                b_pos, M, is_swa ? 1 : 0);
-            const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0 && b_k_chunk != nullptr && (M > c.swa_win || acfg.fast);
+            const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0 && b_k_chunk != nullptr &&
+                                       (M > c.swa_win || swa_ring_wraps || acfg.fast);
             const bool use_ex_attn = use_fp8_kv || swa_use_chunk;
             if (!use_ex_attn) {
                 k_kv_norm_store_f16_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
-                                         b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit]);
+                                         b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit], c.swa_win);
                 sy_prof_mark(PF_SCONV);
                 k_relpos_sink_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
                                        b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
@@ -1087,7 +1115,7 @@ struct InkSyRunner {
                                       b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq,
                                       b_moe_h, b_moe_yp, b_moe_raw);
 #if INK_SY_HAS_JOINT_MATRIX
-            } else if (acfg.fast && acfg.use_joint_matrix_xmx && M >= 16) {
+            } else if (acfg.use_joint_matrix_xmx && M >= 16) {
                 // Zero-oneMKL GPU-side active-expert bucket planner + native SG16 joint_matrix XMX MoE (0 CPU d2h, 0 global w_f16!)
                 const int P = M * 8;
                 const int max_uniq = std::min(128, P);
@@ -1383,7 +1411,10 @@ struct InkSyRunner {
         if (out_drafted) *out_drafted = nd;
         std::mt19937_64 rng(step_seed);
         std::uniform_real_distribution<double> u01(0.0, 1.0);
-        const int K = std::max(1, std::min(top_k, std::min(mod->man.c.vocab_unpadded, 128)));
+        const int max_k = std::min(mod->man.c.vocab_unpadded, 128);
+        const bool greedy_temp = (temperature <= 0.0f);
+        const int K = greedy_temp ? 1 : ((top_k > 0) ? std::max(1, std::min(top_k, max_k)) : max_k);
+        const double inv_temp = greedy_temp ? 1.0 : (1.0 / (double)temperature);
         int n_emit = 0;
         for (int i = 0; i < M; ++i) {
             const float* tv = cval + i * 128;
@@ -1392,7 +1423,7 @@ struct InkSyRunner {
             const double mx = tv[0];
             double sum = 0.0;
             for (int j = 0; j < K; ++j) {
-                p[j] = std::exp((tv[j] - mx) / (double)temperature);
+                p[j] = greedy_temp ? 1.0 : std::exp((tv[j] - mx) * inv_temp);
                 sum += p[j];
             }
             for (int j = 0; j < K; ++j) p[j] /= sum;

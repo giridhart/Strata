@@ -50,9 +50,28 @@ static bool test_granular_cfg() {
     check("STRATA_INK_SYCL_XMX=0 clears use_joint_matrix_xmx", !cfg.use_joint_matrix_xmx);
     check("STRATA_INK_SYCL_VEC_LSC=0 clears use_vec_lsc_decode", !cfg.use_vec_lsc_decode);
 
+    // STRATA_INK_SYCL_GRAPH_CAP=0 or "off" must disable graphs (-1), never unbounded (0)
+    setenv("STRATA_INK_SYCL_GRAPH_CAP", "0", 1);
+    check("STRATA_INK_SYCL_GRAPH_CAP=0 returns -1 (disabled)", intelarc_graph_cap_env(16) == -1);
+    setenv("STRATA_INK_SYCL_GRAPH_CAP", "off", 1);
+    check("STRATA_INK_SYCL_GRAPH_CAP=off returns -1 (disabled)", intelarc_graph_cap_env(16) == -1);
+
+    // df2_file_exists must return false for directories on Linux
+    check("df2_file_exists('/tmp') is false for directory", !df2_file_exists("/tmp"));
+
+    // dev_bytes_allocated decrements cleanly on dfree
+    const size_t bytes_before = dev_bytes_allocated();
+    float* tmp_dev = dalloc<float>(1024);
+    const size_t bytes_mid = dev_bytes_allocated();
+    dfree(tmp_dev);
+    const size_t bytes_after = dev_bytes_allocated();
+    check("dalloc/dfree tracks dev_bytes_allocated accurately",
+          (bytes_mid == bytes_before + 1024 * sizeof(float)) && (bytes_after == bytes_before));
+
     unsetenv("STRATA_INK_SYCL_VEC_LSC");
     unsetenv("STRATA_INK_SYCL_XMX");
     unsetenv("STRATA_INK_SYCL_L0_V2");
+    unsetenv("STRATA_INK_SYCL_GRAPH_CAP");
     return fails == 0;
 }
 

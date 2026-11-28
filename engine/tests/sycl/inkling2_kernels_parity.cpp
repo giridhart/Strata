@@ -20,6 +20,7 @@
 
 #include "ink_sy_codecs.h"
 #include "ink_sy_intelarc_xmx.h"
+#include "ink_sy_ops.h"
 
 using namespace ink_sycl;
 
@@ -637,6 +638,201 @@ bool test_moe_format(int fmt, const char* fname, std::mt19937& rng) {
     return all_ok;
 }
 
+static bool test_audit_fixes_and_opts(std::mt19937& rng) {
+    bool all_ok = true;
+    std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> sc_dist(0.005f, 0.05f);
+    std::uniform_int_distribution<int> q_dist(-127, 127);
+
+    // 1. IQ3_XXS fallback codebook exact match against kInkIq3XxsGrid
+    bool iq3_ok = true;
+    for (uint32_t i = 0; i < 256; ++i) {
+        if (sy_iq3_xxs_grid(i) != iq_host_tables::kInkIq3XxsGrid[i]) { iq3_ok = false; break; }
+    }
+    std::printf("[%s] IQ3_XXS fallback codebook matches kInkIq3XxsGrid\n", iq3_ok ? "PASS" : "FAIL");
+    all_ok &= iq3_ok;
+
+    // 2. Unaligned Q8_ROW (N = 2002 -> n_scales%4 == 2, 8B-aligned W_s8) + odd K = 70 for XMX
+    {
+        const int N = 2002, K = 256, M = 1;
+        const size_t w_bytes = (size_t)N * 4 + (size_t)N * K;
+        std::vector<uint8_t> h_W(w_bytes);
+        float* scales = reinterpret_cast<float*>(h_W.data());
+        int8_t* qw = reinterpret_cast<int8_t*>(h_W.data() + (size_t)N * 4);
+        for (int r = 0; r < N; ++r) scales[r] = sc_dist(rng);
+        for (size_t i = 0; i < (size_t)N * K; ++i) qw[i] = (int8_t)q_dist(rng);
+        std::vector<float> h_X((size_t)M * K);
+        for (auto& v : h_X) v = x_dist(rng);
+
+        uint8_t* d_W = sycl::malloc_device<uint8_t>(w_bytes, Q());
+        float* d_X = sycl::malloc_device<float>((size_t)M * K, Q());
+        int8_t* d_xq = sycl::malloc_device<int8_t>((size_t)M * K, Q());
+        float* d_xsc = sycl::malloc_device<float>(M, Q());
+        float* d_Y = sycl::malloc_device<float>((size_t)M * N, Q());
+        Q().memcpy(d_W, h_W.data(), w_bytes);
+        Q().memcpy(d_X, h_X.data(), h_X.size() * sizeof(float));
+        Q().wait();
+
+        std::vector<float> h_Y((size_t)M * N), h_ref((size_t)M * N);
+        ref_q8row_dp4a(h_W.data(), N, K, h_X.data(), h_ref.data(), M);
+
+        k_quantize_x_q8_sg16(d_X, M, K, d_xq, d_xsc);
+        k_linear_q8row_dp4a_kreg_impl<2, true>(d_W, N, K, d_xq, d_xsc, d_Y, M, N, -1);
+        Q().wait_and_throw();
+        Q().memcpy(h_Y.data(), d_Y, h_Y.size() * sizeof(float)).wait();
+        all_ok &= check_stats("Q8_ROW KREG=2 StreamL3 unaligned N=2002 M=1",
+                              compare_arrays(h_Y.data(), h_ref.data(), h_Y.size()), 1e-4f, 1e-4f);
+
+        k_linear_q8row_vec_dp4a_sg16(d_W, N, K, d_xq, d_xsc, d_Y, M, N);
+        Q().wait_and_throw();
+        Q().memcpy(h_Y.data(), d_Y, h_Y.size() * sizeof(float)).wait();
+        all_ok &= check_stats("Q8_ROW vec_dp4a unaligned N=2002 fallback",
+                              compare_arrays(h_Y.data(), h_ref.data(), h_Y.size()), 1e-4f, 1e-4f);
+
+#if INK_SY_HAS_JOINT_MATRIX
+        if (Q().get_device().has(sycl::aspect::ext_intel_matrix)) {
+            k_jm_gemm_q8row_s8_sg16(Q(), d_W, N, K, N, d_xq, d_xsc, d_Y, M);
+            Q().wait_and_throw();
+            Q().memcpy(h_Y.data(), d_Y, h_Y.size() * sizeof(float)).wait();
+            all_ok &= check_stats("Q8_ROW XMX unaligned N=2002 M=1",
+                                  compare_arrays(h_Y.data(), h_ref.data(), h_Y.size()), 1e-4f, 1e-4f);
+        }
+#endif
+        sycl::free(d_W, Q()); sycl::free(d_X, Q()); sycl::free(d_xq, Q());
+        sycl::free(d_xsc, Q()); sycl::free(d_Y, Q());
+    }
+
+    // 3. Odd K % 4 != 0 in k_linear_bf16_sg16 (no OOB read!)
+    {
+        const int N = 128, K = 131, M = 3;
+        std::vector<uint16_t> h_W((size_t)N * K);
+        std::vector<float> h_X((size_t)M * K), h_Y((size_t)M * N), h_ref((size_t)M * N, 0.0f);
+        for (auto& w : h_W) w = f32_to_bf16(x_dist(rng));
+        for (auto& v : h_X) v = x_dist(rng);
+        for (int m = 0; m < M; ++m)
+            for (int r = 0; r < N; ++r) {
+                double s = 0.0;
+                for (int k = 0; k < K; ++k) s += (double)bf16_to_f32(h_W[(size_t)r * K + k]) * (double)h_X[(size_t)m * K + k];
+                h_ref[(size_t)m * N + r] = (float)s;
+            }
+        uint16_t* d_W = sycl::malloc_device<uint16_t>((size_t)N * K, Q());
+        float* d_X = sycl::malloc_device<float>((size_t)M * K, Q());
+        float* d_Y = sycl::malloc_device<float>((size_t)M * N, Q());
+        Q().memcpy(d_W, h_W.data(), h_W.size() * sizeof(uint16_t));
+        Q().memcpy(d_X, h_X.data(), h_X.size() * sizeof(float));
+        Q().wait();
+        k_linear_bf16_sg16(d_W, N, K, d_X, d_Y, M);
+        Q().wait_and_throw();
+        Q().memcpy(h_Y.data(), d_Y, h_Y.size() * sizeof(float)).wait();
+        all_ok &= check_stats("BF16 linear odd K=131 M=3",
+                              compare_arrays(h_Y.data(), h_ref.data(), h_Y.size()), 1e-4f, 1e-4f);
+        sycl::free(d_W, Q()); sycl::free(d_X, Q()); sycl::free(d_Y, Q());
+    }
+
+    // 4. XMX MX8 & BF16 unconditional SLM epilogue + VNNI2 + GM=2 cache striping (odd N=2306!)
+#if INK_SY_HAS_JOINT_MATRIX
+    if (Q().get_device().has(sycl::aspect::ext_intel_matrix)) {
+        const int N = 2306, K = 512, M = 64;
+        const size_t w_bytes = (size_t)N * K + (size_t)N * (K >> 5);
+        std::vector<uint8_t> h_W(w_bytes);
+        fill_e4m3_weights(h_W, 0, (size_t)N * K, rng);
+        fill_ue8m0_scales(h_W, (size_t)N * K, (size_t)N * (K >> 5), rng);
+        std::vector<float> h_X((size_t)M * K), h_Y_base((size_t)M * N), h_Y_vnni((size_t)M * N), h_ref((size_t)M * N);
+        for (auto& v : h_X) v = x_dist(rng);
+        ref_mx8_linear(h_W.data(), N, K, h_X.data(), h_ref.data(), M);
+
+        uint8_t* d_W = sycl::malloc_device<uint8_t>(w_bytes, Q());
+        float* d_X = sycl::malloc_device<float>((size_t)M * K, Q());
+        float* d_Y = sycl::malloc_device<float>((size_t)M * N, Q());
+        Q().memcpy(d_W, h_W.data(), w_bytes);
+        Q().memcpy(d_X, h_X.data(), h_X.size() * sizeof(float));
+        Q().wait();
+
+        k_jm_gemm_mx8_sg16(Q(), d_W, N, K, N, d_X, d_Y, M);
+        Q().wait_and_throw();
+        Q().memcpy(h_Y_base.data(), d_Y, h_Y_base.size() * sizeof(float)).wait();
+        all_ok &= check_stats("XMX MX8 SLM-epilogue N=2306 M=64",
+                              compare_arrays(h_Y_base.data(), h_ref.data(), h_Y_base.size()), 1e-1f, 5e-3f);
+
+        k_jm_gemm_mx8_vnni_sg16(Q(), d_W, N, K, N, d_X, d_Y, M);
+        Q().wait_and_throw();
+        Q().memcpy(h_Y_vnni.data(), d_Y, h_Y_vnni.size() * sizeof(float)).wait();
+        all_ok &= check_stats("XMX MX8 VNNI2+GM2 vs baseline",
+                              compare_arrays(h_Y_vnni.data(), h_Y_base.data(), h_Y_vnni.size()), 1e-4f, 1e-4f);
+
+        // MX8 M==1 StreamL3 KREG=2 parity
+        k_linear_mx8_kreg_impl<2, true>(d_W, N, K, d_X, d_Y, 1, N, -1);
+        Q().wait_and_throw();
+        std::vector<float> h_Y1(N);
+        Q().memcpy(h_Y1.data(), d_Y, N * sizeof(float)).wait();
+        all_ok &= check_stats("MX8 KREG=2 StreamL3 M=1 N=2306",
+                              compare_arrays(h_Y1.data(), h_ref.data(), N), 1e-4f, 1e-4f);
+
+        sycl::free(d_W, Q()); sycl::free(d_X, Q()); sycl::free(d_Y, Q());
+    }
+#endif
+
+    // 5. GQA 3-head-grouped + 16B vectorized KV decode attention parity vs baseline
+    {
+        const int M = 2, kv_stride = 1024, swa_win = 1024, rel_extent = 1024;
+        std::vector<float> h_q((size_t)M * INK_NH * INK_HD), h_r((size_t)M * INK_NH * INK_DREL);
+        std::vector<float> h_rel(16 * 1025), h_sinks((size_t)M * INK_NH), h_gate((size_t)M * INK_NH * INK_HD);
+        std::vector<half> h_kc((size_t)kv_stride * INK_NKV * INK_HD), h_vc((size_t)kv_stride * INK_NKV * INK_HD);
+        for (auto& v : h_q) v = x_dist(rng);
+        for (auto& v : h_r) v = x_dist(rng) * 0.25f;
+        for (auto& v : h_rel) v = x_dist(rng) * 0.25f;
+        for (auto& v : h_sinks) v = x_dist(rng);
+        for (auto& v : h_gate) v = x_dist(rng);
+        for (auto& v : h_kc) v = (half)(x_dist(rng) * 0.5f);
+        for (auto& v : h_vc) v = (half)(x_dist(rng) * 0.5f);
+        int h_slots[2] = {0, 0};
+        int h_pos[2] = {256, 1023};
+
+        float* d_q = sycl::malloc_device<float>(h_q.size(), Q());
+        float* d_r = sycl::malloc_device<float>(h_r.size(), Q());
+        float* d_rel = sycl::malloc_device<float>(h_rel.size(), Q());
+        float* d_sinks = sycl::malloc_device<float>(h_sinks.size(), Q());
+        float* d_gate = sycl::malloc_device<float>(h_gate.size(), Q());
+        half* d_kc = sycl::malloc_device<half>(h_kc.size(), Q());
+        half* d_vc = sycl::malloc_device<half>(h_vc.size(), Q());
+        int* d_slots = sycl::malloc_device<int>(M, Q());
+        int* d_pos = sycl::malloc_device<int>(M, Q());
+        float* d_out_base = sycl::malloc_device<float>(h_q.size(), Q());
+        float* d_out_grp = sycl::malloc_device<float>(h_q.size(), Q());
+
+        Q().memcpy(d_q, h_q.data(), h_q.size() * sizeof(float));
+        Q().memcpy(d_r, h_r.data(), h_r.size() * sizeof(float));
+        Q().memcpy(d_rel, h_rel.data(), h_rel.size() * sizeof(float));
+        Q().memcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(float));
+        Q().memcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float));
+        Q().memcpy(d_kc, h_kc.data(), h_kc.size() * sizeof(half));
+        Q().memcpy(d_vc, h_vc.data(), h_vc.size() * sizeof(half));
+        Q().memcpy(d_slots, h_slots, M * sizeof(int));
+        Q().memcpy(d_pos, h_pos, M * sizeof(int));
+        Q().wait();
+
+        k_relpos_sink_gqa_sg16(d_q, d_r, d_rel, d_sinks, d_gate, d_kc, d_vc,
+                               d_slots, d_pos, d_out_base, M, 1, swa_win, rel_extent, kv_stride);
+        k_relpos_sink_gqa_grouped_sg16(d_q, d_r, d_rel, d_sinks, d_gate, d_kc, d_vc,
+                                       d_slots, d_pos, d_out_grp, M, 1, swa_win, rel_extent, kv_stride);
+        Q().wait_and_throw();
+
+        std::vector<float> h_ob(h_q.size()), h_og(h_q.size());
+        Q().memcpy(h_ob.data(), d_out_base, h_ob.size() * sizeof(float));
+        Q().memcpy(h_og.data(), d_out_grp, h_og.size() * sizeof(float));
+        Q().wait();
+        all_ok &= check_stats("GQA 3-head-grouped vs baseline SWA",
+                              compare_arrays(h_og.data(), h_ob.data(), h_ob.size()), 1e-5f, 1e-5f);
+
+        sycl::free(d_q, Q()); sycl::free(d_r, Q()); sycl::free(d_rel, Q());
+        sycl::free(d_sinks, Q()); sycl::free(d_gate, Q()); sycl::free(d_kc, Q());
+        sycl::free(d_vc, Q()); sycl::free(d_slots, Q()); sycl::free(d_pos, Q());
+        sycl::free(d_out_base, Q()); sycl::free(d_out_grp, Q());
+    }
+
+    return all_ok;
+}
+
 }  // namespace
 
 int main() {
@@ -646,6 +842,8 @@ int main() {
 
     std::mt19937 rng(20261128u);
     bool ok = true;
+
+    ok &= test_audit_fixes_and_opts(rng);
 
     ok &= test_dense_q8row(rng);
     ok &= test_dense_mx8(rng);

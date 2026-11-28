@@ -122,9 +122,116 @@ inline void k_dspark_qk_norm_rope_sg16(float* x_buf, const float* nw, int NH, in
     });
 }
 
+inline bool ink_sycl_dspark_group_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("STRATA_INK_SYCL_DSPARK_GROUP");
+        return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+    }();
+    return enabled;
+}
+
+// Opt-in 3:1 GQA head-grouped + 16B vectorized KV DSpark block attention (3x less KV bandwidth)
+inline void k_dspark_block_attn_grouped_sg16(const float* q_buf, const float* kd_buf, const float* vd_buf,
+                                             const half* ctx_k, const half* ctx_v, float* out_buf,
+                                             int slot, int apos, int is_swa, int swa_win, int kv_stride) {
+    Q().submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh_m(3 * 8, h);
+        sycl::local_accessor<float, 1> sh_l(3 * 8, h);
+        sycl::local_accessor<float, 1> sh_o(3 * 8 * INK_HD, h);
+        h.parallel_for(NR2(INK_NKV, 8, 128), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
+            const int b = (int)it.get_group(0), kh = (int)it.get_group(1), tid = (int)it.get_local_id(1);
+            const int sg = tid >> 4, lane = tid & 15;
+            const int hh0 = kh * 3;
+            const float scale = 0.08838834764831845f;
+            float qv[3][8], o_acc[3][8];
+#pragma unroll
+            for (int qg = 0; qg < 3; ++qg) {
+                const float* qp = q_buf + ((size_t)b * INK_NH + (hh0 + qg)) * INK_HD + lane * 8;
+                const sycl::float4 q0 = *reinterpret_cast<const sycl::float4*>(qp + 0);
+                const sycl::float4 q1 = *reinterpret_cast<const sycl::float4*>(qp + 4);
+                qv[qg][0] = q0.x() * scale; qv[qg][1] = q0.y() * scale; qv[qg][2] = q0.z() * scale; qv[qg][3] = q0.w() * scale;
+                qv[qg][4] = q1.x() * scale; qv[qg][5] = q1.y() * scale; qv[qg][6] = q1.z() * scale; qv[qg][7] = q1.w() * scale;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) o_acc[qg][u] = 0.0f;
+            }
+            const int c0 = is_swa ? sycl::max(0, apos - swa_win + 1) : 0;
+            const int n_ctx = sycl::max(0, apos - c0);
+            const int total_k = n_ctx + 8;
+            float m_max[3] = {-1e30f, -1e30f, -1e30f};
+            float l_sum[3] = {0.0f, 0.0f, 0.0f};
+            const size_t sbase = (size_t)slot * kv_stride;
+
+            for (int idx = sg; idx < total_k; idx += 8) {
+                float kv[8], vv[8];
+                if (idx < n_ctx) {
+                    const int pos = c0 + idx;
+                    const size_t off = ((sbase + pos) * INK_NKV + kh) * INK_HD + lane * 8;
+                    const sycl::vec<half, 8> kh8 = *reinterpret_cast<const sycl::vec<half, 8>*>(ctx_k + off);
+                    const sycl::vec<half, 8> vh8 = *reinterpret_cast<const sycl::vec<half, 8>*>(ctx_v + off);
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) { kv[u] = (float)kh8[u]; vv[u] = (float)vh8[u]; }
+                } else {
+                    const int db = idx - n_ctx;
+                    const size_t off = ((size_t)db * INK_NKV + kh) * INK_HD + lane * 8;
+                    const sycl::float4 k0 = *reinterpret_cast<const sycl::float4*>(kd_buf + off + 0);
+                    const sycl::float4 k1 = *reinterpret_cast<const sycl::float4*>(kd_buf + off + 4);
+                    const sycl::float4 v0 = *reinterpret_cast<const sycl::float4*>(vd_buf + off + 0);
+                    const sycl::float4 v1 = *reinterpret_cast<const sycl::float4*>(vd_buf + off + 4);
+                    kv[0] = k0.x(); kv[1] = k0.y(); kv[2] = k0.z(); kv[3] = k0.w();
+                    kv[4] = k1.x(); kv[5] = k1.y(); kv[6] = k1.z(); kv[7] = k1.w();
+                    vv[0] = v0.x(); vv[1] = v0.y(); vv[2] = v0.z(); vv[3] = v0.w();
+                    vv[4] = v1.x(); vv[5] = v1.y(); vv[6] = v1.z(); vv[7] = v1.w();
+                }
+#pragma unroll
+                for (int qg = 0; qg < 3; ++qg) {
+                    float dt = 0.0f;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) dt = sycl::fma(qv[qg][u], kv[u], dt);
+                    const float sc = sg_sum(it, dt);
+                    const float mn = sycl::fmax(m_max[qg], sc);
+                    const float corr = sycl::exp(m_max[qg] - mn);
+                    const float p = sycl::exp(sc - mn);
+                    l_sum[qg] = l_sum[qg] * corr + p;
+                    m_max[qg] = mn;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) o_acc[qg][u] = sycl::fma(o_acc[qg][u], corr, p * vv[u]);
+                }
+            }
+#pragma unroll
+            for (int qg = 0; qg < 3; ++qg) {
+                if (lane == 0) { sh_m[qg * 8 + sg] = m_max[qg]; sh_l[qg * 8 + sg] = l_sum[qg]; }
+#pragma unroll
+                for (int u = 0; u < 8; ++u) sh_o[(qg * 8 + sg) * INK_HD + lane * 8 + u] = o_acc[qg][u];
+            }
+            sycl::group_barrier(it.get_group());
+            if (sg < 3) {
+                const int qg = sg;
+                float gm = -1e30f;
+                for (int s = 0; s < 8; ++s) gm = sycl::fmax(gm, sh_m[qg * 8 + s]);
+                float gl = 0.0f, go[8] = {};
+                for (int s = 0; s < 8; ++s) {
+                    const float w = sycl::exp(sh_m[qg * 8 + s] - gm);
+                    gl += sh_l[qg * 8 + s] * w;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) go[u] += sh_o[(qg * 8 + s) * INK_HD + lane * 8 + u] * w;
+                }
+                const float il = 1.0f / gl;
+                float* op = out_buf + ((size_t)b * INK_NH + (hh0 + qg)) * INK_HD + lane * 8;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) op[u] = go[u] * il;
+            }
+        });
+    });
+}
+
 inline void k_dspark_block_attn_sg16(const float* q_buf, const float* kd_buf, const float* vd_buf,
                                      const half* ctx_k, const half* ctx_v, float* out_buf,
                                      int slot, int apos, int is_swa, int swa_win, int kv_stride) {
+    if (ink_sycl_dspark_group_enabled()) {
+        k_dspark_block_attn_grouped_sg16(q_buf, kd_buf, vd_buf, ctx_k, ctx_v, out_buf,
+                                         slot, apos, is_swa, swa_win, kv_stride);
+        return;
+    }
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh_m(8, h);
         sycl::local_accessor<float, 1> sh_l(8, h);
