@@ -389,6 +389,55 @@ inline void dfree(void* p) {
     }
     sycl::free(p, Q());
 }
+// Single-slab 256B-aligned device USM arena (ported from Qwen dflash2.cpp slab_).
+// Minimizes live Level Zero USM allocations (Intel i915/L0 launch latency grows with live alloc count).
+struct InkSyDeviceArena {
+    uint8_t* base = nullptr;
+    size_t capacity = 0;
+    size_t cursor = 0;
+
+    static constexpr size_t align_up(size_t n, size_t a = 256) noexcept {
+        return (n + a - 1) & ~(a - 1);
+    }
+
+    // Pass 1: accumulate required bytes (256B aligned per sub-buffer)
+    template <class T>
+    void reserve(size_t count) noexcept {
+        const size_t cnt = count ? count : 1;
+        capacity += align_up(cnt * sizeof(T));
+    }
+
+    // Allocate the single backing device slab
+    void allocate() {
+        const size_t cap = capacity;
+        free_all();
+        capacity = cap;
+        if (capacity > 0) {
+            base = dalloc<uint8_t>(capacity);
+            cursor = 0;
+        }
+    }
+
+    // Pass 2: carve out 256B-aligned typed pointers from the single slab
+    template <class T>
+    T* claim(size_t count) noexcept {
+        const size_t cnt = count ? count : 1;
+        const size_t bytes = align_up(cnt * sizeof(T));
+        T* ptr = reinterpret_cast<T*>(base + cursor);
+        cursor += bytes;
+        return ptr;
+    }
+
+    void free_all() {
+        if (base) {
+            dfree(base);
+            base = nullptr;
+        }
+        capacity = 0;
+        cursor = 0;
+    }
+};
+
 inline void h2d(void* d, const void* h, size_t b) { if (b) Q().memcpy(d, h, b); }
 inline void h2d_sync(void* d, const void* h, size_t b) { if (b) Q().memcpy(d, h, b).wait(); }
 inline void d2h(void* h, const void* d, size_t b) { if (b) Q().memcpy(h, d, b); }

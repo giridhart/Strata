@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "ink_sy_codecs.h"
+#include "ink_sy_esimd.h"
 #include "ink_sy_intelarc_xmx.h"
 #include "ink_sy_ops.h"
 
@@ -373,6 +374,60 @@ void BM_Prefill_Q8Row_XMX_JM(benchmark::State& state) {
 #endif
 }
 
+void BM_Prefill_Q8Row_ESIMD_DPAS(benchmark::State& state) {
+#if INK_SY_HAS_ESIMD_DPAS
+    if (!Q().get_device().has(sycl::aspect::ext_intel_matrix)) {
+        state.SkipWithMessage("Device lacks ext_intel_matrix");
+        return;
+    }
+    const int N = (int)state.range(0);
+    const int K = (int)state.range(1);
+    const int M = (int)state.range(2);
+    const size_t w_bytes = (size_t)N * 4 + (size_t)N * K;
+
+    InkSyDeviceArena arena;
+    arena.reserve<uint8_t>(w_bytes);
+    arena.reserve<float>((size_t)M * K);
+    arena.reserve<int8_t>((size_t)M * K);
+    arena.reserve<float>((size_t)M);
+    arena.reserve<float>((size_t)M * N);
+    arena.allocate();
+    uint8_t* d_W = arena.claim<uint8_t>(w_bytes);
+    float* d_X = arena.claim<float>((size_t)M * K);
+    int8_t* d_xq = arena.claim<int8_t>((size_t)M * K);
+    float* d_xsc = arena.claim<float>((size_t)M);
+    float* d_Y = arena.claim<float>((size_t)M * N);
+    Q().memset(d_W, 0x11, w_bytes);
+    Q().fill(d_X, 0.25f, (size_t)M * K);
+    Q().wait();
+
+    for (int w = 0; w < 3; ++w) {
+        k_quantize_x_q8_sg16(d_X, M, K, d_xq, d_xsc);
+        k_esimd_gemm_q8row_s8(Q(), d_W, N, K, N, d_xq, d_xsc, d_Y, M);
+    }
+    Q().wait_and_throw();
+
+    const double flops = 2.0 * (double)M * (double)N * (double)K;
+    const size_t bytes = w_bytes + (size_t)M * K * sizeof(float) + (size_t)M * N * sizeof(float);
+    for (auto _ : state) {
+        auto t0 = std::chrono::steady_clock::now();
+        k_quantize_x_q8_sg16(d_X, M, K, d_xq, d_xsc);
+        k_esimd_gemm_q8row_s8(Q(), d_W, N, K, N, d_xq, d_xsc, d_Y, M);
+        Q().wait();
+        auto t1 = std::chrono::steady_clock::now();
+        state.SetIterationTime(std::chrono::duration<double>(t1 - t0).count());
+    }
+    state.SetBytesProcessed((int64_t)state.iterations() * (int64_t)bytes);
+    state.counters["GB/s"] = benchmark::Counter((double)state.iterations() * (double)bytes / 1e9,
+                                                benchmark::Counter::kIsRate);
+    state.counters["TFLOPS"] = benchmark::Counter((double)state.iterations() * flops / 1e12,
+                                                  benchmark::Counter::kIsRate);
+    arena.free_all();
+#else
+    state.SkipWithMessage("INK_SY_HAS_ESIMD_DPAS=0");
+#endif
+}
+
 void BM_Prefill_MX8_XMX_JM(benchmark::State& state) {
 #if INK_SY_HAS_JOINT_MATRIX
     if (!Q().get_device().has(sycl::aspect::ext_intel_matrix)) {
@@ -445,7 +500,10 @@ void BM_Attn_GQA_Decode(benchmark::State& state) {
     Q().wait();
 
     auto run_once = [&]() {
-        if (grouped) {
+        if (grouped == 2) {
+            k_relpos_sink_gqa_splitk_sg16(d_q, d_r, d_rel, d_sinks, d_gate, d_kc, d_vc,
+                                          d_slots, d_pos, d_out, 0, swa_win, rel_extent, kv_stride, 8);
+        } else if (grouped == 1) {
             k_relpos_sink_gqa_grouped_sg16(d_q, d_r, d_rel, d_sinks, d_gate, d_kc, d_vc,
                                            d_slots, d_pos, d_out, M, 0, swa_win, rel_extent, kv_stride);
         } else {
@@ -484,8 +542,9 @@ BENCHMARK(BM_Dense_MX8)->Args({4096, 2304, 1})->Args({4096, 2304, 4})->UseManual
 BENCHMARK(BM_Dense_S4K)->Args({2304, 2304, 1})->Args({2304, 2304, 4})->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Prefill_Q8Row_GEMM)->Args({2304, 2304, 16})->Args({2304, 2304, 64})->Args({2304, 2304, 128})->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Prefill_Q8Row_XMX_JM)->Args({2304, 2304, 16})->Args({2304, 2304, 64})->Args({2304, 2304, 128})->UseManualTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_Prefill_Q8Row_ESIMD_DPAS)->Args({2304, 2304, 16})->Args({2304, 2304, 64})->Args({2304, 2304, 128})->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Prefill_MX8_XMX_JM)->Args({2304, 2304, 64, 0})->Args({2304, 2304, 64, 1})->Args({4096, 2304, 64, 0})->Args({4096, 2304, 64, 1})->UseManualTime()->Unit(benchmark::kMicrosecond);
-BENCHMARK(BM_Attn_GQA_Decode)->Args({1024, 0})->Args({1024, 1})->Args({4096, 0})->Args({4096, 1})->UseManualTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_Attn_GQA_Decode)->Args({1024, 0})->Args({1024, 1})->Args({1024, 2})->Args({4096, 0})->Args({4096, 1})->Args({4096, 2})->Args({8192, 0})->Args({8192, 1})->Args({8192, 2})->UseManualTime()->Unit(benchmark::kMicrosecond);
 
 }  // namespace
 

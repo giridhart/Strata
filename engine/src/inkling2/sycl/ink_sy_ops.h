@@ -405,6 +405,178 @@ inline void k_relpos_sink_gqa_grouped_sg16(
     });
 }
 
+// Opt-in Active-Chunk-Bounded Split-K FlashDecoding Attention for long-context M==1 decode
+// (STRATA_INK_SYCL_SPLITK_ATTN=1, ported from Qwen qsa_decode_attn.cpp STRATA_ATTN_MERGE_ACTIVE).
+// Splits [k_start, k_end) across S=4..8 chunks per KV head (32..64 WGs total) with 3:1 GQA grouping
+// and 16B vectorized KV loads to saturate Xe2 memory bandwidth at 2K..128K context.
+inline bool ink_sycl_splitk_attn_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("STRATA_INK_SYCL_SPLITK_ATTN");
+        return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+    }();
+    return enabled;
+}
+
+struct InkSplitKAttnScratch {
+    static constexpr int kMaxSplits = 8;
+    float* part_m = nullptr;  // [INK_NH, kMaxSplits]
+    float* part_l = nullptr;  // [INK_NH, kMaxSplits]
+    float* part_o = nullptr;  // [INK_NH, kMaxSplits, INK_HD]
+    InkSyDeviceArena arena;
+    void ensure() {
+        if (part_m) return;
+        arena.reserve<float>(INK_NH * kMaxSplits);
+        arena.reserve<float>(INK_NH * kMaxSplits);
+        arena.reserve<float>(INK_NH * kMaxSplits * INK_HD);
+        arena.allocate();
+        part_m = arena.claim<float>(INK_NH * kMaxSplits);
+        part_l = arena.claim<float>(INK_NH * kMaxSplits);
+        part_o = arena.claim<float>(INK_NH * kMaxSplits * INK_HD);
+    }
+};
+
+inline InkSplitKAttnScratch& splitk_attn_scratch() {
+    static InkSplitKAttnScratch s;
+    s.ensure();
+    return s;
+}
+
+inline void k_relpos_sink_gqa_splitk_sg16(
+    const float* q_buf, const float* r_buf, const float* rel_proj_pad, const float* sinks_buf,
+    const float* gate_buf, const half* k_cache, const half* v_cache,
+    const int* slot_ids, const int* pos_buf, float* attn_out,
+    int is_swa, int swa_win, int rel_extent, int kv_stride, int n_splits = 8) {
+    const int S = std::max(1, std::min(n_splits, InkSplitKAttnScratch::kMaxSplits));
+    auto& sc = splitk_attn_scratch();
+    float* part_m = sc.part_m;
+    float* part_l = sc.part_l;
+    float* part_o = sc.part_o;
+    const float scale = 1.0f / std::sqrt((float)INK_HD);
+    const int swa_mask = (swa_win > 0) ? (swa_win - 1) : 1023;
+
+    // Pass 1: 8 KV heads x S splits = up to 64 WGs, 3:1 GQA grouped + 16B vectorized KV loads
+    Q().submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh_m(3 * 8, h);
+        sycl::local_accessor<float, 1> sh_l(3 * 8, h);
+        sycl::local_accessor<float, 1> sh_o(3 * 8 * INK_HD, h);
+        sycl::local_accessor<float, 1> sh_r(3 * 16, h);
+        h.parallel_for(NR2(INK_NKV, (size_t)S, 128), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
+            const int sp = (int)it.get_group(0), kh = (int)it.get_group(1);
+            const int tid = (int)it.get_local_id(1);
+            const int sg = tid >> 4, lane = tid & 15;
+            const int head0 = kh * 3;
+            const int slot = slot_ids[0], qpos = pos_buf[0];
+
+            if (tid < 48) {
+                const int qg = tid >> 4, rl = tid & 15;
+                sh_r[tid] = r_buf[(size_t)(head0 + qg) * INK_DREL + rl];
+            }
+            sycl::group_barrier(it.get_group());
+
+            const int k_start = is_swa ? sycl::max(0, qpos - swa_win + 1) : 0;
+            const int k_end = qpos + 1;
+            const int total_len = k_end - k_start;
+            const int chunk = (total_len + S - 1) / S;
+            const int c_start = k_start + sp * chunk;
+            const int c_end = sycl::min(k_end, c_start + chunk);
+
+            float qv[3][8], o_acc[3][8];
+#pragma unroll
+            for (int qg = 0; qg < 3; ++qg) {
+                const float* qp = q_buf + (size_t)(head0 + qg) * INK_HD + lane * 8;
+                const sycl::float4 q0 = *reinterpret_cast<const sycl::float4*>(qp + 0);
+                const sycl::float4 q1 = *reinterpret_cast<const sycl::float4*>(qp + 4);
+                qv[qg][0] = q0.x() * scale; qv[qg][1] = q0.y() * scale; qv[qg][2] = q0.z() * scale; qv[qg][3] = q0.w() * scale;
+                qv[qg][4] = q1.x() * scale; qv[qg][5] = q1.y() * scale; qv[qg][6] = q1.z() * scale; qv[qg][7] = q1.w() * scale;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) o_acc[qg][u] = 0.0f;
+            }
+
+            float m_max[3] = {-1e30f, -1e30f, -1e30f};
+            float l_sum[3] = {0.0f, 0.0f, 0.0f};
+            const size_t slot_base = (size_t)slot * kv_stride;
+
+            for (int k = c_start + sg; k < c_end; k += 8) {
+                const int kidx = is_swa ? (k & swa_mask) : k;
+                const size_t kv_off = ((slot_base + kidx) * INK_NKV + kh) * INK_HD + lane * 8;
+                const sycl::vec<half, 8> kh8 = *reinterpret_cast<const sycl::vec<half, 8>*>(k_cache + kv_off);
+                const sycl::vec<half, 8> vh8 = *reinterpret_cast<const sycl::vec<half, 8>*>(v_cache + kv_off);
+                float kv[8], vv[8];
+#pragma unroll
+                for (int u = 0; u < 8; ++u) { kv[u] = (float)kh8[u]; vv[u] = (float)vh8[u]; }
+                const int dist = sycl::min(qpos - k, rel_extent);
+                const float rp_val = rel_proj_pad[(size_t)lane * 1025 + dist];
+#pragma unroll
+                for (int qg = 0; qg < 3; ++qg) {
+                    float dt = 0.0f;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) dt = sycl::fma(qv[qg][u], kv[u], dt);
+                    float sc_v = sg_sum(it, dt);
+                    sc_v += sg_sum(it, sh_r[qg * 16 + lane] * rp_val);
+                    const float mn = sycl::fmax(m_max[qg], sc_v);
+                    const float corr = sycl::exp(m_max[qg] - mn);
+                    const float p = sycl::exp(sc_v - mn);
+                    l_sum[qg] = l_sum[qg] * corr + p;
+                    m_max[qg] = mn;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) o_acc[qg][u] = sycl::fma(o_acc[qg][u], corr, p * vv[u]);
+                }
+            }
+
+#pragma unroll
+            for (int qg = 0; qg < 3; ++qg) {
+                if (lane == 0) { sh_m[qg * 8 + sg] = m_max[qg]; sh_l[qg * 8 + sg] = l_sum[qg]; }
+#pragma unroll
+                for (int u = 0; u < 8; ++u) sh_o[(qg * 8 + sg) * INK_HD + lane * 8 + u] = o_acc[qg][u];
+            }
+            sycl::group_barrier(it.get_group());
+
+            if (sg < 3) {
+                const int qg = sg;
+                const int head = head0 + qg;
+                float gm = -1e30f;
+                for (int s = 0; s < 8; ++s) gm = sycl::fmax(gm, sh_m[qg * 8 + s]);
+                float gl = 0.0f, go[8] = {};
+                for (int s = 0; s < 8; ++s) {
+                    const float w = sycl::exp(sh_m[qg * 8 + s] - gm);
+                    gl += sh_l[qg * 8 + s] * w;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) go[u] += sh_o[(qg * 8 + s) * INK_HD + lane * 8 + u] * w;
+                }
+                const size_t pidx = (size_t)head * InkSplitKAttnScratch::kMaxSplits + sp;
+                if (lane == 0) { part_m[pidx] = gm; part_l[pidx] = gl; }
+                float* po = part_o + pidx * INK_HD + lane * 8;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) po[u] = go[u];
+            }
+        });
+    });
+
+    // Pass 2: Active-chunk merge + sink + sigmoid gate (24 WGs x 128 threads = 1 dim/thread)
+    Q().parallel_for(NR(INK_NH, 128), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        const int head = (int)it.get_group(0);
+        const int d = (int)it.get_local_id(0);
+        const float sink = sinks_buf[head];
+        float gm = sink;
+        const size_t base = (size_t)head * InkSplitKAttnScratch::kMaxSplits;
+        for (int sp = 0; sp < S; ++sp) {
+            if (part_l[base + sp] > 0.0f) gm = sycl::fmax(gm, part_m[base + sp]);
+        }
+        float gl = sycl::exp(sink - gm);
+        float go = 0.0f;
+        for (int sp = 0; sp < S; ++sp) {
+            const float pl = part_l[base + sp];
+            if (pl > 0.0f) {
+                const float w = sycl::exp(part_m[base + sp] - gm);
+                gl += pl * w;
+                go = sycl::fma(part_o[(base + sp) * INK_HD + d], w, go);
+            }
+        }
+        const float g = gate_buf[(size_t)head * INK_HD + d];
+        attn_out[(size_t)head * INK_HD + d] = (go / gl) / (1.0f + sycl::exp(-g));
+    });
+}
+
 // Fused RelPos + Sink 24:8 GQA Flash Attention + Sigmoid Gate (SG16: 8 SGs = 128 threads, 8 dims/lane!)
 inline void k_relpos_sink_gqa_sg16(
     const float* q_buf, const float* r_buf, const float* rel_proj_pad, const float* sinks_buf,
@@ -412,6 +584,12 @@ inline void k_relpos_sink_gqa_sg16(
     const int* slot_ids, const int* pos_buf, float* attn_out,
     int M, int is_swa, int swa_win, int rel_extent, int kv_stride) {
     if (M <= 0) return;
+    if (M == 1 && ink_sycl_splitk_attn_enabled()) {
+        k_relpos_sink_gqa_splitk_sg16(q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf,
+                                      k_cache, v_cache, slot_ids, pos_buf, attn_out,
+                                      is_swa, swa_win, rel_extent, kv_stride, 8);
+        return;
+    }
     if (ink_sycl_gqa_group_enabled()) {
         k_relpos_sink_gqa_grouped_sg16(q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf,
                                        k_cache, v_cache, slot_ids, pos_buf, attn_out,

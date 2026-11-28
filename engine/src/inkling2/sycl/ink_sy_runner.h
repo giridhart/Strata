@@ -27,6 +27,7 @@
 #include "ink_sy_common.h"
 #include "ink_sy_dspark.h"
 #include "ink_sy_dflash2.h"
+#include "ink_sy_esimd.h"
 #include "ink_sy_fit.h"
 #include "ink_sy_hybrid.h"
 #include "ink_sy_intelarc_xmx.h"
@@ -584,6 +585,10 @@ struct InkSyRunner {
                 else k_linear_bf16_sg16(reinterpret_cast<const uint16_t*>(ti.dev_ptr), N, K, X, Y, M);
                 break;
             case FMT_Q8ROW:
+                if (ink_sycl_esimd_gemm_enabled() && M >= 16 && (K & 31) == 0) {
+                    k_quantize_x_q8_sg16(X, M, K, xq_s8_dev, xsc_dev);
+                    if (k_esimd_gemm_q8row_s8(Q(), ti.dev_ptr, N, K, (int)ti.rows(), xq_s8_dev, xsc_dev, Y, M)) break;
+                }
 #if INK_SY_HAS_JOINT_MATRIX
                 if (acfg.use_joint_matrix_xmx && M >= 16 && (K & 31) == 0) {
                     k_quantize_x_q8_sg16(X, M, K, xq_s8_dev, xsc_dev);

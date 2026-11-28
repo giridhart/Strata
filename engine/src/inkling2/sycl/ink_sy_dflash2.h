@@ -835,66 +835,107 @@ struct InkSyDFlash2 {
             return d;
         };
 
-        if (!(fc_q8 = load_q8("fc.weight", df2_cfg::kH, 4 * df2_cfg::kH))) return false;
-        if (!(hidden_norm = load_f32("hidden_norm.weight", df2_cfg::kH))) return false;
-        if (!(final_norm = load_f32("norm.weight", df2_cfg::kH))) return false;
-        if (!(sel_h_proj = load_f32("candidate_selector.hidden_projection.weight", (size_t)df2_cfg::kRank * df2_cfg::kH))) return false;
-        if (!(pred_cb = load_bf16_raw("candidate_selector.predecessor_codebook", (size_t)df2_cfg::kV * df2_cfg::kRank))) return false;
-        if (!(succ_cb = load_bf16_raw("candidate_selector.successor_codebook", (size_t)df2_cfg::kV * df2_cfg::kRank))) return false;
+        auto fail_load = [&]() -> bool {
+            release();
+            return false;
+        };
+
+        if (!(fc_q8 = load_q8("fc.weight", df2_cfg::kH, 4 * df2_cfg::kH))) return fail_load();
+        if (!(hidden_norm = load_f32("hidden_norm.weight", df2_cfg::kH))) return fail_load();
+        if (!(final_norm = load_f32("norm.weight", df2_cfg::kH))) return fail_load();
+        if (!(sel_h_proj = load_f32("candidate_selector.hidden_projection.weight", (size_t)df2_cfg::kRank * df2_cfg::kH))) return fail_load();
+        if (!(pred_cb = load_bf16_raw("candidate_selector.predecessor_codebook", (size_t)df2_cfg::kV * df2_cfg::kRank))) return fail_load();
+        if (!(succ_cb = load_bf16_raw("candidate_selector.successor_codebook", (size_t)df2_cfg::kV * df2_cfg::kRank))) return fail_load();
 
         for (int l = 0; l < df2_cfg::kL; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             auto& ly = layers[l];
-            if (!(ly.in_norm        = load_f32(p + "input_layernorm.weight", df2_cfg::kH))) return false;
-            if (!(ly.post_norm      = load_f32(p + "post_attention_layernorm.weight", df2_cfg::kH))) return false;
-            if (!(ly.attn_conv_proj = load_q8 (p + "attention_conv.kernel_projection.weight", df2_cfg::kDyn, df2_cfg::kH))) return false;
-            if (!(ly.attn_conv_base = load_f32(p + "attention_conv.base_kernel", 4ul * df2_cfg::kH))) return false;
-            if (!(ly.mlp_conv_proj  = load_q8 (p + "mlp_conv.kernel_projection.weight", df2_cfg::kDyn, df2_cfg::kH))) return false;
-            if (!(ly.mlp_conv_base  = load_f32(p + "mlp_conv.base_kernel", 4ul * df2_cfg::kH))) return false;
-            if (!(ly.wq             = load_q8 (p + "self_attn.q_proj.weight", df2_cfg::kQ, df2_cfg::kH))) return false;
-            if (!(ly.wk             = load_q8 (p + "self_attn.k_proj.weight", df2_cfg::kKV, df2_cfg::kH))) return false;
-            if (!(ly.wv             = load_q8 (p + "self_attn.v_proj.weight", df2_cfg::kKV, df2_cfg::kH))) return false;
-            if (!(ly.wo             = load_q8 (p + "self_attn.o_proj.weight", df2_cfg::kH, df2_cfg::kQ))) return false;
-            if (!(ly.q_norm         = load_f32(p + "self_attn.q_norm.weight", df2_cfg::kHD))) return false;
-            if (!(ly.k_norm         = load_f32(p + "self_attn.k_norm.weight", df2_cfg::kHD))) return false;
-            if (!(ly.w_gate         = load_q8 (p + "mlp.gate_proj.weight", df2_cfg::kFF, df2_cfg::kH))) return false;
-            if (!(ly.w_up           = load_q8 (p + "mlp.up_proj.weight", df2_cfg::kFF, df2_cfg::kH))) return false;
-            if (!(ly.w_dn           = load_q8 (p + "mlp.down_proj.weight", df2_cfg::kH, df2_cfg::kFF))) return false;
-
-            const size_t ring_e = (size_t)max_slots * df2_cfg::kRingCap * df2_cfg::kKV;
-            ring_k[l] = track_dalloc<half>(ring_e);
-            ring_v[l] = track_dalloc<half>(ring_e);
+            if (!(ly.in_norm        = load_f32(p + "input_layernorm.weight", df2_cfg::kH))) return fail_load();
+            if (!(ly.post_norm      = load_f32(p + "post_attention_layernorm.weight", df2_cfg::kH))) return fail_load();
+            if (!(ly.attn_conv_proj = load_q8 (p + "attention_conv.kernel_projection.weight", df2_cfg::kDyn, df2_cfg::kH))) return fail_load();
+            if (!(ly.attn_conv_base = load_f32(p + "attention_conv.base_kernel", 4ul * df2_cfg::kH))) return fail_load();
+            if (!(ly.mlp_conv_proj  = load_q8 (p + "mlp_conv.kernel_projection.weight", df2_cfg::kDyn, df2_cfg::kH))) return fail_load();
+            if (!(ly.mlp_conv_base  = load_f32(p + "mlp_conv.base_kernel", 4ul * df2_cfg::kH))) return fail_load();
+            if (!(ly.wq             = load_q8 (p + "self_attn.q_proj.weight", df2_cfg::kQ, df2_cfg::kH))) return fail_load();
+            if (!(ly.wk             = load_q8 (p + "self_attn.k_proj.weight", df2_cfg::kKV, df2_cfg::kH))) return fail_load();
+            if (!(ly.wv             = load_q8 (p + "self_attn.v_proj.weight", df2_cfg::kKV, df2_cfg::kH))) return fail_load();
+            if (!(ly.wo             = load_q8 (p + "self_attn.o_proj.weight", df2_cfg::kH, df2_cfg::kQ))) return fail_load();
+            if (!(ly.q_norm         = load_f32(p + "self_attn.q_norm.weight", df2_cfg::kHD))) return fail_load();
+            if (!(ly.k_norm         = load_f32(p + "self_attn.k_norm.weight", df2_cfg::kHD))) return fail_load();
+            if (!(ly.w_gate         = load_q8 (p + "mlp.gate_proj.weight", df2_cfg::kFF, df2_cfg::kH))) return fail_load();
+            if (!(ly.w_up           = load_q8 (p + "mlp.up_proj.weight", df2_cfg::kFF, df2_cfg::kH))) return fail_load();
+            if (!(ly.w_dn           = load_q8 (p + "mlp.down_proj.weight", df2_cfg::kH, df2_cfg::kFF))) return fail_load();
         }
 
-        // Scratch allocations for Block-8 draft + chunked ingest (256-token chunks keep ingest scratch ~12 MiB!)
+        // Single-slab 256B-aligned USM arena for all 5 KV rings + 26 work/scratch buffers
+        // (ported from Qwen dflash2.cpp slab_ to minimize live Level Zero USM allocations!)
         max_ing_m = 256;
-        d_cat9216 = track_dalloc<float>((size_t)max_ing_m * 4 * df2_cfg::kH);
-        d_ing_h   = track_dalloc<float>((size_t)max_ing_m * df2_cfg::kH);
-        d_ing_k   = track_dalloc<float>((size_t)max_ing_m * df2_cfg::kKV);
-        d_ing_v   = track_dalloc<float>((size_t)max_ing_m * df2_cfg::kKV);
+        const size_t ring_e = (size_t)max_slots * df2_cfg::kRingCap * df2_cfg::kKV;
+        InkSyDeviceArena work_arena;
+        for (int l = 0; l < df2_cfg::kL; ++l) {
+            work_arena.reserve<half>(ring_e);
+            work_arena.reserve<half>(ring_e);
+        }
+        work_arena.reserve<float>((size_t)max_ing_m * 4 * df2_cfg::kH);
+        work_arena.reserve<float>((size_t)max_ing_m * df2_cfg::kH);
+        work_arena.reserve<float>((size_t)max_ing_m * df2_cfg::kKV);
+        work_arena.reserve<float>((size_t)max_ing_m * df2_cfg::kKV);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kH);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kH);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kH);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kDyn);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kQ);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kKV);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kKV);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kQ);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kH);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kFF);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kFF);
+        work_arena.reserve<float>(df2_cfg::kBlock * df2_cfg::kFF);
+        work_arena.reserve<float>(7ul * df2_cfg::kRank);
+        work_arena.reserve<float>(7ul * df2_cfg::kV);
+        work_arena.reserve<float>(7ul * df2_cfg::kTopK);
+        work_arena.reserve<int32_t>(7ul * df2_cfg::kTopK);
+        work_arena.reserve<float>(7);
+        work_arena.reserve<float>(7);
+        work_arena.reserve<int32_t>(7);
+        work_arena.reserve<float>(7);
+        work_arena.reserve<int8_t>((size_t)max_ing_m * 4 * df2_cfg::kH);
+        work_arena.reserve<float>(max_ing_m);
 
-        b_x      = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kH);
-        b_xn     = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kH);
-        b_xp     = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kH);
-        b_dyn    = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kDyn);
-        b_q      = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kQ);
-        b_k      = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kKV);
-        b_v      = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kKV);
-        b_ao     = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kQ);
-        b_z      = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kH);
-        b_mg     = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kFF);
-        b_mu     = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kFF);
-        b_mh     = track_dalloc<float>(df2_cfg::kBlock * df2_cfg::kFF);
-        b_gproj  = track_dalloc<float>(7ul * df2_cfg::kRank);
-        b_raw_lg = track_dalloc<float>(7ul * df2_cfg::kV);
-        b_top_v  = track_dalloc<float>(7ul * df2_cfg::kTopK);
-        b_top_i  = track_dalloc<int32_t>(7ul * df2_cfg::kTopK);
-        b_tail_m = track_dalloc<float>(7);
-        b_tail_l = track_dalloc<float>(7);
-        b_draft  = track_dalloc<int32_t>(7);
-        b_conf   = track_dalloc<float>(7);
-        b_xq     = track_dalloc<int8_t>((size_t)max_ing_m * 4 * df2_cfg::kH);
-        b_xsc    = track_dalloc<float>(max_ing_m);
+        work_arena.allocate();
+        owned_ptrs.push_back(work_arena.base);
+
+        for (int l = 0; l < df2_cfg::kL; ++l) {
+            ring_k[l] = work_arena.claim<half>(ring_e);
+            ring_v[l] = work_arena.claim<half>(ring_e);
+        }
+        d_cat9216 = work_arena.claim<float>((size_t)max_ing_m * 4 * df2_cfg::kH);
+        d_ing_h   = work_arena.claim<float>((size_t)max_ing_m * df2_cfg::kH);
+        d_ing_k   = work_arena.claim<float>((size_t)max_ing_m * df2_cfg::kKV);
+        d_ing_v   = work_arena.claim<float>((size_t)max_ing_m * df2_cfg::kKV);
+        b_x       = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kH);
+        b_xn      = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kH);
+        b_xp      = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kH);
+        b_dyn     = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kDyn);
+        b_q       = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kQ);
+        b_k       = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kKV);
+        b_v       = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kKV);
+        b_ao      = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kQ);
+        b_z       = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kH);
+        b_mg      = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kFF);
+        b_mu      = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kFF);
+        b_mh      = work_arena.claim<float>(df2_cfg::kBlock * df2_cfg::kFF);
+        b_gproj   = work_arena.claim<float>(7ul * df2_cfg::kRank);
+        b_raw_lg  = work_arena.claim<float>(7ul * df2_cfg::kV);
+        b_top_v   = work_arena.claim<float>(7ul * df2_cfg::kTopK);
+        b_top_i   = work_arena.claim<int32_t>(7ul * df2_cfg::kTopK);
+        b_tail_m  = work_arena.claim<float>(7);
+        b_tail_l  = work_arena.claim<float>(7);
+        b_draft   = work_arena.claim<int32_t>(7);
+        b_conf    = work_arena.claim<float>(7);
+        b_xq      = work_arena.claim<int8_t>((size_t)max_ing_m * 4 * df2_cfg::kH);
+        b_xsc     = work_arena.claim<float>(max_ing_m);
 
         wait();
         loaded = true;

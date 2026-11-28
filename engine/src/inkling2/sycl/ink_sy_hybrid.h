@@ -862,12 +862,13 @@ struct InkSyHybridEngine {
                     const int nxt = cur ^ 1;
 
                     if (ci + 1 < cold.size()) {
-                        if (comp_valid[nxt]) comp_ev[nxt].wait();
+                        // Device-side event barrier avoids stalling host CPU on every cold expert
+                        if (comp_valid[nxt]) Q_copy().ext_oneapi_submit_barrier({comp_ev[nxt]});
                         const int ngid = cold[ci + 1].gid;
                         dma_ev[nxt] = Q_copy().memcpy(stage_vram[nxt], mod->host_body_ptrs[ngid], mod->expert_body_bytes[ngid]);
                     }
 
-                    dma_ev[cur].wait();
+                    Q().ext_oneapi_submit_barrier({dma_ev[cur]});
                     InkSyExpertDev sed = mod->h_ed[cold[ci].gid];
                     sed.body_ptr = stage_vram[cur];
                     sed.in_vram = 1;

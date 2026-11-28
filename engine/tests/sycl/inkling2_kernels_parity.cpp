@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "ink_sy_codecs.h"
+#include "ink_sy_esimd.h"
 #include "ink_sy_intelarc_xmx.h"
 #include "ink_sy_ops.h"
 
@@ -698,9 +699,59 @@ static bool test_audit_fixes_and_opts(std::mt19937& rng) {
                                   compare_arrays(h_Y.data(), h_ref.data(), h_Y.size()), 1e-4f, 1e-4f);
         }
 #endif
+#if INK_SY_HAS_ESIMD_DPAS
+        if (k_esimd_gemm_q8row_s8(Q(), d_W, N, K, N, d_xq, d_xsc, d_Y, M)) {
+            Q().wait_and_throw();
+            Q().memcpy(h_Y.data(), d_Y, h_Y.size() * sizeof(float)).wait();
+            all_ok &= check_stats("Q8_ROW ESIMD DPAS unaligned N=2002 M=1",
+                                  compare_arrays(h_Y.data(), h_ref.data(), h_Y.size()), 1e-4f, 1e-4f);
+        }
+#endif
         sycl::free(d_W, Q()); sycl::free(d_X, Q()); sycl::free(d_xq, Q());
         sycl::free(d_xsc, Q()); sycl::free(d_Y, Q());
     }
+
+    // 2b. ESIMD Zero-SLM INT8 DPAS Q8_ROW GEMM on full Inkling shape (N=2304, K=2304, M=16 & M=64)
+#if INK_SY_HAS_ESIMD_DPAS
+    if (Q().get_device().has(sycl::aspect::ext_intel_matrix)) {
+        const int N = kD, K = kD;
+        const size_t w_bytes = (size_t)N * 4 + (size_t)N * K;
+        std::vector<uint8_t> h_W(w_bytes);
+        float* scales = reinterpret_cast<float*>(h_W.data());
+        int8_t* qw = reinterpret_cast<int8_t*>(h_W.data() + (size_t)N * 4);
+        for (int r = 0; r < N; ++r) scales[r] = sc_dist(rng);
+        for (size_t i = 0; i < (size_t)N * K; ++i) qw[i] = (int8_t)q_dist(rng);
+
+        InkSyDeviceArena arena;
+        arena.reserve<uint8_t>(w_bytes);
+        arena.reserve<float>(64ul * K);
+        arena.reserve<int8_t>(64ul * K);
+        arena.reserve<float>(64ul);
+        arena.reserve<float>(64ul * N);
+        arena.allocate();
+        uint8_t* d_W = arena.claim<uint8_t>(w_bytes);
+        float* d_X = arena.claim<float>(64ul * K);
+        int8_t* d_xq = arena.claim<int8_t>(64ul * K);
+        float* d_xsc = arena.claim<float>(64ul);
+        float* d_Y = arena.claim<float>(64ul * N);
+        Q().memcpy(d_W, h_W.data(), w_bytes).wait();
+
+        for (int M : {16, 64}) {
+            std::vector<float> h_X((size_t)M * K), h_Y((size_t)M * N), h_ref((size_t)M * N);
+            for (auto& v : h_X) v = x_dist(rng);
+            Q().memcpy(d_X, h_X.data(), h_X.size() * sizeof(float)).wait();
+            k_quantize_x_q8_sg16(d_X, M, K, d_xq, d_xsc);
+            k_esimd_gemm_q8row_s8(Q(), d_W, N, K, N, d_xq, d_xsc, d_Y, M);
+            Q().wait_and_throw();
+            Q().memcpy(h_Y.data(), d_Y, h_Y.size() * sizeof(float)).wait();
+            ref_q8row_dp4a(h_W.data(), N, K, h_X.data(), h_ref.data(), M);
+            char label[96];
+            std::snprintf(label, sizeof(label), "Q8_ROW ESIMD DPAS (arena) N=%d K=%d M=%d", N, K, M);
+            all_ok &= check_stats(label, compare_arrays(h_Y.data(), h_ref.data(), h_Y.size()), 1e-4f, 1e-4f);
+        }
+        arena.free_all();
+    }
+#endif
 
     // 3. Odd K % 4 != 0 in k_linear_bf16_sg16 (no OOB read!)
     {
@@ -823,6 +874,20 @@ static bool test_audit_fixes_and_opts(std::mt19937& rng) {
         Q().wait();
         all_ok &= check_stats("GQA 3-head-grouped vs baseline SWA",
                               compare_arrays(h_og.data(), h_ob.data(), h_ob.size()), 1e-5f, 1e-5f);
+
+        // Split-K FlashDecoding M==1 parity vs baseline
+        int h_pos1[1] = {1023};
+        Q().memcpy(d_pos, h_pos1, sizeof(int)).wait();
+        k_relpos_sink_gqa_sg16(d_q, d_r, d_rel, d_sinks, d_gate, d_kc, d_vc,
+                               d_slots, d_pos, d_out_base, 1, 1, swa_win, rel_extent, kv_stride);
+        k_relpos_sink_gqa_splitk_sg16(d_q, d_r, d_rel, d_sinks, d_gate, d_kc, d_vc,
+                                      d_slots, d_pos, d_out_grp, 1, swa_win, rel_extent, kv_stride, 8);
+        Q().wait_and_throw();
+        Q().memcpy(h_ob.data(), d_out_base, (size_t)INK_NH * INK_HD * sizeof(float));
+        Q().memcpy(h_og.data(), d_out_grp, (size_t)INK_NH * INK_HD * sizeof(float));
+        Q().wait();
+        all_ok &= check_stats("GQA Split-K (S=8) vs baseline SWA M=1",
+                              compare_arrays(h_og.data(), h_ob.data(), (size_t)INK_NH * INK_HD), 1e-5f, 1e-5f);
 
         sycl::free(d_q, Q()); sycl::free(d_r, Q()); sycl::free(d_rel, Q());
         sycl::free(d_sinks, Q()); sycl::free(d_gate, Q()); sycl::free(d_kc, Q());
