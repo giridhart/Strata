@@ -447,7 +447,8 @@ void BM_Prefill_MX8_XMX_JM(benchmark::State& state) {
     Q().wait();
 
     auto run_once = [&]() {
-        if (use_vnni) k_jm_gemm_mx8_vnni_sg16(Q(), d_W, N, K, N, d_X, d_Y, M);
+        if (use_vnni == 2) k_esimd_gemm_mx8(Q(), d_W, N, K, N, d_X, d_Y, M);
+        else if (use_vnni == 1) k_jm_gemm_mx8_vnni_sg16(Q(), d_W, N, K, N, d_X, d_Y, M);
         else k_jm_gemm_mx8_sg16(Q(), d_W, N, K, N, d_X, d_Y, M);
     };
     for (int w = 0; w < 3; ++w) run_once();
@@ -530,6 +531,52 @@ void BM_Attn_GQA_Decode(benchmark::State& state) {
     sycl::free(d_vc, Q()); sycl::free(d_slots, Q()); sycl::free(d_pos, Q()); sycl::free(d_out, Q());
 }
 
+void BM_Prefill_BF16_XMX(benchmark::State& state) {
+#if INK_SY_HAS_JOINT_MATRIX
+    if (!Q().get_device().has(sycl::aspect::ext_intel_matrix)) {
+        state.SkipWithMessage("Device lacks ext_intel_matrix");
+        return;
+    }
+    const int N = (int)state.range(0);
+    const int K = (int)state.range(1);
+    const int M = (int)state.range(2);
+    const int mode = (int)state.range(3);  // 0=scalar, 1=JM, 2=JM_VNNI2, 3=ESIMD_BF16_DPAS
+    uint16_t* d_W = sycl::malloc_device<uint16_t>((size_t)N * K, Q());
+    float* d_X = sycl::malloc_device<float>((size_t)M * K, Q());
+    float* d_Y = sycl::malloc_device<float>((size_t)M * N, Q());
+    Q().fill(d_W, (uint16_t)0x3F00u, (size_t)N * K);
+    Q().fill(d_X, 0.25f, (size_t)M * K);
+    Q().wait();
+
+    auto run_once = [&]() {
+        if (mode == 3) k_esimd_gemm_bf16(Q(), d_W, N, K, d_X, d_Y, M);
+        else if (mode == 2) k_jm_gemm_bf16_vnni_sg16(Q(), d_W, N, K, d_X, d_Y, M);
+        else if (mode == 1) k_jm_gemm_bf16_sg16(Q(), d_W, N, K, d_X, d_Y, M);
+        else k_gemm_bf16_sg16(d_W, N, K, d_X, d_Y, M);
+    };
+    for (int w = 0; w < 3; ++w) run_once();
+    Q().wait_and_throw();
+
+    const double flops = 2.0 * (double)M * (double)N * (double)K;
+    const size_t bytes = (size_t)N * K * sizeof(uint16_t) + (size_t)M * K * sizeof(float) + (size_t)M * N * sizeof(float);
+    for (auto _ : state) {
+        auto t0 = std::chrono::steady_clock::now();
+        run_once();
+        Q().wait();
+        auto t1 = std::chrono::steady_clock::now();
+        state.SetIterationTime(std::chrono::duration<double>(t1 - t0).count());
+    }
+    state.SetBytesProcessed((int64_t)state.iterations() * (int64_t)bytes);
+    state.counters["GB/s"] = benchmark::Counter((double)state.iterations() * (double)bytes / 1e9,
+                                                benchmark::Counter::kIsRate);
+    state.counters["TFLOPS"] = benchmark::Counter((double)state.iterations() * flops / 1e12,
+                                                  benchmark::Counter::kIsRate);
+    sycl::free(d_W, Q()); sycl::free(d_X, Q()); sycl::free(d_Y, Q());
+#else
+    state.SkipWithMessage("INK_SY_HAS_JOINT_MATRIX=0");
+#endif
+}
+
 BENCHMARK(BM_MoE_W13_SF4)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MoE_W2_SF4)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MoE_W13_MX8)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
@@ -543,7 +590,8 @@ BENCHMARK(BM_Dense_S4K)->Args({2304, 2304, 1})->Args({2304, 2304, 4})->UseManual
 BENCHMARK(BM_Prefill_Q8Row_GEMM)->Args({2304, 2304, 16})->Args({2304, 2304, 64})->Args({2304, 2304, 128})->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Prefill_Q8Row_XMX_JM)->Args({2304, 2304, 16})->Args({2304, 2304, 64})->Args({2304, 2304, 128})->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Prefill_Q8Row_ESIMD_DPAS)->Args({2304, 2304, 16})->Args({2304, 2304, 64})->Args({2304, 2304, 128})->UseManualTime()->Unit(benchmark::kMicrosecond);
-BENCHMARK(BM_Prefill_MX8_XMX_JM)->Args({2304, 2304, 64, 0})->Args({2304, 2304, 64, 1})->Args({4096, 2304, 64, 0})->Args({4096, 2304, 64, 1})->UseManualTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_Prefill_MX8_XMX_JM)->Args({2304, 2304, 64, 0})->Args({2304, 2304, 64, 1})->Args({2304, 2304, 64, 2})->Args({4096, 2304, 64, 0})->Args({4096, 2304, 64, 1})->Args({4096, 2304, 64, 2})->UseManualTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_Prefill_BF16_XMX)->Args({2304, 2304, 64, 0})->Args({2304, 2304, 64, 1})->Args({2304, 2304, 64, 2})->Args({2304, 2304, 64, 3})->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Attn_GQA_Decode)->Args({1024, 0})->Args({1024, 1})->Args({1024, 2})->Args({4096, 0})->Args({4096, 1})->Args({4096, 2})->Args({8192, 0})->Args({8192, 1})->Args({8192, 2})->UseManualTime()->Unit(benchmark::kMicrosecond);
 
 }  // namespace

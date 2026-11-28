@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "ink_sy_codecs.h"
+#include "ink_sy_intelarc_xmx.h"
 #include "ink_sy_xmx.h"
 #include "ink_sy_common.h"
 
@@ -114,22 +115,43 @@ struct InkSyVision {
         const int gw = pad_w / patch, gh = pad_h / patch;
         const int Np = gw * gh, S = 1 + Np;
         n_tokens = (gh / merge) * (gw / merge);
+        if (gw <= 0 || gh <= 0 || n_tokens <= 0) {
+            err = "vision image dimensions too small for patch*merge";
+            return false;
+        }
 
         const double t0 = now_s();
-        float* rgb_dev   = dalloc<float>((size_t)pad_h * pad_w * 3);
-        float* pix_dev   = dalloc<float>((size_t)Np * 1200);
-        float* pemb_dev  = dalloc<float>((size_t)Np * hidden);
-        float* x_dev     = dalloc<float>((size_t)S * hidden);
-        float* xn_dev    = dalloc<float>((size_t)S * hidden);
-        float* q_dev     = dalloc<float>((size_t)S * hidden);
-        float* k_dev     = dalloc<float>((size_t)S * hidden);
-        float* v_dev     = dalloc<float>((size_t)S * hidden);
-        float* ao_dev    = dalloc<float>((size_t)S * hidden);
-        float* proj_dev  = dalloc<float>((size_t)S * hidden);
-        float* mlp_h_dev = dalloc<float>((size_t)S * proj_hidden);
-        float* mrg_dev   = dalloc<float>((size_t)n_tokens * proj_hidden);
-        float* pin_dev   = dalloc<float>((size_t)n_tokens * proj_hidden);
-        float* out_dev   = dalloc<float>((size_t)n_tokens * out_hidden);
+        InkSyDeviceArena vis_arena;
+        vis_arena.reserve<float>((size_t)pad_h * pad_w * 3);
+        vis_arena.reserve<float>((size_t)Np * 1200);
+        vis_arena.reserve<float>((size_t)Np * hidden);
+        vis_arena.reserve<float>((size_t)S * hidden);
+        vis_arena.reserve<float>((size_t)S * hidden);
+        vis_arena.reserve<float>((size_t)S * hidden);
+        vis_arena.reserve<float>((size_t)S * hidden);
+        vis_arena.reserve<float>((size_t)S * hidden);
+        vis_arena.reserve<float>((size_t)S * hidden);
+        vis_arena.reserve<float>((size_t)S * hidden);
+        vis_arena.reserve<float>((size_t)S * proj_hidden);
+        vis_arena.reserve<float>((size_t)n_tokens * proj_hidden);
+        vis_arena.reserve<float>((size_t)n_tokens * proj_hidden);
+        vis_arena.reserve<float>((size_t)n_tokens * out_hidden);
+        vis_arena.allocate();
+
+        float* rgb_dev   = vis_arena.claim<float>((size_t)pad_h * pad_w * 3);
+        float* pix_dev   = vis_arena.claim<float>((size_t)Np * 1200);
+        float* pemb_dev  = vis_arena.claim<float>((size_t)Np * hidden);
+        float* x_dev     = vis_arena.claim<float>((size_t)S * hidden);
+        float* xn_dev    = vis_arena.claim<float>((size_t)S * hidden);
+        float* q_dev     = vis_arena.claim<float>((size_t)S * hidden);
+        float* k_dev     = vis_arena.claim<float>((size_t)S * hidden);
+        float* v_dev     = vis_arena.claim<float>((size_t)S * hidden);
+        float* ao_dev    = vis_arena.claim<float>((size_t)S * hidden);
+        float* proj_dev  = vis_arena.claim<float>((size_t)S * hidden);
+        float* mlp_h_dev = vis_arena.claim<float>((size_t)S * proj_hidden);
+        float* mrg_dev   = vis_arena.claim<float>((size_t)n_tokens * proj_hidden);
+        float* pin_dev   = vis_arena.claim<float>((size_t)n_tokens * proj_hidden);
+        float* out_dev   = vis_arena.claim<float>((size_t)n_tokens * out_hidden);
 
         h2d(rgb_dev, h_rgb, (size_t)pad_h * pad_w * 3 * sizeof(float));
 
@@ -147,6 +169,12 @@ struct InkSyVision {
         });
 
         auto mm = [&](const std::string& wn, const float* X, float* Y, int N, int K, int M) {
+#if INK_SY_HAS_JOINT_MATRIX
+            if (arc_cfg().use_joint_matrix_xmx && M >= 16) {
+                k_jm_gemm_bf16_sg16(Q(), tw(wn), N, K, X, Y, M);
+                return;
+            }
+#endif
             if (ink_xmx_linear_bf16(tw(wn), N, K, X, Y, M)) return;
             if (M >= 16) k_gemm_bf16_sg16(tw(wn), N, K, X, Y, M);
             else k_linear_bf16_sg16(tw(wn), N, K, X, Y, M);
@@ -334,9 +362,7 @@ struct InkSyVision {
         fprintf(stderr, "[ink_sycl_vis] encoded %dx%d -> %d tokens in %.1f ms (SYCL SG16)\n",
                 pad_w, pad_h, n_tokens, (now_s() - t0) * 1e3);
 
-        dfree(rgb_dev); dfree(pix_dev); dfree(pemb_dev); dfree(x_dev); dfree(xn_dev);
-        dfree(q_dev); dfree(k_dev); dfree(v_dev); dfree(ao_dev); dfree(proj_dev);
-        dfree(mlp_h_dev); dfree(mrg_dev); dfree(pin_dev); dfree(out_dev);
+        vis_arena.free_all();
         return true;
     }
 

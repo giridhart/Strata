@@ -17,31 +17,41 @@ Every optimization flag in `engine/src/inkling2/sycl/` is **opt-in**. The defaul
 
 ## 2. Available Tuning Knobs
 
-### Build-Time Options (`engine/src/inkling2/sycl/build_inkling_sycl.sh`)
+### Build-Time Options (`tools/build_inkling_sycl.sh` / `engine/src/inkling2/sycl/build_inkling_sycl.sh`)
 
-| Variable | Values | Purpose |
+| Variable / Flag | Values | Purpose |
 |---|---|---|
-| `TARGET_MODE` (arg 2) | `bmg` \| `fat` \| `acm` \| `jit` | Selects AOT/JIT targets (`bmg` targets `intel_gpu_bmg_g21,intel_gpu_bmg_g31,spir64` when `ocloc` is installed, else `spir64` JIT). |
-| `AOT_DEVICE` | `bmg_g21` \| `bmg_g31` \| `lnl_m` \| `acm_g10` | Overrides the AOT target device (adds `spir64` fallback). |
+| `tools/build_inkling_sycl.sh` | `--binary` \| `--tests` \| `--perf` \| `--all` | Quiet build wrapper (mirrors `tools/build_sycl.sh`): sources oneAPI, sets Xe2 env defaults, builds standalone binary and/or CMake parity + benchmark targets. |
+| `TARGET_MODE` | `bmg` \| `fat` \| `acm` \| `jit` | Selects AOT/JIT targets (`bmg` targets `intel_gpu_bmg_g21,intel_gpu_bmg_g31,intel_gpu_lnl_m,spir64` when `ocloc` is installed, else `spir64` JIT). |
+| `AOT_BMG` / `AOT_DEVICE` | `1` / `bmg_g21` \| `bmg_g31` \| `lnl_m` \| `acm_g10` | Enables AOT compilation or overrides the AOT target device (with `spir64` fallback). |
 | `GRF_MODE` | unset \| `128` \| `256` | Forces AOT compiler register file mode (`-ze-opt-regular-grf-kernel` vs `-ze-opt-large-register-file`). |
 | `STRATA_SYCL_USE_ONEMKL` | `0` (default) \| `1` | Links legacy oneMKL BLAS instead of zero-oneMKL native SG16 `joint_matrix` XMX. |
+
+`build_inkling_sycl.sh` automatically passes `-fsycl-device-code-split=per_kernel` and `-fsycl-id-queries-fit-in-int` alongside `-Xspirv-translator --spirv-ext=+SPV_KHR_integer_dot_product`.
 
 ### Runtime Environment Variables
 
 | Env Var | Values | Default | Scope |
 |---|---|---|---|
-| `IGC_EnableGEPSimplification` | `0` | unset | **Required on Xe2/Battlemage** to avoid IGC miscompilation / `DEVICE_LOST`. |
-| `STRATA_INK_SYCL_MOE_VEC` | `0` \| `1` | `0` | Vectorized MoE `w13` + `w2` (`SF4` `uint2`+`float4`, `MX8` coalesced `uchar16`+`float4`, templated `S2..S8`). |
-| `STRATA_INK_SYCL_KREG` | `1` \| `2` \| `4` | `1` | Multi-row-per-subgroup dense decode GEMV (`Q8_ROW` dp4a, `MX8`, `S2..S8`). |
+| `IGC_EnableGEPSimplification` | `0` | auto `0` on Xe2 | **Required on Xe2/Battlemage** to avoid IGC miscompilation / `DEVICE_LOST`. Auto-set pre-init on Linux Xe2 PCI IDs (`0xE2xx`/`0x64xx`) if unset. |
+| `STRATA_INK_SYCL_MOE_VEC` | `0` \| `1` | `0` | Vectorized MoE `w13` + `w2` (`SF4` `uint2`+branchless `e2m1_fast`, `MX8` coalesced `uchar16` with hoisted FP8 dequant, templated `S2..S8`). |
+| `STRATA_INK_SYCL_KREG` | `1` \| `2` \| `4` | `1` | Multi-row-per-subgroup dense decode GEMV (`Q8_ROW` dp4a, `MX8`, `S2..S8`) with `M==1` decode specialization. |
+| `STRATA_INK_SYCL_STREAM_L3` | `0` \| `1` | `0` | L3 `cache_mode::streaming` `annotated_ptr` weight loads in dense decode GEMV (prevents weight streaming from evicting activations/KV from L3). |
 | `STRATA_INK_SYCL_256GRF` | unset \| `0` \| `1` | unset | Per-kernel GRF override (`0` = 128 GRF, `1` = 256 GRF) on opt-in vectorized/KREG kernels. |
 | `STRATA_INK_SYCL_VEC_LSC` | `0` \| `1` | `0` | Independent override for `k_linear_q8row_vec_dp4a_sg16` in `InkSyRunner`. |
-| `STRATA_INK_SYCL_XMX` | `0` \| `1` | `0` | Independent override for SG16 `joint_matrix` XMX prefill GEMM (`M >= 16`). |
-| `INK_SY_GRAPH` | `0` \| `1` | `0` | Enables SYCL `command_graph` capture/replay for decode & verify steps. |
-| `STRATA_INK_SYCL_GRAPH_CAP` | `-1` \| `0` \| `N` | `16` | LRU cap on cached executable `command_graph` keys (`-1` disables graphs, `0` unbounded, `N` caps at `N`). |
+| `STRATA_INK_SYCL_XMX` | `0` \| `1` | `0` | Independent override for SG16 `joint_matrix` XMX prefill GEMM & MoE (`M >= 16`). |
+| `STRATA_INK_SYCL_XMX_VNNI` | `0` \| `1` | `0` | VNNI2-packed SLM (`ext_intel_packed`) + `GM=2` L3 cache striping in BF16/MX8 XMX GEMMs (eliminates 16-way `sB` SLM bank conflicts and per-K-step repacking). |
+| `STRATA_INK_SYCL_ESIMD_GEMM` | `0` \| `1` | `0` | Zero-SLM, zero-barrier ESIMD INT8 DPAS `Q8_ROW` prefill GEMM (`M >= 16`, 256 GRF). |
+| `STRATA_INK_SYCL_GQA_GROUP` | `0` \| `1` | `0` | 3:1 GQA head-grouped + 16B vectorized KV decode attention (reads KV once per 3 Q heads). |
+| `STRATA_INK_SYCL_SPLITK_ATTN` | `0` \| `1` | `0` | Active-chunk-bounded Split-K FlashDecoding (`S=8`) + 3:1 GQA grouping + 16B KV loads for `M == 1` long-context decode. |
+| `STRATA_INK_SYCL_DSPARK_GROUP` | `0` \| `1` | `0` | 3:1 GQA head-grouped + 16B vectorized KV DSpark block attention. |
+| `INK_SY_GRAPH` | `0` \| `1` | `0` | Enables SYCL `command_graph` capture/replay for decode, candidate decode, and verify steps. |
+| `STRATA_INK_SYCL_GRAPH_CAP` | `-1` \| `0` \| `N` | `16` | LRU cap on cached executable `command_graph` keys (`<= 0` or `off` disables graphs; `N > 0` caps at `N`). |
+| `STRATA_INK_SYCL_GRAPH_NATIVE` | `0` \| `1` | `0` | Enables `no_cycle_check` graph recording property. |
 | `STRATA_INK_SYCL_L0_V2` | `0` \| `1` | `0` | Independent override for Level Zero V2 immediate command lists. |
 | `STRATA_INK_INTELARC` | `0` \| `1` | `0` | Enables the full Intel Arc profile (auto-clamped to `EXACT` on Battlemage unless individual flags above override it). |
 | `STRATA_INK_INTELARC_EXACT` | `0` \| `1` | `0` | Restricts `STRATA_INK_INTELARC=1` to 100% lossless exact-math optimizations. |
-| `SYCL_CACHE_PERSISTENT` | `1` | unset | Persists compiled SPIR-V/IGC kernel binaries across runs to cut startup time. |
+| `SYCL_CACHE_PERSISTENT` | `1` | auto `1` | Persists compiled SPIR-V/IGC kernel binaries across runs to cut startup time. |
 | `NEO_CACHE_PERSISTENT` | `1` | unset | Persists Intel NEO driver shader cache across runs. |
 | `STRATA_INK_PROF` | `0` \| `1` | `0` | Prints per-stage host/device timing breakdown during `strata-inkling-sycl` runs. |
 
@@ -60,21 +70,16 @@ source /opt/intel/oneapi/setvars.sh
 sycl-ls
 icpx --version | head -n 2
 
-# 2. Build strata-inkling-sycl for your target (example: Arc B580 bmg_g21)
-IGC_EnableGEPSimplification=0 AOT_DEVICE=bmg_g21 \
-  engine/src/inkling2/sycl/build_inkling_sycl.sh build-inkling-bmg bmg
+# 2. Build strata-inkling-sycl binary + parity tests + microbenchmark harness
+AOT_BMG=1 AOT_DEVICE=bmg_g21 ./tools/build_inkling_sycl.sh --all
 
-# 3. Configure and build parity tests + microbenchmark harness
-cmake -S engine -B build-inkling-sycl \
-  -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
-  -DSTRATA_ENABLE_SYCL=ON -DSTRATA_BUILD_TESTS=ON -DSTRATA_BUILD_PERF=ON
-cmake --build build-inkling-sycl \
-  --target sycl_inkling2_kernels_parity sycl_inkling2_graph_limit_test perf_inkling2_kernels -j$(nproc)
+# (Or for portable JIT across Xe2 devices like Lunar Lake / B580:)
+# ./tools/build_inkling_sycl.sh --all
 
-# 4. Verify baseline parity and graph cache hygiene
-IGC_EnableGEPSimplification=0 ctest --test-dir build-inkling-sycl -R "sycl_inkling2_" --output-on-failure
+# 3. Verify baseline parity and graph cache hygiene
+IGC_EnableGEPSimplification=0 ctest --test-dir build-inkling-sycl -R "sycl_inkling2_|ink_sy_fit" --output-on-failure
 
-# 5. Record baseline microbenchmarks
+# 4. Record baseline microbenchmarks
 mkdir -p engine/perf/results
 IGC_EnableGEPSimplification=0 ./build-inkling-sycl/perf_inkling2_kernels \
   --benchmark_min_time=0.25s \
@@ -170,14 +175,14 @@ PROMPT="Explain why memory bandwidth limits autoregressive token decode in one p
 
 # 1. Baseline run
 IGC_EnableGEPSimplification=0 SYCL_CACHE_PERSISTENT=1 NEO_CACHE_PERSISTENT=1 \
-  ./build-inkling-bmg/strata-inkling-sycl --model "$MODEL" --prompt "$PROMPT" \
+  ./build-inkling-sycl/strata-inkling-sycl --model "$MODEL" --prompt "$PROMPT" \
   --max-tokens 128 --temp 0 --seed 42 > /tmp/ink_base.txt
 
 # 2. Candidate optimized config run (add STRATA_INK_PROF=1 to inspect per-stage timings)
 IGC_EnableGEPSimplification=0 SYCL_CACHE_PERSISTENT=1 NEO_CACHE_PERSISTENT=1 \
   STRATA_INK_SYCL_MOE_VEC=1 STRATA_INK_SYCL_KREG=2 STRATA_INK_SYCL_XMX=1 \
   INK_SY_GRAPH=1 STRATA_INK_SYCL_GRAPH_CAP=16 \
-  ./build-inkling-bmg/strata-inkling-sycl --model "$MODEL" --prompt "$PROMPT" \
+  ./build-inkling-sycl/strata-inkling-sycl --model "$MODEL" --prompt "$PROMPT" \
   --max-tokens 128 --temp 0 --seed 42 > /tmp/ink_opt.txt
 
 # 3. Verify greedy output match
@@ -245,11 +250,14 @@ Measured on `Intel(R) Graphics [0x64a0]` (Lunar Lake Xe2, Intel Core Ultra 5 226
 
 | Knob | Measured Effect on Lunar Lake Xe2 (`0x64a0`) | Verdict on `0x64a0` |
 |---|---|---|
-| `STRATA_INK_SYCL_MOE_VEC=1` | `MX8` **1.81x–2.02x**, `S4` **1.34x–1.50x**, `SF4` **1.06x** faster; parity `rel_l2 ~ 2e-7` | **Keep ON** |
-| `STRATA_INK_SYCL_KREG=2` | `Q8_ROW` **1.17x–1.74x** (bit-exact), `S4_K` **1.48x–1.61x** faster | **Keep `2`** |
+| `STRATA_INK_SYCL_MOE_VEC=1` | `MX8` **1.27x–1.39x** (with hoisted FP8 dequant; up to **2.02x** vs unvectorized), `S4` **1.34x–1.50x**, `SF4` **1.06x** faster; parity `rel_l2 ~ 2e-7` | **Keep ON** |
+| `STRATA_INK_SYCL_KREG=2` + `STRATA_INK_SYCL_STREAM_L3=1` | `Q8_ROW` **1.15x–1.30x** (bit-exact), `MX8` **1.13x** (`M=4`), `S4_K` **1.48x–1.61x** faster | **Keep `KREG=2`, `STREAM_L3=1`** |
 | `STRATA_INK_SYCL_KREG=4` | `Q8_ROW` slightly faster at `M=8` (201 vs 204 µs), but regressed `S4_K` (294 vs 153 µs) | Use only if model has no `S_K` dense layers |
 | `STRATA_INK_SYCL_256GRF=1` | ~15–20% slower on MoE `MX8` and `S4` vs default 128 GRF | **Leave unset** |
-| `STRATA_INK_SYCL_XMX=1` | `Q8_ROW` prefill GEMM **1.47x** (`M=64`) to **1.61x** (`M=128`), bit-exact to dp4a | **Keep ON** |
+| `STRATA_INK_SYCL_XMX=1` + `STRATA_INK_SYCL_XMX_VNNI=1` | `MX8` XMX prefill **1.39x–1.56x** faster (bit-exact to baseline JM); `BF16` XMX **1.28x** faster (1530 vs 1959 µs) | **Keep ON** |
+| `STRATA_INK_SYCL_ESIMD_GEMM=1` | `Q8_ROW` prefill **2.26x–3.11x** faster than scalar GEMM and **1.63x–1.73x** faster than `joint_matrix` XMX (326 / 629 / 914 µs at `M=16 / 64 / 128`) | **Keep ON** |
+| `STRATA_INK_SYCL_SPLITK_ATTN=1` | `M=1` decode attention **1.96x** (`ctx=1024`), **2.55x** (`ctx=4096`), **2.74x** (`ctx=8192`, 51.2 GB/s); `rel_l2 = 2.67e-7` | **Keep ON** |
+| `STRATA_INK_SYCL_GQA_GROUP=1` | Multi-token / non-Split-K GQA attention **1.12x–1.42x** faster (bit-exact) | **Keep ON** |
 | `STRATA_INK_SYCL_GRAPH_CAP=16` | 96 distinct graph keys ran cleanly (80 LRU evictions, 0 `DEVICE_LOST`) | **Keep `16`** |
 
 ### Resulting Platform Config (Example `.env` for Lunar Lake Xe2 `0x64a0`)
@@ -260,7 +268,12 @@ export SYCL_CACHE_PERSISTENT=1
 export NEO_CACHE_PERSISTENT=1
 export STRATA_INK_SYCL_MOE_VEC=1
 export STRATA_INK_SYCL_KREG=2
+export STRATA_INK_SYCL_STREAM_L3=1
 export STRATA_INK_SYCL_XMX=1
+export STRATA_INK_SYCL_XMX_VNNI=1
+export STRATA_INK_SYCL_ESIMD_GEMM=1
+export STRATA_INK_SYCL_GQA_GROUP=1
+export STRATA_INK_SYCL_SPLITK_ATTN=1
 export INK_SY_GRAPH=1
 export STRATA_INK_SYCL_GRAPH_CAP=16
 ```

@@ -811,6 +811,15 @@ static bool test_audit_fixes_and_opts(std::mt19937& rng) {
         all_ok &= check_stats("XMX MX8 VNNI2+GM2 vs baseline",
                               compare_arrays(h_Y_vnni.data(), h_Y_base.data(), h_Y_vnni.size()), 1e-4f, 1e-4f);
 
+#if INK_SY_HAS_ESIMD_DPAS
+        if (k_esimd_gemm_mx8(Q(), d_W, N, K, N, d_X, d_Y, M)) {
+            Q().wait_and_throw();
+            Q().memcpy(h_Y_vnni.data(), d_Y, h_Y_vnni.size() * sizeof(float)).wait();
+            all_ok &= check_stats("ESIMD MX8 DPAS N=2306 M=64 vs FP32 ref",
+                                  compare_arrays(h_Y_vnni.data(), h_ref.data(), h_Y_vnni.size()), 1e-1f, 5e-3f);
+        }
+#endif
+
         // MX8 M==1 StreamL3 KREG=2 parity
         k_linear_mx8_kreg_impl<2, true>(d_W, N, K, d_X, d_Y, 1, N, -1);
         Q().wait_and_throw();
@@ -820,6 +829,35 @@ static bool test_audit_fixes_and_opts(std::mt19937& rng) {
                               compare_arrays(h_Y1.data(), h_ref.data(), N), 1e-4f, 1e-4f);
 
         sycl::free(d_W, Q()); sycl::free(d_X, Q()); sycl::free(d_Y, Q());
+
+        // 4b. ESIMD Native BF16 DPAS vs FP32 ref (odd N=2306, K=512, M=64)
+#if INK_SY_HAS_ESIMD_DPAS
+        {
+            std::vector<uint16_t> h_Wb((size_t)N * K);
+            std::vector<float> h_Xb((size_t)M * K), h_Yb((size_t)M * N), h_refb((size_t)M * N, 0.0f);
+            for (auto& w : h_Wb) w = f32_to_bf16(x_dist(rng));
+            for (auto& v : h_Xb) v = x_dist(rng);
+            for (int m = 0; m < M; ++m)
+                for (int r = 0; r < N; ++r) {
+                    double s = 0.0;
+                    for (int k = 0; k < K; ++k) s += (double)bf16_to_f32(h_Wb[(size_t)r * K + k]) * (double)h_Xb[(size_t)m * K + k];
+                    h_refb[(size_t)m * N + r] = (float)s;
+                }
+            uint16_t* d_Wb = sycl::malloc_device<uint16_t>(h_Wb.size(), Q());
+            float* d_Xb = sycl::malloc_device<float>(h_Xb.size(), Q());
+            float* d_Yb = sycl::malloc_device<float>(h_Yb.size(), Q());
+            Q().memcpy(d_Wb, h_Wb.data(), h_Wb.size() * sizeof(uint16_t));
+            Q().memcpy(d_Xb, h_Xb.data(), h_Xb.size() * sizeof(float));
+            Q().wait();
+            if (k_esimd_gemm_bf16(Q(), d_Wb, N, K, d_Xb, d_Yb, M)) {
+                Q().wait_and_throw();
+                Q().memcpy(h_Yb.data(), d_Yb, h_Yb.size() * sizeof(float)).wait();
+                all_ok &= check_stats("ESIMD Native BF16 DPAS N=2306 M=64 vs FP32 ref",
+                                      compare_arrays(h_Yb.data(), h_refb.data(), h_Yb.size()), 2e-1f, 5e-3f);
+            }
+            sycl::free(d_Wb, Q()); sycl::free(d_Xb, Q()); sycl::free(d_Yb, Q());
+        }
+#endif
     }
 #endif
 
