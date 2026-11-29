@@ -163,6 +163,11 @@ else
   echo "[build_inkling_sycl] Zero-oneMKL build (native SG16 joint_matrix XMX)"
 fi
 
+ZE_LIBS=()
+if [ -f "/lib/x86_64-linux-gnu/libze_loader.so" ] || [ -f "/usr/lib/x86_64-linux-gnu/libze_loader.so" ] || [ -f "/usr/lib/libze_loader.so" ] || (command -v ldconfig >/dev/null 2>&1 && ldconfig -p | grep -q ze_loader); then
+  ZE_LIBS=(-lze_loader)
+fi
+
 "${ICPX}" "${SYCL_FLAGS[@]}" "${MKL_FLAGS[@]}" "${CPU_ISA_FLAGS[@]}" \
   -I"${SCRIPT_DIR}" \
   -I"${ENG_ROOT}/include" \
@@ -173,6 +178,7 @@ fi
   "${SCRIPT_DIR}/ink_sy_main.cpp" \
   "${OBJS[@]}" \
   "${MKL_LIBS[@]}" \
+  "${ZE_LIBS[@]}" \
   -lpthread \
   -o "${OUT_DIR}/strata-inkling-sycl"
 

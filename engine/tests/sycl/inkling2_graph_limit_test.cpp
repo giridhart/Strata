@@ -217,6 +217,211 @@ static bool test_bounded_graph_lru() {
     return ok;
 }
 
+static bool test_hybrid_doorbell_handshake() {
+    int fails = 0;
+    auto check = [&](const char* what, bool ok) {
+        if (!ok) { std::printf("[FAIL] %s\n", what); ++fails; }
+        else { std::printf("[PASS] %s\n", what); }
+    };
+
+    // 1. Env flag helper test
+    setenv("STRATA_INK_SYCL_HYBRID_GRAPH", "1", 1);
+    check("ink_sycl_hybrid_graph_enabled returns true when env=1", ink_sycl_hybrid_graph_enabled());
+
+    // 2. Doorbell allocation using host_malloc_polled
+    sycl::queue& q = Q();
+    InkSyDoorbell* bell = static_cast<InkSyDoorbell*>(strata::host_malloc_polled(sizeof(InkSyDoorbell), q));
+    check("bell allocated via host_malloc_polled", bell != nullptr);
+    std::memset(bell, 0, sizeof(InkSyDoorbell));
+
+    uint32_t* d_seq = sycl::malloc_device<uint32_t>(1, q);
+    uint32_t* d_cur_seq = sycl::malloc_device<uint32_t>(1, q);
+    uint32_t zero = 0;
+    q.memcpy(d_seq, &zero, sizeof(uint32_t)).wait();
+    q.memcpy(d_cur_seq, &zero, sizeof(uint32_t)).wait();
+
+    int32_t* d_topk_idx = sycl::malloc_device<int32_t>(8, q);
+    float* d_topk_w = sycl::malloc_device<float>(8, q);
+    float* d_mlp_in = sycl::malloc_device<float>(kSyHybridD, q);
+    float* d_moe_yp = sycl::malloc_device<float>(8 * kSyHybridD, q);
+    InkSyExpertDev* d_experts = sycl::malloc_device<InkSyExpertDev>(128, q);
+
+    std::vector<InkSyExpertDev> h_experts(128);
+    for (int e = 0; e < 128; ++e) {
+        h_experts[e].in_vram = (e % 2 == 0) ? 1 : 0; // even experts in VRAM, odd in RAM
+        h_experts[e].body_ptr = nullptr;
+    }
+    q.memcpy(d_experts, h_experts.data(), 128 * sizeof(InkSyExpertDev)).wait();
+
+    std::vector<float> h_mlp_in(kSyHybridD, 1.5f);
+    q.memcpy(d_mlp_in, h_mlp_in.data(), kSyHybridD * sizeof(float)).wait();
+
+    // 3. Test Pure VRAM resident case (no cold experts)
+    {
+        std::vector<int32_t> topk_vram = {0, 2, 4, 6, 8, 10, 12, 14}; // all even = in_vram 1
+        std::vector<float> topk_w = {0.2f, 0.2f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
+        q.memcpy(d_topk_idx, topk_vram.data(), 8 * sizeof(int32_t)).wait();
+        q.memcpy(d_topk_w, topk_w.data(), 8 * sizeof(float)).wait();
+
+        k_doorbell_ring_hybrid_sg16(q, 0, d_experts, d_topk_idx, d_mlp_in, bell, d_seq, d_cur_seq, d_moe_yp);
+        q.wait();
+
+        uint32_t cur_s = 999;
+        q.memcpy(&cur_s, d_cur_seq, sizeof(uint32_t)).wait();
+        check("k_doorbell_ring sets cur_seq=0 when all experts resident in VRAM", cur_s == 0u);
+        check("bell->ring remains 0 when all experts resident in VRAM", bell->ring == 0u);
+
+        // wait_collect should return immediately without spinning
+        const auto t0 = std::chrono::steady_clock::now();
+        k_doorbell_wait_collect_hybrid_sg16(q, bell, d_cur_seq, d_topk_w, d_moe_yp);
+        q.wait();
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        check("k_doorbell_wait_collect returns immediately for cur_seq=0 (< 50 ms)", ms < 50.0);
+    }
+
+    // 4. Test Hybrid case with cold experts (4 cold experts: 1, 3, 5, 7)
+    {
+        std::vector<int32_t> topk_hyb = {0, 1, 2, 3, 4, 5, 6, 7};
+        std::vector<float> topk_w = {0.1f, 0.2f, 0.1f, 0.2f, 0.1f, 0.15f, 0.1f, 0.05f};
+        q.memcpy(d_topk_idx, topk_hyb.data(), 8 * sizeof(int32_t)).wait();
+        q.memcpy(d_topk_w, topk_w.data(), 8 * sizeof(float)).wait();
+
+        std::atomic<bool> worker_done{false};
+        std::thread cpu_worker([&]() {
+            uint32_t seen = 0;
+            const auto t_start = std::chrono::steady_clock::now();
+            while (!worker_done.load(std::memory_order_relaxed)) {
+                const uint32_t s = *(volatile uint32_t*)&bell->ring;
+                if (s != seen && s > 0) {
+                    seen = s;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    for (int j = 0; j < bell->n_jobs; ++j) {
+                        const int k = bell->slot_k[j];
+                        for (int d = 0; d < kSyHybridD; ++d) {
+                            bell->y_cpu[(size_t)k * kSyHybridD + d] = (float)(j + 1) * 2.0f;
+                        }
+                    }
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    *(volatile uint32_t*)&bell->ack = s;
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    break;
+                }
+                if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count() > 3000.0) {
+                    break;
+                }
+                std::this_thread::yield();
+            }
+        });
+
+        const auto t0 = std::chrono::steady_clock::now();
+        k_doorbell_ring_hybrid_sg16(q, 3, d_experts, d_topk_idx, d_mlp_in, bell, d_seq, d_cur_seq, d_moe_yp);
+        k_doorbell_wait_collect_hybrid_sg16(q, bell, d_cur_seq, d_topk_w, d_moe_yp);
+        q.wait();
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        worker_done.store(true);
+        if (cpu_worker.joinable()) cpu_worker.join();
+
+        check("Hybrid handshake completed within reasonable time (< 500 ms)", ms < 500.0);
+        check("bell->n_jobs is 4", bell->n_jobs == 4);
+        check("bell->layer is 3", bell->layer == 3);
+        check("bell->ack matches bell->ring", bell->ack == bell->ring && bell->ring > 0);
+
+        std::vector<float> h_moe_yp(8 * kSyHybridD);
+        q.memcpy(h_moe_yp.data(), d_moe_yp, 8 * kSyHybridD * sizeof(float)).wait();
+
+        bool scatter_ok = true;
+        for (int j = 0; j < bell->n_jobs; ++j) {
+            const int k = bell->slot_k[j];
+            const float expected = (float)(j + 1) * 2.0f * topk_w[k];
+            if (std::fabs(h_moe_yp[(size_t)k * kSyHybridD] - expected) > 1e-5f ||
+                std::fabs(h_moe_yp[(size_t)k * kSyHybridD + kSyHybridD - 1] - expected) > 1e-5f) {
+                scatter_ok = false;
+                break;
+            }
+        }
+        check("Cold expert outputs scattered accurately into d_moe_yp with topk_w weight", scatter_ok);
+    }
+
+    // 5. Test Command Graph Capture and Replay of Handshake
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+    {
+        std::vector<int32_t> topk_hyb = {0, 1, 2, 3, 4, 5, 6, 7};
+        std::vector<float> topk_w = {0.1f, 0.2f, 0.1f, 0.2f, 0.1f, 0.15f, 0.1f, 0.05f};
+        q.memcpy(d_topk_idx, topk_hyb.data(), 8 * sizeof(int32_t)).wait();
+        q.memcpy(d_topk_w, topk_w.data(), 8 * sizeof(float)).wait();
+
+        namespace sx = sycl::ext::oneapi::experimental;
+        sx::command_graph<sx::graph_state::modifiable> g(q.get_context(), q.get_device());
+        g.begin_recording(q);
+        k_doorbell_ring_hybrid_sg16(q, 7, d_experts, d_topk_idx, d_mlp_in, bell, d_seq, d_cur_seq, d_moe_yp);
+        k_doorbell_wait_collect_hybrid_sg16(q, bell, d_cur_seq, d_topk_w, d_moe_yp);
+        g.end_recording(q);
+        auto exec = g.finalize();
+
+        std::atomic<bool> graph_worker_stop{false};
+        std::thread graph_cpu_worker([&]() {
+            uint32_t seen = bell->ack;
+            while (!graph_worker_stop.load(std::memory_order_relaxed)) {
+                const uint32_t s = *(volatile uint32_t*)&bell->ring;
+                if (s != seen && s > 0) {
+                    seen = s;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    for (int j = 0; j < bell->n_jobs; ++j) {
+                        const int k = bell->slot_k[j];
+                        for (int d = 0; d < kSyHybridD; ++d) {
+                            bell->y_cpu[(size_t)k * kSyHybridD + d] = 42.0f;
+                        }
+                    }
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    *(volatile uint32_t*)&bell->ack = s;
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                }
+                std::this_thread::yield();
+            }
+        });
+
+        bool replay_ok = true;
+        for (int rep = 0; rep < 3; ++rep) {
+            const auto t0 = std::chrono::steady_clock::now();
+            q.ext_oneapi_graph(exec);
+            q.wait();
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > 500.0) replay_ok = false;
+        }
+
+        graph_worker_stop.store(true);
+        if (graph_cpu_worker.joinable()) graph_cpu_worker.join();
+
+        check("Graph-captured hybrid handshake replay succeeded (< 500 ms/step)", replay_ok);
+
+        std::vector<float> h_moe_yp(8 * kSyHybridD);
+        q.memcpy(h_moe_yp.data(), d_moe_yp, 8 * kSyHybridD * sizeof(float)).wait();
+        bool graph_math_ok = true;
+        for (int j = 0; j < bell->n_jobs; ++j) {
+            const int k = bell->slot_k[j];
+            const float expected = 42.0f * topk_w[k];
+            if (std::fabs(h_moe_yp[(size_t)k * kSyHybridD] - expected) > 1e-4f) {
+                graph_math_ok = false;
+                break;
+            }
+        }
+        check("Graph-captured hybrid handshake computed correct weighted output", graph_math_ok);
+    }
+#endif
+
+    strata::host_free_polled(bell, q);
+    sycl::free(d_seq, q);
+    sycl::free(d_cur_seq, q);
+    sycl::free(d_topk_idx, q);
+    sycl::free(d_topk_w, q);
+    sycl::free(d_mlp_in, q);
+    sycl::free(d_moe_yp, q);
+    sycl::free(d_experts, q);
+
+    return fails == 0;
+}
+
 int main() {
     const auto dev = Q().get_device();
     std::printf("=== inkling2_graph_limit_test on %s ===\n",
@@ -226,6 +431,7 @@ int main() {
     ok &= test_granular_cfg();
     ok &= test_prefill_chunk_and_igc();
     ok &= test_bounded_graph_lru();
+    ok &= test_hybrid_doorbell_handshake();
 
     std::printf("\n=== inkling2_graph_limit_test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;

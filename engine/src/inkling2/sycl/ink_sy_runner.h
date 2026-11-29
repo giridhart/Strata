@@ -812,7 +812,7 @@ struct InkSyRunner {
         // Allow graph capture for logits_mode <= 2 (including candidate-mode decode & DFlash2 verify!)
         // Exclude swa_ring_wraps chunks because swa_chunk_pos0 is baked into kernel args per call.
         const bool graph_ok = want_graph && !graph_failed && graph_m_ok && !dbg && !sy_prof().on &&
-                              !hybrid.active &&
+                              (!hybrid.active || (M == 1 && ink_sycl_hybrid_graph_enabled())) &&
                               !(mod->ep2_active && mod->q_peer) && logits_mode <= 2 && !out_taps4_host &&
                               !swa_ring_wraps && !(is_img_host && img_emb_host);
         const uint64_t graph_key = (uint64_t)(record_dspark_ctx && (use_dspark || use_dflash2) ? 1 : 0) |
@@ -1144,10 +1144,17 @@ struct InkSyRunner {
                 }
                 k_add_sg16(b_moe_raw, g0_ep_y1, b_moe_raw, M_stride);
             } else if (hybrid.active) {
-                hybrid.run_moe_hybrid(ip, visit_pass, M,
-                                      b_mlp_in, b_topk_idx, b_topk_w,
-                                      b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq,
-                                      b_moe_h, b_moe_yp, b_moe_raw);
+                if (M == 1 && ink_sycl_hybrid_graph_enabled()) {
+                    hybrid.run_moe_hybrid_graph(ip,
+                                                b_mlp_in, b_topk_idx, b_topk_w,
+                                                b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq,
+                                                b_moe_h, b_moe_yp, b_moe_raw);
+                } else {
+                    hybrid.run_moe_hybrid(ip, visit_pass, M,
+                                          b_mlp_in, b_topk_idx, b_topk_w,
+                                          b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq,
+                                          b_moe_h, b_moe_yp, b_moe_raw);
+                }
             } else if (ink_sycl_esimd_moe_enabled() && M >= 16) {
                 // Zero-SLM / zero-barrier ESIMD DPAS MoE prefill (FMT_SF4 & FMT_MX8; opt-in via STRATA_INK_SYCL_ESIMD_MOE=1)
                 const int P = M * 8;

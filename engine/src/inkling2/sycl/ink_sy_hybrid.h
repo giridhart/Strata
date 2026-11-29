@@ -31,8 +31,10 @@
 #include <vector>
 
 #include "ink_sy_codecs.h"
+#include "ink_sy_esimd.h"
 #include "ink_sy_xmx.h"
 #include "ink_sy_common.h"
+#include "strata/core/sycl_doorbell.hpp"
 #include "strata/inkling2/inkling2_loop.hpp"
 #include "strata/quant/sk_codecs.hpp"
 
@@ -43,11 +45,30 @@ constexpr int kSyHybridMaxPairs = kSyHybridMaxBatch * 8;
 constexpr int kSyHybridD        = 2304;
 constexpr int kSyHybridI        = 1152;
 
+// Opt-in graph-captured uncached Level Zero device doorbell for hybrid decode (STRATA_INK_SYCL_HYBRID_GRAPH=1)
+inline bool ink_sycl_hybrid_graph_enabled() noexcept {
+    static const bool on = []() {
+        const char* e = std::getenv("STRATA_INK_SYCL_HYBRID_GRAPH");
+        return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+    }();
+    return on;
+}
+
 // Pinned USM host doorbell shared between Intel Arc GPU and CPU expert worker pool.
+// Supports both eager multi-token verify/decode and graph-captured zero-host-sync M=1 decode.
 struct alignas(64) InkSyDoorbell {
+    alignas(64) volatile uint32_t ring;
+    uint32_t pad0[15];
+    alignas(64) volatile uint32_t ack;
+    uint32_t pad1[15];
+    int32_t layer;
+    int32_t n_jobs;
+    int32_t slot_k[8];
+    int32_t expert_id[8];
+    uint32_t pad2[14];
+    float   x_in[kSyHybridMaxBatch * kSyHybridD];
     int32_t topk_idx[kSyHybridMaxPairs];
     float   topk_w[kSyHybridMaxPairs];
-    float   x_in[kSyHybridMaxBatch * kSyHybridD];
     int32_t cpu_pair_ids[kSyHybridMaxPairs];
     float   y_cpu[kSyHybridMaxPairs * kSyHybridD];
     // Iso-Time Hybrid (STRATA_INK_INTELARC=1): pinned USM VRAM plan read directly by GPU (0 h2d_sync stalls!)
@@ -57,6 +78,102 @@ struct alignas(64) InkSyDoorbell {
     int32_t vram_pairs[kSyHybridMaxPairs];
     int32_t vram_n_uniq[1];
 };
+
+// SG16 kernel: inspects router topk8 output for M=1 decode, copies hidden state to uncached USM doorbell,
+// and rings CPU doorbell if any experts are cold in host RAM (in_vram == 0). Capturable inside SYCL command_graph!
+inline void k_doorbell_ring_hybrid_sg16(
+    sycl::queue& q,
+    int layer,
+    const InkSyExpertDev* experts,
+    const int32_t* topk_idx,
+    const float* b_mlp_in,
+    InkSyDoorbell* bell,
+    uint32_t* d_seq,
+    uint32_t* cur_seq,
+    float* b_moe_yp = nullptr) {
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<int, 1> s_nj(1, h);
+        h.parallel_for(NR(1, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const int tid = (int)it.get_local_id(0);
+            if (b_moe_yp != nullptr) {
+                for (int i = tid; i < 8 * kSyHybridD; i += 256) {
+                    b_moe_yp[i] = 0.0f;
+                }
+            }
+            if (tid == 0) {
+                int nj = 0;
+                for (int k = 0; k < 8; ++k) {
+                    const int e = topk_idx[k];
+                    if (e < 0 || e >= 128) continue;
+                    if (experts[e].in_vram == 0) {
+                        bell->slot_k[nj] = k;
+                        bell->expert_id[nj] = e;
+                        ++nj;
+                    }
+                }
+                s_nj[0] = nj;
+            }
+            sycl::group_barrier(it.get_group());
+            const int nj = s_nj[0];
+            if (nj == 0) {
+                if (tid == 0) {
+                    *cur_seq = 0u;
+                }
+                return;
+            }
+            for (int i = tid; i < kSyHybridD; i += 256) {
+                bell->x_in[i] = b_mlp_in[i];
+            }
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            sycl::group_barrier(it.get_group());
+            if (tid == 0) {
+                bell->layer = layer;
+                bell->n_jobs = nj;
+                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+                const uint32_t s = ++(*d_seq);
+                strata::sys_store(&bell->ring, s);
+                *cur_seq = s;
+            }
+        });
+    });
+}
+
+// SG16 kernel: polls uncached USM doorbell until CPU worker pool completes cold expert evaluation,
+// then scatters weighted outputs into b_moe_yp. Capturable inside SYCL command_graph!
+inline void k_doorbell_wait_collect_hybrid_sg16(
+    sycl::queue& q,
+    const InkSyDoorbell* bell,
+    const uint32_t* cur_seq,
+    const float* topk_w,
+    float* y_pairs) {
+    const uint32_t max_spins = strata::spin_max(q);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<int, 1> s_nj(1, h);
+        h.parallel_for(NR(8, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const uint32_t s = *cur_seq;
+            if (s == 0u) return;
+            const int gid = (int)it.get_group(0);
+            const int tid = (int)it.get_local_id(0);
+            if (tid == 0) {
+                uint32_t spins = 0;
+                while (strata::sys_load(&bell->ack) != s && spins < max_spins) {
+                    ++spins;
+                }
+                s_nj[0] = (spins < max_spins) ? bell->n_jobs : 0;
+            }
+            sycl::group_barrier(it.get_group());
+            const int nj = s_nj[0];
+            if (gid >= nj) return;
+            const int k = bell->slot_k[gid];
+            const float rw = topk_w[k];
+            const float* src = bell->y_cpu + (size_t)k * kSyHybridD;
+            float* dst = y_pairs + (size_t)k * kSyHybridD;
+            for (int i = tid; i < kSyHybridD; i += 256) {
+                dst[i] = src[i] * rw;
+            }
+        });
+    });
+}
 
 // SG16 kernel: scatter ONLY CPU-computed weighted expert outputs (9 KB/pair) from pinned USM into b_moe_yp!
 inline void k_moe_scatter_cpu_sg16(const float* y_cpu, const int* cpu_pair_ids, float* y_pairs, int n_cpu_pairs) {
@@ -336,6 +453,11 @@ struct InkSyHybridEngine {
 
     // Pinned USM host doorbell
     InkSyDoorbell* bell = nullptr;
+    bool bell_polled = false;
+    uint32_t* d_seq = nullptr;
+    uint32_t* d_cur_seq = nullptr;
+    std::thread master_thr;
+    std::atomic<bool> master_stop{false};
 
     // Elastic VRAM cache ring + 2 ping-pong prefill staging slots
     uint8_t* cache_ring_dev = nullptr;
@@ -416,6 +538,72 @@ struct InkSyHybridEngine {
         for (int d = 0; d < kSyHybridD; ++d) dst[d] = src[d] * w;
     }
 
+    void stop_master_thread() {
+        if (master_thr.joinable()) {
+            master_stop.store(true, std::memory_order_release);
+            master_thr.join();
+        }
+    }
+
+    void start_master_thread() {
+        stop_master_thread();
+        master_stop.store(false, std::memory_order_release);
+        master_thr = std::thread([this]() {
+            uint32_t seen = 0;
+            auto last_t = std::chrono::steady_clock::now();
+            while (!master_stop.load(std::memory_order_relaxed) && !stop_flag.load(std::memory_order_relaxed)) {
+                if (!bell) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    continue;
+                }
+                const uint32_t seq = *(volatile uint32_t*)&bell->ring;
+                if (seq == seen) {
+                    auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - last_t).count();
+                    if (dt > 15) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    } else {
+                        cpu_pause();
+                    }
+                    continue;
+                }
+                seen = seq;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const int cur_layer = bell->layer;
+                const int cur_nj = std::min((int)bell->n_jobs, 8);
+                const int E = mod ? mod->man.c.n_experts : 128;
+                const int base_gid = cur_layer * E;
+
+                for (int j = 0; j < cur_nj; ++j) {
+                    const int k = bell->slot_k[j];
+                    const int eid = bell->expert_id[j];
+                    const int gid = base_gid + eid;
+                    float* y_out = bell->y_cpu + (size_t)k * kSyHybridD;
+                    if (mod && gid < (int)mod->h_ed.size()) {
+                        const InkSyExpertDev& ed = mod->h_ed[gid];
+                        const uint8_t* hbody = mod->host_body_ptrs[gid];
+                        if (hbody) {
+                            strata::inkling2::eval_inkling2_expert_batch(
+                                hbody,
+                                static_cast<strata::quant::sk::SkCode>(ed.gu_code),
+                                static_cast<strata::quant::sk::SkCode>(ed.dn_code),
+                                ed.dn_off,
+                                bell->x_in, 1, kSyHybridD, kSyHybridI, y_out);
+                        } else {
+                            std::memset(y_out, 0, kSyHybridD * sizeof(float));
+                        }
+                    } else {
+                        std::memset(y_out, 0, kSyHybridD * sizeof(float));
+                    }
+                }
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                *(volatile uint32_t*)&bell->ack = seq;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                last_t = std::chrono::steady_clock::now();
+            }
+        });
+    }
+
     // Helper executed by BOTH worker threads and the main thread (eliminates main-thread busy-spin!)
     void drain_cpu_groups(std::vector<float>& x_local, std::vector<float>& y_local) {
         const int ng = cur_n_groups;
@@ -467,6 +655,7 @@ struct InkSyHybridEngine {
     }
 
     void release() {
+        stop_master_thread();
         if (!workers.empty()) {
             stop_flag.store(true, std::memory_order_release);
             {
@@ -487,7 +676,16 @@ struct InkSyHybridEngine {
                     (unsigned long long)stat_prefill_streamed, (unsigned long long)stat_promotions,
                     (unsigned long long)stat_loop_prom_hits);
         }
-        dfree(bell); bell = nullptr;
+        if (bell_polled && bell) {
+            strata::host_free_polled(bell, Q());
+            bell = nullptr;
+            bell_polled = false;
+        } else if (bell) {
+            dfree(bell);
+            bell = nullptr;
+        }
+        dfree(d_seq); d_seq = nullptr;
+        dfree(d_cur_seq); d_cur_seq = nullptr;
         dfree(cache_ring_dev); cache_ring_dev = nullptr;
         for (int i = 0; i < 2; ++i) {
             dfree(stage_vram[i]); stage_vram[i] = nullptr;
@@ -510,7 +708,18 @@ struct InkSyHybridEngine {
         slot_stride = ((m.max_expert_bytes + 4095) / 4096) * 4096;
         if (slot_stride == 0) return;
 
-        bell = halloc<InkSyDoorbell>(1);
+        if (ink_sycl_hybrid_graph_enabled()) {
+            bell = static_cast<InkSyDoorbell*>(strata::host_malloc_polled(sizeof(InkSyDoorbell), Q()));
+            bell_polled = true;
+            d_seq = dalloc<uint32_t>(1);
+            d_cur_seq = dalloc<uint32_t>(1);
+            uint32_t zero = 0;
+            h2d_sync(d_seq, &zero, sizeof(uint32_t));
+            h2d_sync(d_cur_seq, &zero, sizeof(uint32_t));
+        } else {
+            bell = halloc<InkSyDoorbell>(1);
+            bell_polled = false;
+        }
         std::memset(bell, 0, sizeof(InkSyDoorbell));
 
         // 2 ping-pong VRAM staging buffers for double-buffered prefill streaming
@@ -544,6 +753,9 @@ struct InkSyHybridEngine {
         workers.reserve((size_t)n_workers);
         for (int w = 0; w < n_workers; ++w) {
             workers.emplace_back(worker_entry, this);
+        }
+        if (ink_sycl_hybrid_graph_enabled()) {
+            start_master_thread();
         }
         active = true;
         fprintf(stderr,
@@ -635,6 +847,40 @@ struct InkSyHybridEngine {
         slot_inflight[victim] = 1;
         sycl::event ev = Q_copy().memcpy(cache_ring_dev + (size_t)victim * slot_stride, src, nbytes);
         pending_proms.push_back(PendingProm{gid, victim, std::move(ev)});
+    }
+
+    // Graph-captured MoE execution for M=1 decode:
+    // Pinned uncached USM doorbell + spin-wait CPU pool executed completely inside SYCL command_graph!
+    void run_moe_hybrid_graph(
+        int ip,
+        const float* b_mlp_in, const int* b_topk_idx, const float* b_topk_w,
+        int* b_moe_uexp, int* b_moe_uoff, int* b_moe_ucnt, int* b_moe_pairs, int* b_moe_n_uniq,
+        float* b_moe_h, float* b_moe_yp, float* b_moe_raw) {
+        const int E = mod->man.c.n_experts;
+        const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * E;
+        const int gu_fmt_hint = ink_sycl_moe_spec_enabled()
+            ? ink_layer_uniform_gu_fmt(mod->h_ed.data() + (size_t)ip * E, E) : -1;
+        const int dn_fmt_hint = ink_sycl_moe_spec_enabled()
+            ? ink_layer_uniform_dn_fmt(mod->h_ed.data() + (size_t)ip * E, E) : -1;
+
+        // 1. Ring CPU doorbell for cold RAM experts and zero b_moe_yp
+        k_doorbell_ring_hybrid_sg16(
+            Q(), ip, ex_layer, b_topk_idx, b_mlp_in, bell, d_seq, d_cur_seq, b_moe_yp);
+
+        // 2. Plan and evaluate VRAM resident experts entirely on GPU inside graph
+        k_moe_plan_sg16_q(Q(), b_topk_idx, 8, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, ex_layer);
+        k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, 8, b_moe_h, gu_fmt_hint);
+        k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, 8, b_moe_h, b_moe_yp, dn_fmt_hint);
+
+        // 3. Wait for CPU evaluation and collect weighted cold outputs into b_moe_yp
+        k_doorbell_wait_collect_hybrid_sg16(Q(), bell, d_cur_seq, b_topk_w, b_moe_yp);
+
+        // 4. Reduce 8 slots into b_moe_raw
+        if (mod->ep2_active) {
+            k_moe_reduce8_sg16_q(Q(), b_moe_yp, b_moe_raw, 1, ex_layer, b_topk_idx);
+        } else {
+            k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, 1);
+        }
     }
 
     // Hybrid MoE execution:
@@ -800,11 +1046,15 @@ struct InkSyHybridEngine {
             // 4. Launch GPU VRAM-resident experts simultaneously on Q() (zero h2d_sync stalls!)
             if (n_vram_u > 0) {
                 const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * E;
+                const int gu_fmt_hint = ink_sycl_moe_spec_enabled()
+                    ? ink_layer_uniform_gu_fmt(mod->h_ed.data() + (size_t)ip * E, E) : -1;
+                const int dn_fmt_hint = ink_sycl_moe_spec_enabled()
+                    ? ink_layer_uniform_dn_fmt(mod->h_ed.data() + (size_t)ip * E, E) : -1;
                 bell->vram_n_uniq[0] = n_vram_u;
                 k_moe_gu_situ_sg16(ex_layer, b_mlp_in, bell->vram_uexp, bell->vram_uoff, bell->vram_ucnt,
-                                   bell->vram_pairs, bell->vram_n_uniq, n_vram_u, b_moe_h);
+                                   bell->vram_pairs, bell->vram_n_uniq, n_vram_u, b_moe_h, gu_fmt_hint);
                 k_moe_dn_sg16(ex_layer, b_topk_w, bell->vram_uexp, bell->vram_uoff, bell->vram_ucnt,
-                              bell->vram_pairs, bell->vram_n_uniq, n_vram_u, b_moe_h, b_moe_yp);
+                              bell->vram_pairs, bell->vram_n_uniq, n_vram_u, b_moe_h, b_moe_yp, dn_fmt_hint);
             }
 
             // 4b. Enqueue peeled-off PCIe cold experts on Q() behind device-side DMA barriers (zero host wait!)
@@ -868,30 +1118,62 @@ struct InkSyHybridEngine {
             }
         }
 
-        // 1. Run all VRAM-resident experts (XMX for n >= min_n, fused SG16 for small n)
+        // 1. Run all VRAM-resident experts (ESIMD DPAS when enabled, else XMX for n >= min_n / SG16 for small n)
+        const bool use_esimd_moe = ink_sycl_esimd_moe_enabled();
         if (!v_uexp.empty()) {
             h2d_sync(b_moe_pairs, v_pairs.data(), v_pairs.size() * sizeof(int));
             const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * E;
-            const bool do_xmx = xmx_enabled();
-            const int xmx_min = xmx_moe_min_n();
-            std::vector<int> sm_uexp, sm_uoff, sm_ucnt;
-            for (size_t vi = 0; vi < v_uexp.size(); ++vi) {
-                if (do_xmx && v_ucnt[vi] >= xmx_min) {
-                    ink_xmx_moe_single(mod->h_ed[(size_t)base_gid + v_uexp[vi]], b_mlp_in, b_topk_w, b_moe_pairs, v_uoff[vi], v_ucnt[vi], b_moe_yp);
-                } else {
-                    sm_uexp.push_back(v_uexp[vi]);
-                    sm_uoff.push_back(v_uoff[vi]);
-                    sm_ucnt.push_back(v_ucnt[vi]);
+            const int gu_fmt_u = use_esimd_moe ? ink_layer_uniform_gu_fmt(mod->h_ed.data() + (size_t)ip * E, E) : -1;
+            const int dn_fmt_u = use_esimd_moe ? ink_layer_uniform_dn_fmt(mod->h_ed.data() + (size_t)ip * E, E) : -1;
+            const bool esimd_vram_ok = use_esimd_moe &&
+                                       (gu_fmt_u == FMT_SF4 || gu_fmt_u == FMT_MX8) &&
+                                       (dn_fmt_u == FMT_SF4 || dn_fmt_u == FMT_MX8);
+            if (esimd_vram_ok) {
+                const int n_vu = (int)v_uexp.size();
+                h2d_sync(b_moe_uexp, v_uexp.data(), (size_t)n_vu * sizeof(int));
+                h2d_sync(b_moe_uoff, v_uoff.data(), (size_t)n_vu * sizeof(int));
+                h2d_sync(b_moe_ucnt, v_ucnt.data(), (size_t)n_vu * sizeof(int));
+                h2d_sync(b_moe_n_uniq, &n_vu, sizeof(int));
+                bool gu_done = (gu_fmt_u == FMT_SF4)
+                    ? ink_esimd_moe_gu_situ_sf4_q(Q(), ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_vu, b_moe_h, M)
+                    : ink_esimd_moe_gu_situ_mx8_q(Q(), ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_vu, b_moe_h, M);
+                if (!gu_done) {
+                    const int gu_hint = ink_sycl_moe_spec_enabled() ? gu_fmt_u : -1;
+                    k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_vu, b_moe_h, gu_hint);
                 }
-            }
-            if (!sm_uexp.empty()) {
-                const int n_su = (int)sm_uexp.size();
-                h2d_sync(b_moe_uexp, sm_uexp.data(), (size_t)n_su * sizeof(int));
-                h2d_sync(b_moe_uoff, sm_uoff.data(), (size_t)n_su * sizeof(int));
-                h2d_sync(b_moe_ucnt, sm_ucnt.data(), (size_t)n_su * sizeof(int));
-                h2d_sync(b_moe_n_uniq, &n_su, sizeof(int));
-                k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h);
-                k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h, b_moe_yp);
+                bool dn_done = (dn_fmt_u == FMT_SF4)
+                    ? ink_esimd_moe_dn_sf4_q(Q(), ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_vu, b_moe_h, b_moe_yp, M)
+                    : ink_esimd_moe_dn_mx8_q(Q(), ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_vu, b_moe_h, b_moe_yp, M);
+                if (!dn_done) {
+                    const int dn_hint = ink_sycl_moe_spec_enabled() ? dn_fmt_u : -1;
+                    k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_vu, b_moe_h, b_moe_yp, dn_hint);
+                }
+            } else {
+                const bool do_xmx = xmx_enabled();
+                const int xmx_min = xmx_moe_min_n();
+                std::vector<int> sm_uexp, sm_uoff, sm_ucnt;
+                for (size_t vi = 0; vi < v_uexp.size(); ++vi) {
+                    if (do_xmx && v_ucnt[vi] >= xmx_min) {
+                        ink_xmx_moe_single(mod->h_ed[(size_t)base_gid + v_uexp[vi]], b_mlp_in, b_topk_w, b_moe_pairs, v_uoff[vi], v_ucnt[vi], b_moe_yp);
+                    } else {
+                        sm_uexp.push_back(v_uexp[vi]);
+                        sm_uoff.push_back(v_uoff[vi]);
+                        sm_ucnt.push_back(v_ucnt[vi]);
+                    }
+                }
+                if (!sm_uexp.empty()) {
+                    const int n_su = (int)sm_uexp.size();
+                    h2d_sync(b_moe_uexp, sm_uexp.data(), (size_t)n_su * sizeof(int));
+                    h2d_sync(b_moe_uoff, sm_uoff.data(), (size_t)n_su * sizeof(int));
+                    h2d_sync(b_moe_ucnt, sm_ucnt.data(), (size_t)n_su * sizeof(int));
+                    h2d_sync(b_moe_n_uniq, &n_su, sizeof(int));
+                    const int gu_fmt_hint = ink_sycl_moe_spec_enabled()
+                        ? ink_layer_uniform_gu_fmt(mod->h_ed.data() + (size_t)ip * E, E) : -1;
+                    const int dn_fmt_hint = ink_sycl_moe_spec_enabled()
+                        ? ink_layer_uniform_dn_fmt(mod->h_ed.data() + (size_t)ip * E, E) : -1;
+                    k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h, gu_fmt_hint);
+                    k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h, b_moe_yp, dn_fmt_hint);
+                }
             }
         }
 
@@ -907,7 +1189,8 @@ struct InkSyHybridEngine {
                     InkSyExpertDev sed = mod->h_ed[gid];
                     sed.body_ptr = stage_vram[cur];
                     sed.in_vram = 1;
-                    if (!ink_xmx_moe_single(sed, b_mlp_in, b_topk_w, b_moe_pairs, cold[ci].off, cold[ci].cnt, b_moe_yp)) {
+                    if (!(use_esimd_moe && ink_esimd_moe_single_q(Q(), sed, b_mlp_in, b_topk_w, b_moe_pairs, cold[ci].off, cold[ci].cnt, b_moe_h, b_moe_yp)) &&
+                        !ink_xmx_moe_single(sed, b_mlp_in, b_topk_w, b_moe_pairs, cold[ci].off, cold[ci].cnt, b_moe_yp)) {
                         k_moe_gu_situ_single_sg16(sed, b_mlp_in, b_moe_pairs, cold[ci].off, cold[ci].cnt, b_moe_h);
                         k_moe_dn_single_sg16(sed, b_topk_w, b_moe_pairs, cold[ci].off, cold[ci].cnt, b_moe_h, b_moe_yp);
                     }
@@ -934,7 +1217,8 @@ struct InkSyHybridEngine {
                     InkSyExpertDev sed = mod->h_ed[cold[ci].gid];
                     sed.body_ptr = stage_vram[cur];
                     sed.in_vram = 1;
-                    if (!ink_xmx_moe_single(sed, b_mlp_in, b_topk_w, b_moe_pairs, cold[ci].off, cold[ci].cnt, b_moe_yp, &comp_ev[cur])) {
+                    if (!(use_esimd_moe && ink_esimd_moe_single_q(Q(), sed, b_mlp_in, b_topk_w, b_moe_pairs, cold[ci].off, cold[ci].cnt, b_moe_h, b_moe_yp, &comp_ev[cur])) &&
+                        !ink_xmx_moe_single(sed, b_mlp_in, b_topk_w, b_moe_pairs, cold[ci].off, cold[ci].cnt, b_moe_yp, &comp_ev[cur])) {
                         k_moe_gu_situ_single_sg16(sed, b_mlp_in, b_moe_pairs, cold[ci].off, cold[ci].cnt, b_moe_h);
                         comp_ev[cur] = k_moe_dn_single_sg16(sed, b_topk_w, b_moe_pairs, cold[ci].off, cold[ci].cnt, b_moe_h, b_moe_yp);
                     }
