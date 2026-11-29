@@ -92,7 +92,17 @@ public:
         const bool want_fp8_kv = (kv_dtype_ == KvDtype::FP8_E4M3);
         const int par = std::max(1, std::min(64, opts.parallel));
         const int ctx = std::max(256, opts.max_ctx);
-        effective_chunk_ = (acfg.active && opts.chunk_auto) ? acfg.effective_chunk : 0;
+        const char* env_chunk_str = std::getenv("STRATA_INK_SYCL_PREFILL_CHUNK");
+        const int env_chunk_val = (env_chunk_str && env_chunk_str[0]) ? std::atoi(env_chunk_str) : 0;
+        if (acfg.effective_chunk > 0) {
+            effective_chunk_ = acfg.effective_chunk;
+        } else if (env_chunk_val > 0) {
+            effective_chunk_ = env_chunk_val;
+        } else if (acfg.active && opts.chunk_auto) {
+            effective_chunk_ = acfg.effective_chunk;
+        } else {
+            effective_chunk_ = 0;
+        }
         const int run_chunk = (effective_chunk_ > 0) ? effective_chunk_ : opts.chunk;
         const int batch_cap = std::max(256, std::max(run_chunk, par));
         if (opts.draft_forced && !std::getenv("STRATA_INK_DRAFTER")) ink_sycl::sy_setenv("STRATA_INK_DRAFTER", "dflash2", 0);   // --draft on

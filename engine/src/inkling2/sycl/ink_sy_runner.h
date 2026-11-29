@@ -969,7 +969,7 @@ struct InkSyRunner {
                                b_r, tf32(p + ".attn.rel_l2_clip.scale"),
                                b_pos, M, is_swa ? 1 : 0);
             const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0 && b_k_chunk != nullptr &&
-                                       (M > c.swa_win || swa_ring_wraps || acfg.fast);
+                                       (M > c.swa_win || swa_ring_wraps || acfg.fast || acfg.effective_chunk > 0);
             const bool use_ex_attn = use_fp8_kv || swa_use_chunk;
             if (!use_ex_attn) {
                 k_kv_norm_store_f16_sg16(b_k, b_v, kv_k[visit], kv_v[visit],

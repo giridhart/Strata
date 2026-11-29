@@ -16,6 +16,16 @@
 #include <cstdlib>
 #include <string>
 
+#if !defined(_WIN32)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <climits>
+#include <cstring>
+#include <dlfcn.h>
+#include <link.h>
+#endif
+
 namespace ink_sycl {
 
 enum class IntelArcSku : int {
@@ -79,6 +89,57 @@ inline int env_tristate_arc(const char* name) noexcept {
     return -1;
 }
 
+struct IgcCompilerInfo {
+    bool found = false;
+    std::string version;
+    bool affected = false;
+};
+
+// Check if an IGC version string is in the affected range [2.25, 2.32) for Battlemage/Xe2 GEP miscompilation.
+// Matching logic in engine/src/core/sycl/device.cpp:137-139.
+inline bool is_igc_version_affected(const std::string& version_str) noexcept {
+    if (version_str.empty()) return true;  // a file name with no version: treated as affected
+    char* rest = nullptr;
+    const long major = std::strtol(version_str.c_str(), &rest, 10);
+    const long minor = (rest != nullptr && *rest == '.') ? std::strtol(rest + 1, nullptr, 10) : -1;
+    if (minor >= 0) {
+        return (major == 2 && minor >= 25 && minor < 32);
+    }
+    return true;
+}
+
+inline IgcCompilerInfo intel_igc_version_check() noexcept {
+    IgcCompilerInfo info;
+#if !defined(_WIN32)
+    void* lib = dlopen("libigc.so.2", RTLD_LAZY | RTLD_LOCAL);   // the driver loads the same one later
+    if (lib == nullptr) return info;                              // no Intel compiler: nothing to set
+    info.found = true;
+    info.affected = true;                                         // default if unversioned
+    link_map* map = nullptr;
+    char path[PATH_MAX];
+    if (dlinfo(lib, RTLD_DI_LINKMAP, static_cast<void*>(&map)) == 0 && map != nullptr && map->l_name != nullptr &&
+        realpath(map->l_name, path) != nullptr) {
+        // libigc.so.2.28.4+0: the version after "libigc.so.", up to the build number
+        const char* name = std::strrchr(path, '/');
+        name = name ? name + 1 : path;
+        if (std::strncmp(name, "libigc.so.", 10) == 0) {
+            const char* v = name + 10;
+            size_t n = 0;
+            while (std::isdigit((unsigned char)v[n]) || v[n] == '.') ++n;
+            info.version.assign(v, n);
+            info.affected = is_igc_version_affected(info.version);
+        }
+    }
+    dlclose(lib);
+#endif
+    return info;
+}
+
+inline const IgcCompilerInfo& igc_compiler_info() noexcept {
+    static const IgcCompilerInfo done = intel_igc_version_check();
+    return done;
+}
+
 // Pre-device-init Xe2 IGC workaround + persistent SPIR-V cache (ported from Qwen device.cpp).
 // Runs in a static constructor before SYCL enumerates devices / loads libigc.
 inline void ink_pre_init_sycl_env() noexcept {
@@ -106,7 +167,10 @@ inline void ink_pre_init_sycl_env() noexcept {
             if (fd) std::fclose(fd);
         }
         if (is_xe2) {
-            setenv("IGC_EnableGEPSimplification", "0", 0);
+            const auto& igc = igc_compiler_info();
+            if (igc.found && igc.affected) {
+                setenv("IGC_EnableGEPSimplification", "0", 0);
+            }
         }
     }
 #endif
@@ -168,11 +232,14 @@ inline std::string to_lower_ascii(const std::string& s) {
 
 // Log a one-time startup warning on Battlemage/Xe2 if IGC_EnableGEPSimplification is not set to 0
 // (IGC 2.28 GEP simplification workaround; prevents kernel miscompilation / DEVICE_LOST on bmg_g21).
+// Only warns if the installed IGC compiler is actually in the affected version range [2.25, 2.32).
 inline void warn_battlemage_igc_once(const sycl::device& dev) {
     const int arch_bmg = intelarc_arch_is_battlemage(dev);
     if (arch_bmg != 1) return;
     const char* gep = std::getenv("IGC_EnableGEPSimplification");
     if (gep && gep[0] == '0' && gep[1] == '\0') return;
+    const auto& igc = igc_compiler_info();
+    if (!igc.affected) return;
     static bool warned = false;
     if (!warned) {
         warned = true;
@@ -193,6 +260,11 @@ inline void apply_granular_sycl_overrides(IntelArcCfg& cfg) noexcept {
     if (ov_xmx >= 0) cfg.use_joint_matrix_xmx = (ov_xmx == 1) && cfg.has_xmx;
     const int ov_l0v2 = env_tristate_arc("STRATA_INK_SYCL_L0_V2");
     if (ov_l0v2 >= 0) cfg.use_l0_v2 = (ov_l0v2 == 1);
+    const char* ov_chunk = std::getenv("STRATA_INK_SYCL_PREFILL_CHUNK");
+    if (ov_chunk && ov_chunk[0]) {
+        const int c = std::atoi(ov_chunk);
+        if (c > 0) cfg.effective_chunk = c;
+    }
 }
 
 inline IntelArcCfg probe_intelarc_card(const sycl::device& dev, int ordinal) {

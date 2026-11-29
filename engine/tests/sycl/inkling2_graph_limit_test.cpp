@@ -9,10 +9,12 @@
 
 #include <sycl/sycl.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 #include "ink_sy_runner.h"
@@ -72,6 +74,71 @@ static bool test_granular_cfg() {
     unsetenv("STRATA_INK_SYCL_XMX");
     unsetenv("STRATA_INK_SYCL_L0_V2");
     unsetenv("STRATA_INK_SYCL_GRAPH_CAP");
+    return fails == 0;
+}
+
+static bool test_prefill_chunk_and_igc() {
+    int fails = 0;
+    auto check = [&](const char* what, bool ok) {
+        if (!ok) { std::printf("[FAIL] %s\n", what); ++fails; }
+        else { std::printf("[PASS] %s\n", what); }
+    };
+
+    // 1. Prefill chunk override tests (STRATA_INK_SYCL_PREFILL_CHUNK)
+    {
+        IntelArcCfg cfg;
+        cfg.effective_chunk = 512;
+
+        setenv("STRATA_INK_SYCL_PREFILL_CHUNK", "1024", 1);
+        apply_granular_sycl_overrides(cfg);
+        check("STRATA_INK_SYCL_PREFILL_CHUNK=1024 sets cfg.effective_chunk=1024", cfg.effective_chunk == 1024);
+
+        setenv("STRATA_INK_SYCL_PREFILL_CHUNK", "2048", 1);
+        apply_granular_sycl_overrides(cfg);
+        check("STRATA_INK_SYCL_PREFILL_CHUNK=2048 sets cfg.effective_chunk=2048", cfg.effective_chunk == 2048);
+
+        setenv("STRATA_INK_SYCL_PREFILL_CHUNK", "4096", 1);
+        apply_granular_sycl_overrides(cfg);
+        check("STRATA_INK_SYCL_PREFILL_CHUNK=4096 sets cfg.effective_chunk=4096", cfg.effective_chunk == 4096);
+
+        // Invalid or non-positive values should not overwrite existing chunk
+        setenv("STRATA_INK_SYCL_PREFILL_CHUNK", "0", 1);
+        apply_granular_sycl_overrides(cfg);
+        check("STRATA_INK_SYCL_PREFILL_CHUNK=0 preserves previous chunk", cfg.effective_chunk == 4096);
+
+        setenv("STRATA_INK_SYCL_PREFILL_CHUNK", "-512", 1);
+        apply_granular_sycl_overrides(cfg);
+        check("STRATA_INK_SYCL_PREFILL_CHUNK=-512 preserves previous chunk", cfg.effective_chunk == 4096);
+
+        setenv("STRATA_INK_SYCL_PREFILL_CHUNK", "invalid", 1);
+        apply_granular_sycl_overrides(cfg);
+        check("STRATA_INK_SYCL_PREFILL_CHUNK=invalid preserves previous chunk", cfg.effective_chunk == 4096);
+
+        unsetenv("STRATA_INK_SYCL_PREFILL_CHUNK");
+    }
+
+    // 2. IGC version check range gating [2.25, 2.32)
+    {
+        check("IGC 2.25.0 is affected", is_igc_version_affected("2.25.0") == true);
+        check("IGC 2.28.4 is affected", is_igc_version_affected("2.28.4") == true);
+        check("IGC 2.31.99 is affected", is_igc_version_affected("2.31.99") == true);
+        check("IGC 2.32.0 is NOT affected", is_igc_version_affected("2.32.0") == false);
+        check("IGC 2.35.1 is NOT affected", is_igc_version_affected("2.35.1") == false);
+        check("IGC 2.24.9 is NOT affected", is_igc_version_affected("2.24.9") == false);
+        check("IGC 3.0.0 is NOT affected", is_igc_version_affected("3.0.0") == false);
+        check("IGC unversioned/empty treated as affected", is_igc_version_affected("") == true);
+
+        // Runtime IGC inspection on current host
+        const auto& igc = igc_compiler_info();
+        std::printf("[INFO] System libigc.so.2: found=%d version='%s' affected=%d\n",
+                    (int)igc.found, igc.version.c_str(), (int)igc.affected);
+        if (igc.found) {
+            check("System libigc parsed version successfully", !igc.version.empty());
+            check("System libigc affected flag matches is_igc_version_affected",
+                  igc.affected == is_igc_version_affected(igc.version));
+        }
+    }
+
     return fails == 0;
 }
 
@@ -157,6 +224,7 @@ int main() {
 
     bool ok = true;
     ok &= test_granular_cfg();
+    ok &= test_prefill_chunk_and_igc();
     ok &= test_bounded_graph_lru();
 
     std::printf("\n=== inkling2_graph_limit_test: %s ===\n", ok ? "ALL PASS" : "FAILED");
