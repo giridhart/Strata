@@ -581,7 +581,8 @@ bool test_moe_format(int fmt, const char* fname, std::mt19937& rng) {
         std::vector<float> h_topk_w(P);
         for (int m = 0; m < M; ++m) {
             for (int k = 0; k < kTopK; ++k) {
-                h_topk_idx[m * kTopK + k] = (m * 13 + k * 7) % kExperts;
+                // At M=8, concentrate half the tokens onto experts 0..7 so n>=4 & multi-tile paths are exercised
+                h_topk_idx[m * kTopK + k] = (M == 8 && m < 5) ? k : ((m * 13 + k * 7) % kExperts);
                 h_topk_w[m * kTopK + k] = w_dist(rng);
             }
         }
@@ -603,8 +604,8 @@ bool test_moe_format(int fmt, const char* fname, std::mt19937& rng) {
         Q().wait();
 
         k_moe_plan_sg16(d_topk_idx, P, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq);
-        k_moe_gu_situ_sg16(d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact);
-        k_moe_dn_sg16(d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs);
+        k_moe_gu_situ_sg16(d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, fmt);
+        k_moe_dn_sg16(d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs, fmt);
         Q().wait_and_throw();
 
         std::vector<float> h_hact((size_t)P * kInter), h_ypairs((size_t)P * kD);
@@ -622,6 +623,27 @@ bool test_moe_format(int fmt, const char* fname, std::mt19937& rng) {
         std::snprintf(label, sizeof(label), "MoE %s w2       M=%d", fname, M);
         all_ok &= check_stats(label, compare_arrays(h_ypairs.data(), h_ypairs_ref.data(), h_ypairs.size()), 5e-4f, 1e-4f);
 
+        // Also explicitly verify dedicated format-specialized kernels (STRATA_INK_SYCL_MOE_SPEC=1 path)
+        if (fmt == FMT_SF4 || fmt == FMT_MX8) {
+            Q().memset(d_hact, 0, h_hact.size() * sizeof(float));
+            Q().memset(d_ypairs, 0, h_ypairs.size() * sizeof(float));
+            if (fmt == FMT_SF4) {
+                k_moe_gu_situ_sf4_sg16_q(Q(), d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, -1);
+                k_moe_dn_sf4_sg16_q(Q(), d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs, -1);
+            } else {
+                k_moe_gu_situ_mx8_sg16_q(Q(), d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, -1);
+                k_moe_dn_mx8_sg16_q(Q(), d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs, -1);
+            }
+            Q().wait_and_throw();
+            Q().memcpy(h_hact.data(), d_hact, h_hact.size() * sizeof(float));
+            Q().memcpy(h_ypairs.data(), d_ypairs, h_ypairs.size() * sizeof(float));
+            Q().wait();
+            std::snprintf(label, sizeof(label), "MoE %s SPEC w13+SITU M=%d", fname, M);
+            all_ok &= check_stats(label, compare_arrays(h_hact.data(), h_hact_ref.data(), h_hact.size()), 1e-4f, 1e-4f);
+            std::snprintf(label, sizeof(label), "MoE %s SPEC w2       M=%d", fname, M);
+            all_ok &= check_stats(label, compare_arrays(h_ypairs.data(), h_ypairs_ref.data(), h_ypairs.size()), 5e-4f, 1e-4f);
+        }
+
         sycl::free(d_X, Q());
         sycl::free(d_topk_idx, Q());
         sycl::free(d_topk_w, Q());
@@ -637,6 +659,171 @@ bool test_moe_format(int fmt, const char* fname, std::mt19937& rng) {
     sycl::free(d_ex, Q());
     for (auto* p : d_pool) sycl::free(p, Q());
     return all_ok;
+}
+
+bool test_esimd_moe_prefill(int fmt, const char* fname, std::mt19937& rng) {
+#if INK_SY_HAS_ESIMD_DPAS
+    if (!Q().get_device().has(sycl::aspect::ext_intel_matrix)) {
+        std::printf("[SKIP] ESIMD MoE %s (device lacks ext_intel_matrix)\n", fname);
+        return true;
+    }
+    bool all_ok = true;
+    constexpr int kPool = 4;
+    uint32_t dn_off = 0;
+    size_t body_bytes = 0;
+    if (fmt == FMT_SF4) {
+        dn_off = 16u + 2654208u + 331776u;
+        body_bytes = dn_off + 1327104u + 165888u;
+    } else {
+        dn_off = 5308416u + 165888u;
+        body_bytes = dn_off + 2654208u + 82944u;
+    }
+
+    std::vector<std::vector<uint8_t>> h_pool(kPool, std::vector<uint8_t>(body_bytes));
+    std::vector<uint8_t*> d_pool(kPool, nullptr);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    for (int i = 0; i < kPool; ++i) {
+        auto& buf = h_pool[i];
+        if (fmt == FMT_SF4) {
+            float* hdr = reinterpret_cast<float*>(buf.data());
+            hdr[0] = 0.25f; hdr[1] = 1.0f;
+            hdr[2] = 0.20f; hdr[3] = 1.0f;
+            for (size_t b = 16; b < 16 + 2654208; ++b) buf[b] = (uint8_t)byte_dist(rng);
+            fill_e4m3_scales(buf, 16 + 2654208, 331776, rng);
+            for (size_t b = dn_off; b < dn_off + 1327104; ++b) buf[b] = (uint8_t)byte_dist(rng);
+            fill_e4m3_scales(buf, dn_off + 1327104, 165888, rng);
+        } else {
+            fill_e4m3_weights(buf, 0, 5308416, rng);
+            fill_ue8m0_scales(buf, 5308416, 165888, rng);
+            fill_e4m3_weights(buf, dn_off, 2654208, rng);
+            fill_ue8m0_scales(buf, dn_off + 2654208, 82944, rng);
+        }
+        d_pool[i] = sycl::malloc_device<uint8_t>(body_bytes, Q());
+        Q().memcpy(d_pool[i], buf.data(), body_bytes).wait();
+    }
+
+    std::vector<InkSyExpertDev> h_ex(kExperts);
+    std::vector<const uint8_t*> h_bodies(kExperts);
+    for (int e = 0; e < kExperts; ++e) {
+        h_ex[e].body_ptr = d_pool[e % kPool];
+        h_ex[e].dn_off = dn_off;
+        h_ex[e].gu_code = (uint8_t)fmt;
+        h_ex[e].dn_code = (uint8_t)fmt;
+        h_ex[e].in_vram = 1;
+        h_ex[e].pad = 0;
+        h_bodies[e] = h_pool[e % kPool].data();
+    }
+    InkSyExpertDev* d_ex = sycl::malloc_device<InkSyExpertDev>(kExperts, Q());
+    Q().memcpy(d_ex, h_ex.data(), kExperts * sizeof(InkSyExpertDev)).wait();
+
+    std::uniform_real_distribution<float> x_dist(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> w_dist(0.05f, 0.25f);
+
+    // M=64 (P=512 pairs) with crafted routing exercising cnt = 1, 7, 8, 9, 16, 17, 24, 32, 40, 64!
+    const int M = 64;
+    const int P = M * kTopK;
+    const int max_uniq = std::min(P, kExperts);
+    std::vector<float> h_X((size_t)M * kD);
+    for (auto& v : h_X) v = x_dist(rng);
+    std::vector<int> h_topk_idx(P, 0);
+    std::vector<float> h_topk_w(P);
+    for (auto& w : h_topk_w) w = w_dist(rng);
+
+    // Assign exact target counts to experts 0..15 so every edge case & multi-chunk tile is tested
+    const int target_cnts[] = {1, 7, 8, 9, 16, 17, 24, 32, 33, 40, 48, 64, 64, 64, 64, 21};
+    int cur_p = 0;
+    for (int e = 0; e < 16 && cur_p < P; ++e) {
+        for (int c = 0; c < target_cnts[e] && cur_p < P; ++c) {
+            h_topk_idx[cur_p++] = e;
+        }
+    }
+    while (cur_p < P) h_topk_idx[cur_p++] = 16;
+
+    std::vector<float> h_hact_ref((size_t)P * kInter), h_ypairs_ref((size_t)P * kD);
+    ref_moe_gu_dn(h_bodies, dn_off, fmt, h_X.data(), h_topk_idx.data(), h_topk_w.data(), M,
+                  h_hact_ref.data(), h_ypairs_ref.data());
+
+    float* d_X = sycl::malloc_device<float>((size_t)M * kD, Q());
+    int* d_topk_idx = sycl::malloc_device<int>(P, Q());
+    float* d_topk_w = sycl::malloc_device<float>(P, Q());
+    int* d_uexp = sycl::malloc_device<int>(kExperts, Q());
+    int* d_uoff = sycl::malloc_device<int>(kExperts, Q());
+    int* d_ucnt = sycl::malloc_device<int>(kExperts, Q());
+    int* d_plist = sycl::malloc_device<int>(P, Q());
+    int* d_nuniq = sycl::malloc_device<int>(1, Q());
+    float* d_hact = sycl::malloc_device<float>((size_t)P * kInter, Q());
+    float* d_ypairs = sycl::malloc_device<float>((size_t)P * kD, Q());
+
+    Q().memcpy(d_X, h_X.data(), h_X.size() * sizeof(float));
+    Q().memcpy(d_topk_idx, h_topk_idx.data(), P * sizeof(int));
+    Q().memcpy(d_topk_w, h_topk_w.data(), P * sizeof(float));
+    Q().wait();
+
+    k_moe_plan_sg16(d_topk_idx, P, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq);
+    Q().wait_and_throw();
+
+    std::vector<float> h_hact((size_t)P * kInter), h_ypairs((size_t)P * kD);
+    for (int m_hint : {16, 64}) {  // exercises both MT=2 and MT=4!
+        Q().memset(d_hact, 0, h_hact.size() * sizeof(float));
+        Q().memset(d_ypairs, 0, h_ypairs.size() * sizeof(float));
+        if (fmt == FMT_SF4) {
+            ink_esimd_moe_gu_situ_sf4_q(Q(), d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, m_hint);
+            ink_esimd_moe_dn_sf4_q(Q(), d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs, m_hint);
+        } else {
+            ink_esimd_moe_gu_situ_mx8_q(Q(), d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, m_hint);
+            ink_esimd_moe_dn_mx8_q(Q(), d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs, m_hint);
+        }
+        Q().wait_and_throw();
+        Q().memcpy(h_hact.data(), d_hact, h_hact.size() * sizeof(float));
+        Q().memcpy(h_ypairs.data(), d_ypairs, h_ypairs.size() * sizeof(float));
+        Q().wait();
+
+        char label[96];
+        std::snprintf(label, sizeof(label), "ESIMD MoE %s w13+SITU M=64 (MT=%d)", fname, m_hint >= 32 ? 4 : 2);
+        all_ok &= check_stats(label, compare_arrays(h_hact.data(), h_hact_ref.data(), h_hact.size()), 5e-2f, 3e-3f);
+        std::snprintf(label, sizeof(label), "ESIMD MoE %s w2       M=64 (MT=%d)", fname, m_hint >= 32 ? 4 : 2);
+        all_ok &= check_stats(label, compare_arrays(h_ypairs.data(), h_ypairs_ref.data(), h_ypairs.size()), 5e-2f, 3e-3f);
+    }
+
+    // Also verify single-expert streaming wrapper (ink_esimd_moe_single_q) on expert 11 (cnt=64) & expert 1 (cnt=7)
+    {
+        std::vector<int> h_uexp(kExperts), h_uoff(kExperts), h_ucnt(kExperts);
+        int h_nuniq = 0;
+        Q().memcpy(h_uexp.data(), d_uexp, kExperts * sizeof(int));
+        Q().memcpy(h_uoff.data(), d_uoff, kExperts * sizeof(int));
+        Q().memcpy(h_ucnt.data(), d_ucnt, kExperts * sizeof(int));
+        Q().memcpy(&h_nuniq, d_nuniq, sizeof(int));
+        Q().wait();
+
+        Q().memset(d_hact, 0, h_hact.size() * sizeof(float));
+        Q().memset(d_ypairs, 0, h_ypairs.size() * sizeof(float));
+        for (int u = 0; u < h_nuniq; ++u) {
+            ink_esimd_moe_single_q(Q(), h_ex[h_uexp[u]], d_X, d_topk_w, d_plist, h_uoff[u], h_ucnt[u], d_hact, d_ypairs);
+        }
+        Q().wait_and_throw();
+        Q().memcpy(h_ypairs.data(), d_ypairs, h_ypairs.size() * sizeof(float)).wait();
+        char label[96];
+        std::snprintf(label, sizeof(label), "ESIMD MoE %s single-expert M=64", fname);
+        all_ok &= check_stats(label, compare_arrays(h_ypairs.data(), h_ypairs_ref.data(), h_ypairs.size()), 5e-2f, 3e-3f);
+    }
+
+    sycl::free(d_X, Q());
+    sycl::free(d_topk_idx, Q());
+    sycl::free(d_topk_w, Q());
+    sycl::free(d_uexp, Q());
+    sycl::free(d_uoff, Q());
+    sycl::free(d_ucnt, Q());
+    sycl::free(d_plist, Q());
+    sycl::free(d_nuniq, Q());
+    sycl::free(d_hact, Q());
+    sycl::free(d_ypairs, Q());
+    sycl::free(d_ex, Q());
+    for (auto* p : d_pool) sycl::free(p, Q());
+    return all_ok;
+#else
+    (void)fmt; (void)fname; (void)rng;
+    return true;
+#endif
 }
 
 static bool test_audit_fixes_and_opts(std::mt19937& rng) {
@@ -959,6 +1146,8 @@ int main() {
 
     ok &= test_moe_format(FMT_SF4, "SF4", rng);
     ok &= test_moe_format(FMT_MX8, "MX8", rng);
+    ok &= test_esimd_moe_prefill(FMT_SF4, "SF4", rng);
+    ok &= test_esimd_moe_prefill(FMT_MX8, "MX8", rng);
     ok &= test_moe_format(FMT_S2,  "S2_K", rng);
     ok &= test_moe_format(FMT_S3,  "S3_K", rng);
     ok &= test_moe_format(FMT_S4,  "S4_K", rng);

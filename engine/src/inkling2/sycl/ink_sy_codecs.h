@@ -36,6 +36,32 @@ inline bool ink_sycl_moe_vec_enabled() noexcept {
     return enabled;
 }
 
+inline bool ink_sycl_moe_spec_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("STRATA_INK_SYCL_MOE_SPEC");
+        return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T');
+    }();
+    return enabled;
+}
+
+inline int ink_layer_uniform_gu_fmt(const InkSyExpertDev* h_ed_layer, int n_experts) noexcept {
+    if (!h_ed_layer || n_experts <= 0) return -1;
+    const int f = (int)h_ed_layer[0].gu_code;
+    for (int e = 1; e < n_experts; ++e) {
+        if ((int)h_ed_layer[e].gu_code != f) return -1;
+    }
+    return f;
+}
+
+inline int ink_layer_uniform_dn_fmt(const InkSyExpertDev* h_ed_layer, int n_experts) noexcept {
+    if (!h_ed_layer || n_experts <= 0) return -1;
+    const int f = (int)h_ed_layer[0].dn_code;
+    for (int e = 1; e < n_experts; ++e) {
+        if ((int)h_ed_layer[e].dn_code != f) return -1;
+    }
+    return f;
+}
+
 inline int ink_sycl_kreg_mode() noexcept {
     static const int mode = []() {
         const char* e = std::getenv("STRATA_INK_SYCL_KREG");
@@ -119,12 +145,39 @@ inline void ink_parallel_for_grf(sycl::queue& q, const sycl::nd_range<Dims>& r, 
     q.parallel_for(r, [=](sycl::nd_item<Dims> it) INK_REQD_SG16 { fn(it); });
 }
 
+template <int Dims, typename KernelFn>
+inline void ink_cgh_parallel_for_grf(sycl::handler& cgh, const sycl::nd_range<Dims>& r, int grf_mode, KernelFn fn) {
+#if INK_SY_HAS_GRF_PROP
+    if (grf_mode == 1) {
+        cgh.parallel_for(r, InkGrfFunctor<256, Dims, KernelFn>{fn});
+        return;
+    }
+    if (grf_mode == 0) {
+        cgh.parallel_for(r, InkGrfFunctor<128, Dims, KernelFn>{fn});
+        return;
+    }
+#else
+    (void)grf_mode;
+#endif
+    cgh.parallel_for(r, [=](sycl::nd_item<Dims> it) INK_REQD_SG16 { fn(it); });
+}
+
 // Branchless bit-exact E2M1 (NVFP4) decoder: zero LUT array, zero register shuffle
 inline float e2m1_fast(uint32_t nib) {
     const uint32_t m = nib & 7u;
     const uint32_t bits = (m < 2u) ? (m ? 0x3F000000u : 0u)
                                    : ((((m >> 1) + 126u) << 23) | ((m & 1u) << 22));
     return sycl::bit_cast<float>(bits | ((nib & 8u) << 28));
+}
+
+// Branchless bit-exact E4M3 (FP8) decoder: zero branches, zero LUT
+inline float e4m3_to_f32_fast(uint32_t c) {
+    const uint32_t mag = c & 0x7Fu;
+    const uint32_t sign = (c & 0x80u) << 24;
+    const float norm = sycl::bit_cast<float>((mag << 20) + (120u << 23));
+    const float sub = sycl::bit_cast<float>(0x3C800000u | ((mag & 7u) << 20)) - (1.0f / 64.0f);
+    const float v = (mag < 8u) ? sub : ((mag == 0x7Fu) ? 0.0f : norm);
+    return sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v) | sign);
 }
 
 template <int F>
@@ -1186,7 +1239,7 @@ inline void k_linear_sk_sg16(const uint8_t* W, int N, int K, const float* X, flo
 // ============================================================================
 
 // GPU-side expert binning (1 WG of 128 threads = 8 SG16, 1 thread per expert e in 0..127)
-// When ex_layer != nullptr, only bins experts owned by this GPU (ex_layer[e].body_ptr != nullptr) for Dual-GPU EP!
+// When ex_layer != nullptr, only bins experts owned by this GPU (ex_layer[e].body_ptr != nullptr && ex_layer[e].in_vram == 1) for Dual-GPU EP and Hybrid!
 inline void k_moe_plan_sg16_q(sycl::queue& q, const int* topk_idx, int P, int* uexp, int* uoff, int* ucnt, int* pair_list, int* n_uniq_dev,
                               const InkSyExpertDev* ex_layer = nullptr) {
     q.submit([&](sycl::handler& h) {
@@ -1196,7 +1249,7 @@ inline void k_moe_plan_sg16_q(sycl::queue& q, const int* topk_idx, int P, int* u
             const int e = (int)it.get_local_id(0);
             auto sg = it.get_sub_group();
             const int sgi = (int)sg.get_group_linear_id(), lane = (int)sg.get_local_linear_id();
-            const bool owned = (ex_layer == nullptr) || (ex_layer[e].body_ptr != nullptr);
+            const bool owned = (ex_layer == nullptr) || (ex_layer[e].body_ptr != nullptr && ex_layer[e].in_vram == 1);
             int c = 0;
             if (owned) {
                 for (int i = 0; i < P; ++i) if (topk_idx[i] == e) ++c;
@@ -1614,12 +1667,528 @@ inline void k_moe_dn_sg16_vec_q(
     });
 }
 
+// ============================================================================
+// Opt-in Format-Specialized SG16 MoE Kernels (STRATA_INK_SYCL_MOE_SPEC=1)
+// Dedicated SF4-only & MX8-only kernels with SLM activation staging,
+// 8-lanes/row (128 threads/WG = 8 SG16, 16 rows/WG) for exact 128B coalescing
+// and zero tail divergence, plus register-lean streaming decode.
+// ============================================================================
+
+inline float sg8_sum(sycl::nd_item<2> it, float v) {
+    auto sg = it.get_sub_group();
+    v += sycl::permute_group_by_xor(sg, v, 4);
+    v += sycl::permute_group_by_xor(sg, v, 2);
+    v += sycl::permute_group_by_xor(sg, v, 1);
+    return v;
+}
+
+inline void k_moe_gu_situ_sf4_sg16_q(
+    sycl::queue& q,
+    const InkSyExpertDev* ex_layer, const float* x_in,
+    const int* uexp, const int* uoff, const int* ucnt, const int* pair_list, const int* n_uniq_dev,
+    int max_uniq, float* h_act, int grf_mode) {
+    if (max_uniq <= 0) return;
+    const int effective_grf = (grf_mode == 1) ? 1 : 0;
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<sycl::float2, 1> lut256(sycl::range<1>(256), cgh);
+        ink_cgh_parallel_for_grf(cgh, NR2(72, (size_t)max_uniq, 256), effective_grf, [=](sycl::nd_item<2> it) {
+            const int y = (int)it.get_group(0);
+            if (y >= n_uniq_dev[0]) return;
+            const int e = uexp[y];
+            const InkSyExpertDev ed = ex_layer[e];
+            if (ed.gu_code != FMT_SF4) return;
+
+            const int tid = (int)it.get_local_id(1);
+            lut256[tid] = sycl::float2(e2m1_lut((uint32_t)(tid & 15)),
+                                       e2m1_lut((uint32_t)(tid >> 4)));
+            sycl::group_barrier(it.get_group());
+
+            const int sg = tid >> 4, lane = tid & 15;
+            const int r = (int)it.get_group(1) * 16 + sg;
+            const int off = uoff[y], n = ucnt[y];
+            const uint8_t* body = ed.body_ptr;
+
+            const float* hdr = reinterpret_cast<const float*>(body);
+            const float outer = (hdr[1] != 0.0f) ? (hdr[0] / hdr[1]) : 0.0f;
+            const uint8_t* pb = body + 16;
+            const uint8_t* sb = pb + 2654208;
+            // 1152 B/row = 144 uint2s (8B); 16 lanes x 8B = 128B coalesced, 9 exact iterations!
+            const sycl::uint2* pg = reinterpret_cast<const sycl::uint2*>(pb + (size_t)(2 * r) * 1152);
+            const uint8_t* sg_p = sb + (size_t)(2 * r) * 144;
+            const sycl::uint2* pu = reinterpret_cast<const sycl::uint2*>(pb + (size_t)(2 * r + 1) * 1152);
+            const uint8_t* su_p = sb + (size_t)(2 * r + 1) * 144;
+
+            for (int t0 = 0; t0 < n; t0 += 2) {
+                const int mm = sycl::min(2, n - t0);
+                const int pid0 = pair_list[off + t0];
+                const int tk0 = pid0 >> 3;
+                const sycl::float4* x_row0 = reinterpret_cast<const sycl::float4*>(x_in + (size_t)tk0 * 2304);
+
+                if (mm == 1) {
+                    float ag = 0.0f, au = 0.0f;
+                    for (int b = lane; b < 144; b += 16) {
+                        const float scg = e4m3_to_f32_fast(sg_p[b]);
+                        const float scu = e4m3_to_f32_fast(su_p[b]);
+                        const sycl::uint2 bg2 = pg[b];
+                        const sycl::uint2 bu2 = pu[b];
+                        const uint32_t g0 = bg2.x(), g1 = bg2.y(), u0 = bu2.x(), u1 = bu2.y();
+                        float dg = 0.0f, du = 0.0f;
+                        const int xb = b << 2;
+                        auto accum4_1 = [&](uint32_t gw, uint32_t uw, int off4) {
+                            const sycl::float4 xv = x_row0[xb + off4];
+                            const sycl::float2 wg0 = lut256[(gw >> 0) & 0xFFu];
+                            const sycl::float2 wu0 = lut256[(uw >> 0) & 0xFFu];
+                            const sycl::float2 wg1 = lut256[(gw >> 8) & 0xFFu];
+                            const sycl::float2 wu1 = lut256[(uw >> 8) & 0xFFu];
+                            dg = sycl::fma(wg0.x(), xv.x(), dg); du = sycl::fma(wu0.x(), xv.x(), du);
+                            dg = sycl::fma(wg0.y(), xv.y(), dg); du = sycl::fma(wu0.y(), xv.y(), du);
+                            dg = sycl::fma(wg1.x(), xv.z(), dg); du = sycl::fma(wu1.x(), xv.z(), du);
+                            dg = sycl::fma(wg1.y(), xv.w(), dg); du = sycl::fma(wu1.y(), xv.w(), du);
+                        };
+                        accum4_1(g0,       u0,       0);
+                        accum4_1(g0 >> 16, u0 >> 16, 1);
+                        accum4_1(g1,       u1,       2);
+                        accum4_1(g1 >> 16, u1 >> 16, 3);
+                        ag = sycl::fma(dg, scg, ag);
+                        au = sycl::fma(du, scu, au);
+                    }
+                    const float g = sg_sum(it, ag * outer);
+                    const float u = sg_sum(it, au * outer);
+                    if (lane == 0) h_act[(size_t)pid0 * 1152 + r] = situ_act(g, u);
+                } else {
+                    const int pid1 = pair_list[off + t0 + 1];
+                    const int tk1 = pid1 >> 3;
+                    const sycl::float4* x_row1 = reinterpret_cast<const sycl::float4*>(x_in + (size_t)tk1 * 2304);
+                    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+                    for (int b = lane; b < 144; b += 16) {
+                        const float scg = e4m3_to_f32_fast(sg_p[b]);
+                        const float scu = e4m3_to_f32_fast(su_p[b]);
+                        const sycl::uint2 bg2 = pg[b];
+                        const sycl::uint2 bu2 = pu[b];
+                        const uint32_t g0 = bg2.x(), g1 = bg2.y(), u0 = bu2.x(), u1 = bu2.y();
+                        float dg0 = 0.0f, du0 = 0.0f, dg1 = 0.0f, du1 = 0.0f;
+                        const int xb = b << 2;
+                        auto accum4 = [&](uint32_t gw, uint32_t uw, int off4) {
+                            const sycl::float2 wg0 = lut256[(gw >> 0) & 0xFFu];
+                            const sycl::float2 wg1 = lut256[(gw >> 8) & 0xFFu];
+                            const sycl::float2 wu0 = lut256[(uw >> 0) & 0xFFu];
+                            const sycl::float2 wu1 = lut256[(uw >> 8) & 0xFFu];
+                            const sycl::float4 x0 = x_row0[xb + off4];
+                            dg0 = sycl::fma(wg0.x(), x0.x(), dg0); du0 = sycl::fma(wu0.x(), x0.x(), du0);
+                            dg0 = sycl::fma(wg0.y(), x0.y(), dg0); du0 = sycl::fma(wu0.y(), x0.y(), du0);
+                            dg0 = sycl::fma(wg1.x(), x0.z(), dg0); du0 = sycl::fma(wu1.x(), x0.z(), du0);
+                            dg0 = sycl::fma(wg1.y(), x0.w(), dg0); du0 = sycl::fma(wu1.y(), x0.w(), du0);
+                            const sycl::float4 x1 = x_row1[xb + off4];
+                            dg1 = sycl::fma(wg0.x(), x1.x(), dg1); du1 = sycl::fma(wu0.x(), x1.x(), du1);
+                            dg1 = sycl::fma(wg0.y(), x1.y(), dg1); du1 = sycl::fma(wu0.y(), x1.y(), du1);
+                            dg1 = sycl::fma(wg1.x(), x1.z(), dg1); du1 = sycl::fma(wu1.x(), x1.z(), du1);
+                            dg1 = sycl::fma(wg1.y(), x1.w(), dg1); du1 = sycl::fma(wu1.y(), x1.w(), du1);
+                        };
+                        accum4(g0,       u0,       0);
+                        accum4(g0 >> 16, u0 >> 16, 1);
+                        accum4(g1,       u1,       2);
+                        accum4(g1 >> 16, u1 >> 16, 3);
+                        ag0 = sycl::fma(dg0, scg, ag0); au0 = sycl::fma(du0, scu, au0);
+                        ag1 = sycl::fma(dg1, scg, ag1); au1 = sycl::fma(du1, scu, au1);
+                    }
+                    const float g0v = sg_sum(it, ag0 * outer), u0v = sg_sum(it, au0 * outer);
+                    const float g1v = sg_sum(it, ag1 * outer), u1v = sg_sum(it, au1 * outer);
+                    if (lane == 0) {
+                        h_act[(size_t)pid0 * 1152 + r] = situ_act(g0v, u0v);
+                        h_act[(size_t)pid1 * 1152 + r] = situ_act(g1v, u1v);
+                    }
+                }
+            }
+        });
+    });
+}
+
+inline void k_moe_dn_sf4_sg16_q(
+    sycl::queue& q,
+    const InkSyExpertDev* ex_layer, const float* topk_w,
+    const int* uexp, const int* uoff, const int* ucnt, const int* pair_list, const int* n_uniq_dev,
+    int max_uniq, const float* h_act, float* y_pairs, int grf_mode) {
+    if (max_uniq <= 0) return;
+    const int effective_grf = (grf_mode == 1) ? 1 : 0;
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<sycl::float2, 1> lut256(sycl::range<1>(256), cgh);
+        ink_cgh_parallel_for_grf(cgh, NR2(72, (size_t)max_uniq, 128), effective_grf, [=](sycl::nd_item<2> it) {
+            const int yy = (int)it.get_group(0);
+            if (yy >= n_uniq_dev[0]) return;
+            const int e = uexp[yy];
+            const InkSyExpertDev ed = ex_layer[e];
+            if (ed.dn_code != FMT_SF4) return;
+
+            const int tid = (int)it.get_local_id(1);
+            lut256[tid] = sycl::float2(e2m1_lut((uint32_t)(tid & 15)),
+                                       e2m1_lut((uint32_t)(tid >> 4)));
+            const int tid2 = tid + 128;
+            lut256[tid2] = sycl::float2(e2m1_lut((uint32_t)(tid2 & 15)),
+                                        e2m1_lut((uint32_t)(tid2 >> 4)));
+            sycl::group_barrier(it.get_group());
+
+            const int sub = tid >> 3, lg = tid & 7;
+            const int rp = (int)it.get_group(1) * 16 + sub;
+            const int off = uoff[yy], n = ucnt[yy];
+            const uint8_t* body = ed.body_ptr;
+
+            const float* hdr = reinterpret_cast<const float*>(body);
+            const float outer = (hdr[3] != 0.0f) ? (hdr[2] / hdr[3]) : 0.0f;
+            const uint8_t* pb = body + ed.dn_off;
+            const uint8_t* sb = pb + 1327104;
+            const sycl::uint2* p0 = reinterpret_cast<const sycl::uint2*>(pb + (size_t)(2 * rp) * 576);
+            const uint8_t* s0 = sb + (size_t)(2 * rp) * 72;
+            const sycl::uint2* p1 = reinterpret_cast<const sycl::uint2*>(pb + (size_t)(2 * rp + 1) * 576);
+            const uint8_t* s1 = sb + (size_t)(2 * rp + 1) * 72;
+
+            for (int t0 = 0; t0 < n; t0 += 4) {
+                const int mm = sycl::min(4, n - t0);
+                int pid[4];
+                for (int i = 0; i < mm; ++i) pid[i] = pair_list[off + t0 + i];
+
+                if (mm == 1) {
+                    const sycl::float4* h_row = reinterpret_cast<const sycl::float4*>(h_act + (size_t)pid[0] * 1152);
+                    float a0 = 0.0f, a1 = 0.0f;
+                    for (int b = lg; b < 72; b += 8) {
+                        const float sc0 = e4m3_to_f32_fast(s0[b]);
+                        const float sc1 = e4m3_to_f32_fast(s1[b]);
+                        const sycl::uint2 b0_2 = p0[b];
+                        const sycl::uint2 b1_2 = p1[b];
+                        const uint32_t g0 = b0_2.x(), g1 = b0_2.y(), u0 = b1_2.x(), u1 = b1_2.y();
+                        float d0 = 0.0f, d1 = 0.0f;
+                        const int hb = b << 2;
+                        auto accum4_1 = [&](uint32_t gw, uint32_t uw, int off4) {
+                            const sycl::float4 xv = h_row[hb + off4];
+                            const sycl::float2 w0_0 = lut256[(gw >> 0) & 0xFFu];
+                            const sycl::float2 w1_0 = lut256[(uw >> 0) & 0xFFu];
+                            const sycl::float2 w0_1 = lut256[(gw >> 8) & 0xFFu];
+                            const sycl::float2 w1_1 = lut256[(uw >> 8) & 0xFFu];
+                            d0 = sycl::fma(w0_0.x(), xv.x(), d0); d1 = sycl::fma(w1_0.x(), xv.x(), d1);
+                            d0 = sycl::fma(w0_0.y(), xv.y(), d0); d1 = sycl::fma(w1_0.y(), xv.y(), d1);
+                            d0 = sycl::fma(w0_1.x(), xv.z(), d0); d1 = sycl::fma(w1_1.x(), xv.z(), d1);
+                            d0 = sycl::fma(w0_1.y(), xv.w(), d0); d1 = sycl::fma(w1_1.y(), xv.w(), d1);
+                        };
+                        accum4_1(g0,       u0,       0);
+                        accum4_1(g0 >> 16, u0 >> 16, 1);
+                        accum4_1(g1,       u1,       2);
+                        accum4_1(g1 >> 16, u1 >> 16, 3);
+                        a0 = sycl::fma(d0, sc0, a0);
+                        a1 = sycl::fma(d1, sc1, a1);
+                    }
+                    const float v0 = sg8_sum(it, a0 * outer);
+                    const float v1 = sg8_sum(it, a1 * outer);
+                    if (lg == 0) {
+                        const float rw = topk_w[pid[0]];
+                        y_pairs[(size_t)pid[0] * 2304 + 2 * rp] = v0 * rw;
+                        y_pairs[(size_t)pid[0] * 2304 + 2 * rp + 1] = v1 * rw;
+                    }
+                } else {
+                    float a0[4] = {0, 0, 0, 0}, a1[4] = {0, 0, 0, 0};
+                    for (int b = lg; b < 72; b += 8) {
+                        const float sc0 = e4m3_to_f32_fast(s0[b]);
+                        const float sc1 = e4m3_to_f32_fast(s1[b]);
+                        const sycl::uint2 b0_2 = p0[b];
+                        const sycl::uint2 b1_2 = p1[b];
+                        const uint32_t g0 = b0_2.x(), g1 = b0_2.y(), u0 = b1_2.x(), u1 = b1_2.y();
+                        float d0[4] = {0, 0, 0, 0}, d1[4] = {0, 0, 0, 0};
+                        const int hb = b << 2;
+                        auto accum4 = [&](uint32_t gw, uint32_t uw, int off4) {
+                            const sycl::float2 w0_0 = lut256[(gw >> 0) & 0xFFu];
+                            const sycl::float2 w0_1 = lut256[(gw >> 8) & 0xFFu];
+                            const sycl::float2 w1_0 = lut256[(uw >> 0) & 0xFFu];
+                            const sycl::float2 w1_1 = lut256[(uw >> 8) & 0xFFu];
+                            for (int i = 0; i < mm; ++i) {
+                                const sycl::float4 x = reinterpret_cast<const sycl::float4*>(h_act + (size_t)pid[i] * 1152)[hb + off4];
+                                d0[i] = sycl::fma(w0_0.x(), x.x(), d0[i]); d1[i] = sycl::fma(w1_0.x(), x.x(), d1[i]);
+                                d0[i] = sycl::fma(w0_0.y(), x.y(), d0[i]); d1[i] = sycl::fma(w1_0.y(), x.y(), d1[i]);
+                                d0[i] = sycl::fma(w0_1.x(), x.z(), d0[i]); d1[i] = sycl::fma(w1_1.x(), x.z(), d1[i]);
+                                d0[i] = sycl::fma(w0_1.y(), x.w(), d0[i]); d1[i] = sycl::fma(w1_1.y(), x.w(), d1[i]);
+                            }
+                        };
+                        accum4(g0,       u0,       0);
+                        accum4(g0 >> 16, u0 >> 16, 1);
+                        accum4(g1,       u1,       2);
+                        accum4(g1 >> 16, u1 >> 16, 3);
+                        for (int i = 0; i < mm; ++i) {
+                            a0[i] = sycl::fma(d0[i], sc0, a0[i]);
+                            a1[i] = sycl::fma(d1[i], sc1, a1[i]);
+                        }
+                    }
+                    for (int i = 0; i < mm; ++i) {
+                        const float v0 = sg8_sum(it, a0[i] * outer);
+                        const float v1 = sg8_sum(it, a1[i] * outer);
+                        if (lg == 0) {
+                            const float rw = topk_w[pid[i]];
+                            y_pairs[(size_t)pid[i] * 2304 + 2 * rp] = v0 * rw;
+                            y_pairs[(size_t)pid[i] * 2304 + 2 * rp + 1] = v1 * rw;
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
+inline void k_moe_gu_situ_mx8_sg16_q(
+    sycl::queue& q,
+    const InkSyExpertDev* ex_layer, const float* x_in,
+    const int* uexp, const int* uoff, const int* ucnt, const int* pair_list, const int* n_uniq_dev,
+    int max_uniq, float* h_act, int grf_mode) {
+    if (max_uniq <= 0) return;
+    const int effective_grf = (grf_mode == 1) ? 1 : 0;
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> lut(sycl::range<1>(256), cgh);
+        ink_cgh_parallel_for_grf(cgh, NR2(72, (size_t)max_uniq, 256), effective_grf, [=](sycl::nd_item<2> it) {
+            const int y = (int)it.get_group(0);
+            if (y >= n_uniq_dev[0]) return;
+            const int e = uexp[y];
+            const InkSyExpertDev ed = ex_layer[e];
+            if (ed.gu_code != FMT_MX8) return;
+
+            const int tid = (int)it.get_local_id(1);
+            lut[tid] = e4m3_to_f32_fast((uint32_t)tid);
+            sycl::group_barrier(it.get_group());
+
+            const int sg = tid >> 4, lane = tid & 15;
+            const int r = (int)it.get_group(1) * 16 + sg;
+            const int off = uoff[y], n = ucnt[y];
+            const uint8_t* body = ed.body_ptr;
+
+            const uint8_t* wb = body;
+            const uint8_t* sb = body + 5308416;
+            const sycl::uint4* wg = reinterpret_cast<const sycl::uint4*>(wb + (size_t)(2 * r) * 2304);
+            const uint8_t* sg_p = sb + (size_t)(2 * r) * 72;
+            const sycl::uint4* wu = reinterpret_cast<const sycl::uint4*>(wb + (size_t)(2 * r + 1) * 2304);
+            const uint8_t* su_p = sb + (size_t)(2 * r + 1) * 72;
+
+            for (int t0 = 0; t0 < n; t0 += 2) {
+                const int mm = sycl::min(2, n - t0);
+                const int pid0 = pair_list[off + t0];
+                const int tk0 = pid0 >> 3;
+                const sycl::float4* x_row0 = reinterpret_cast<const sycl::float4*>(x_in + (size_t)tk0 * 2304);
+
+                if (mm == 1) {
+                    float ag = 0.0f, au = 0.0f;
+                    // 2304 bytes = 144 uint4s -> 9 exact steps of 16 lanes x 16B (256B coalesced!)
+                    for (int step = 0; step < 144; step += 16) {
+                        const int c16 = step + lane;
+                        const int blk = c16 >> 1;
+                        const float scg = ue8m0_to_f32(sg_p[blk]);
+                        const float scu = ue8m0_to_f32(su_p[blk]);
+                        const sycl::uint4 wg4 = wg[c16];
+                        const sycl::uint4 wu4 = wu[c16];
+                        float dg = 0.0f, du = 0.0f;
+                        const int xb = c16 << 2;
+                        auto step4 = [&](uint32_t gw, uint32_t uw, int off4) {
+                            const sycl::float4 x = x_row0[xb + off4];
+                            dg = sycl::fma(lut[(gw >>  0) & 255u], x.x(), dg);
+                            du = sycl::fma(lut[(uw >>  0) & 255u], x.x(), du);
+                            dg = sycl::fma(lut[(gw >>  8) & 255u], x.y(), dg);
+                            du = sycl::fma(lut[(uw >>  8) & 255u], x.y(), du);
+                            dg = sycl::fma(lut[(gw >> 16) & 255u], x.z(), dg);
+                            du = sycl::fma(lut[(uw >> 16) & 255u], x.z(), du);
+                            dg = sycl::fma(lut[(gw >> 24) & 255u], x.w(), dg);
+                            du = sycl::fma(lut[(uw >> 24) & 255u], x.w(), du);
+                        };
+                        step4(wg4.x(), wu4.x(), 0);
+                        step4(wg4.y(), wu4.y(), 1);
+                        step4(wg4.z(), wu4.z(), 2);
+                        step4(wg4.w(), wu4.w(), 3);
+                        ag = sycl::fma(dg, scg, ag);
+                        au = sycl::fma(du, scu, au);
+                    }
+                    const float g = sg_sum(it, ag);
+                    const float u = sg_sum(it, au);
+                    if (lane == 0) h_act[(size_t)pid0 * 1152 + r] = situ_act(g, u);
+                } else {
+                    const int pid1 = pair_list[off + t0 + 1];
+                    const int tk1 = pid1 >> 3;
+                    const sycl::float4* x_row1 = reinterpret_cast<const sycl::float4*>(x_in + (size_t)tk1 * 2304);
+                    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+                    for (int step = 0; step < 144; step += 16) {
+                        const int c16 = step + lane;
+                        const int blk = c16 >> 1;
+                        const float scg = ue8m0_to_f32(sg_p[blk]);
+                        const float scu = ue8m0_to_f32(su_p[blk]);
+                        const sycl::uint4 wg4 = wg[c16];
+                        const sycl::uint4 wu4 = wu[c16];
+                        float dg0 = 0.0f, du0 = 0.0f, dg1 = 0.0f, du1 = 0.0f;
+                        const int xb = c16 << 2;
+                        auto step4 = [&](uint32_t gw, uint32_t uw, int off4) {
+                            const float g0 = lut[(gw >>  0) & 255u], g1 = lut[(gw >>  8) & 255u];
+                            const float g2 = lut[(gw >> 16) & 255u], g3 = lut[(gw >> 24) & 255u];
+                            const float u0 = lut[(uw >>  0) & 255u], u1 = lut[(uw >>  8) & 255u];
+                            const float u2 = lut[(uw >> 16) & 255u], u3 = lut[(uw >> 24) & 255u];
+                            const sycl::float4 x0 = x_row0[xb + off4];
+                            dg0 = sycl::fma(g0, x0.x(), dg0); du0 = sycl::fma(u0, x0.x(), du0);
+                            dg0 = sycl::fma(g1, x0.y(), dg0); du0 = sycl::fma(u1, x0.y(), du0);
+                            dg0 = sycl::fma(g2, x0.z(), dg0); du0 = sycl::fma(u2, x0.z(), du0);
+                            dg0 = sycl::fma(g3, x0.w(), dg0); du0 = sycl::fma(u3, x0.w(), du0);
+                            const sycl::float4 x1 = x_row1[xb + off4];
+                            dg1 = sycl::fma(g0, x1.x(), dg1); du1 = sycl::fma(u0, x1.x(), du1);
+                            dg1 = sycl::fma(g1, x1.y(), dg1); du1 = sycl::fma(u1, x1.y(), du1);
+                            dg1 = sycl::fma(g2, x1.z(), dg1); du1 = sycl::fma(u2, x1.z(), du1);
+                            dg1 = sycl::fma(g3, x1.w(), dg1); du1 = sycl::fma(u3, x1.w(), du1);
+                        };
+                        step4(wg4.x(), wu4.x(), 0);
+                        step4(wg4.y(), wu4.y(), 1);
+                        step4(wg4.z(), wu4.z(), 2);
+                        step4(wg4.w(), wu4.w(), 3);
+                        ag0 = sycl::fma(dg0, scg, ag0); au0 = sycl::fma(du0, scu, au0);
+                        ag1 = sycl::fma(dg1, scg, ag1); au1 = sycl::fma(du1, scu, au1);
+                    }
+                    const float g0v = sg_sum(it, ag0), u0v = sg_sum(it, au0);
+                    const float g1v = sg_sum(it, ag1), u1v = sg_sum(it, au1);
+                    if (lane == 0) {
+                        h_act[(size_t)pid0 * 1152 + r] = situ_act(g0v, u0v);
+                        h_act[(size_t)pid1 * 1152 + r] = situ_act(g1v, u1v);
+                    }
+                }
+            }
+        });
+    });
+}
+
+inline void k_moe_dn_mx8_sg16_q(
+    sycl::queue& q,
+    const InkSyExpertDev* ex_layer, const float* topk_w,
+    const int* uexp, const int* uoff, const int* ucnt, const int* pair_list, const int* n_uniq_dev,
+    int max_uniq, const float* h_act, float* y_pairs, int grf_mode) {
+    if (max_uniq <= 0) return;
+    const int effective_grf = (grf_mode == 1) ? 1 : 0;
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> lut(sycl::range<1>(256), cgh);
+        ink_cgh_parallel_for_grf(cgh, NR2(72, (size_t)max_uniq, 128), effective_grf, [=](sycl::nd_item<2> it) {
+            const int yy = (int)it.get_group(0);
+            if (yy >= n_uniq_dev[0]) return;
+            const int e = uexp[yy];
+            const InkSyExpertDev ed = ex_layer[e];
+            if (ed.dn_code != FMT_MX8) return;
+
+            const int tid = (int)it.get_local_id(1);
+            lut[tid] = e4m3_to_f32_fast((uint32_t)tid);
+            lut[tid + 128] = e4m3_to_f32_fast((uint32_t)(tid + 128));
+            sycl::group_barrier(it.get_group());
+
+            const int sub = tid >> 3, lg = tid & 7;
+            const int rp = (int)it.get_group(1) * 16 + sub;
+            const int off = uoff[yy], n = ucnt[yy];
+            const uint8_t* body = ed.body_ptr;
+
+            const uint8_t* wb = body + ed.dn_off;
+            const uint8_t* sb = wb + 2654208;
+            // 1152 B/row = 72 uint4s (16B); 8 lanes x 16B = 128B coalesced, 9 exact iterations!
+            const sycl::uint4* w0 = reinterpret_cast<const sycl::uint4*>(wb + (size_t)(2 * rp) * 1152);
+            const uint8_t* s0 = sb + (size_t)(2 * rp) * 36;
+            const sycl::uint4* w1 = reinterpret_cast<const sycl::uint4*>(wb + (size_t)(2 * rp + 1) * 1152);
+            const uint8_t* s1 = sb + (size_t)(2 * rp + 1) * 36;
+
+            for (int t0 = 0; t0 < n; t0 += 4) {
+                const int mm = sycl::min(4, n - t0);
+                int pid[4];
+                for (int i = 0; i < mm; ++i) pid[i] = pair_list[off + t0 + i];
+
+                if (mm == 1) {
+                    const sycl::float4* h_row = reinterpret_cast<const sycl::float4*>(h_act + (size_t)pid[0] * 1152);
+                    float a0 = 0.0f, a1 = 0.0f;
+                    for (int c16 = lg; c16 < 72; c16 += 8) {
+                        const int blk = c16 >> 1;
+                        const float sc0 = ue8m0_to_f32(s0[blk]);
+                        const float sc1 = ue8m0_to_f32(s1[blk]);
+                        const sycl::uint4 w0_4 = w0[c16];
+                        const sycl::uint4 w1_4 = w1[c16];
+                        float d0 = 0.0f, d1 = 0.0f;
+                        const int hb = c16 << 2;
+                        auto step4 = [&](uint32_t gw, uint32_t uw, int off4) {
+                            const sycl::float4 x = h_row[hb + off4];
+                            d0 = sycl::fma(lut[(gw >>  0) & 255u], x.x(), d0);
+                            d1 = sycl::fma(lut[(uw >>  0) & 255u], x.x(), d1);
+                            d0 = sycl::fma(lut[(gw >>  8) & 255u], x.y(), d0);
+                            d1 = sycl::fma(lut[(uw >>  8) & 255u], x.y(), d1);
+                            d0 = sycl::fma(lut[(gw >> 16) & 255u], x.z(), d0);
+                            d1 = sycl::fma(lut[(uw >> 16) & 255u], x.z(), d1);
+                            d0 = sycl::fma(lut[(gw >> 24) & 255u], x.w(), d0);
+                            d1 = sycl::fma(lut[(uw >> 24) & 255u], x.w(), d1);
+                        };
+                        step4(w0_4.x(), w1_4.x(), 0);
+                        step4(w0_4.y(), w1_4.y(), 1);
+                        step4(w0_4.z(), w1_4.z(), 2);
+                        step4(w0_4.w(), w1_4.w(), 3);
+                        a0 = sycl::fma(d0, sc0, a0);
+                        a1 = sycl::fma(d1, sc1, a1);
+                    }
+                    const float v0 = sg8_sum(it, a0);
+                    const float v1 = sg8_sum(it, a1);
+                    if (lg == 0) {
+                        const float rw = topk_w[pid[0]];
+                        y_pairs[(size_t)pid[0] * 2304 + 2 * rp] = v0 * rw;
+                        y_pairs[(size_t)pid[0] * 2304 + 2 * rp + 1] = v1 * rw;
+                    }
+                } else {
+                    float a0[4] = {0, 0, 0, 0}, a1[4] = {0, 0, 0, 0};
+                    for (int c16 = lg; c16 < 72; c16 += 8) {
+                        const int blk = c16 >> 1;
+                        const float sc0 = ue8m0_to_f32(s0[blk]);
+                        const float sc1 = ue8m0_to_f32(s1[blk]);
+                        const sycl::uint4 w0_4 = w0[c16];
+                        const sycl::uint4 w1_4 = w1[c16];
+                        float d0[4] = {0, 0, 0, 0}, d1[4] = {0, 0, 0, 0};
+                        const int hb = c16 << 2;
+                        auto step4 = [&](uint32_t gw, uint32_t uw, int off4) {
+                            const float g0 = lut[(gw >>  0) & 255u], g1 = lut[(gw >>  8) & 255u];
+                            const float g2 = lut[(gw >> 16) & 255u], g3 = lut[(gw >> 24) & 255u];
+                            const float u0 = lut[(uw >>  0) & 255u], u1 = lut[(uw >>  8) & 255u];
+                            const float u2 = lut[(uw >> 16) & 255u], u3 = lut[(uw >> 24) & 255u];
+                            for (int i = 0; i < mm; ++i) {
+                                const sycl::float4 x = reinterpret_cast<const sycl::float4*>(h_act + (size_t)pid[i] * 1152)[hb + off4];
+                                d0[i] = sycl::fma(g0, x.x(), d0[i]); d1[i] = sycl::fma(u0, x.x(), d1[i]);
+                                d0[i] = sycl::fma(g1, x.y(), d0[i]); d1[i] = sycl::fma(u1, x.y(), d1[i]);
+                                d0[i] = sycl::fma(g2, x.z(), d0[i]); d1[i] = sycl::fma(u2, x.z(), d1[i]);
+                                d0[i] = sycl::fma(g3, x.w(), d0[i]); d1[i] = sycl::fma(u3, x.w(), d1[i]);
+                            }
+                        };
+                        step4(w0_4.x(), w1_4.x(), 0);
+                        step4(w0_4.y(), w1_4.y(), 1);
+                        step4(w0_4.z(), w1_4.z(), 2);
+                        step4(w0_4.w(), w1_4.w(), 3);
+                        for (int i = 0; i < mm; ++i) {
+                            a0[i] = sycl::fma(d0[i], sc0, a0[i]);
+                            a1[i] = sycl::fma(d1[i], sc1, a1[i]);
+                        }
+                    }
+                    for (int i = 0; i < mm; ++i) {
+                        const float v0 = sg8_sum(it, a0[i]);
+                        const float v1 = sg8_sum(it, a1[i]);
+                        if (lg == 0) {
+                            const float rw = topk_w[pid[i]];
+                            y_pairs[(size_t)pid[i] * 2304 + 2 * rp] = v0 * rw;
+                            y_pairs[(size_t)pid[i] * 2304 + 2 * rp + 1] = v1 * rw;
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
 // Fused w13 + SITU(4.0, 25.0) + 1/sq_xd_dn (grid: 72 x max_uniq, 256 threads = 16 SG16 -> 16 inter channels/WG)
 inline void k_moe_gu_situ_sg16_q(
     sycl::queue& q,
     const InkSyExpertDev* ex_layer, const float* x_in,
     const int* uexp, const int* uoff, const int* ucnt, const int* pair_list, const int* n_uniq_dev,
-    int max_uniq, float* h_act) {
+    int max_uniq, float* h_act, int fmt_hint = -1) {
+    if (ink_sycl_moe_spec_enabled()) {
+        if (fmt_hint == FMT_SF4) {
+            k_moe_gu_situ_sf4_sg16_q(q, ex_layer, x_in, uexp, uoff, ucnt, pair_list, n_uniq_dev, max_uniq, h_act,
+                                     ink_sycl_256grf_mode());
+            return;
+        }
+        if (fmt_hint == FMT_MX8) {
+            k_moe_gu_situ_mx8_sg16_q(q, ex_layer, x_in, uexp, uoff, ucnt, pair_list, n_uniq_dev, max_uniq, h_act,
+                                     ink_sycl_256grf_mode());
+            return;
+        }
+    }
     if (ink_sycl_moe_vec_enabled()) {
         k_moe_gu_situ_sg16_vec_q(q, ex_layer, x_in, uexp, uoff, ucnt, pair_list, n_uniq_dev, max_uniq, h_act,
                                  ink_sycl_256grf_mode());
@@ -1754,7 +2323,19 @@ inline void k_moe_dn_sg16_q(
     sycl::queue& q,
     const InkSyExpertDev* ex_layer, const float* topk_w,
     const int* uexp, const int* uoff, const int* ucnt, const int* pair_list, const int* n_uniq_dev,
-    int max_uniq, const float* h_act, float* y_pairs) {
+    int max_uniq, const float* h_act, float* y_pairs, int fmt_hint = -1) {
+    if (ink_sycl_moe_spec_enabled()) {
+        if (fmt_hint == FMT_SF4) {
+            k_moe_dn_sf4_sg16_q(q, ex_layer, topk_w, uexp, uoff, ucnt, pair_list, n_uniq_dev, max_uniq, h_act, y_pairs,
+                                ink_sycl_256grf_mode());
+            return;
+        }
+        if (fmt_hint == FMT_MX8) {
+            k_moe_dn_mx8_sg16_q(q, ex_layer, topk_w, uexp, uoff, ucnt, pair_list, n_uniq_dev, max_uniq, h_act, y_pairs,
+                                ink_sycl_256grf_mode());
+            return;
+        }
+    }
     if (ink_sycl_moe_vec_enabled()) {
         k_moe_dn_sg16_vec_q(q, ex_layer, topk_w, uexp, uoff, ucnt, pair_list, n_uniq_dev, max_uniq, h_act, y_pairs,
                             ink_sycl_256grf_mode());
@@ -1883,15 +2464,15 @@ inline void k_moe_dn_sg16_q(
 inline void k_moe_gu_situ_sg16(
     const InkSyExpertDev* ex_layer, const float* x_in,
     const int* uexp, const int* uoff, const int* ucnt, const int* pair_list, const int* n_uniq_dev,
-    int max_uniq, float* h_act) {
-    k_moe_gu_situ_sg16_q(Q(), ex_layer, x_in, uexp, uoff, ucnt, pair_list, n_uniq_dev, max_uniq, h_act);
+    int max_uniq, float* h_act, int fmt_hint = -1) {
+    k_moe_gu_situ_sg16_q(Q(), ex_layer, x_in, uexp, uoff, ucnt, pair_list, n_uniq_dev, max_uniq, h_act, fmt_hint);
 }
 
 inline void k_moe_dn_sg16(
     const InkSyExpertDev* ex_layer, const float* topk_w,
     const int* uexp, const int* uoff, const int* ucnt, const int* pair_list, const int* n_uniq_dev,
-    int max_uniq, const float* h_act, float* y_pairs) {
-    k_moe_dn_sg16_q(Q(), ex_layer, topk_w, uexp, uoff, ucnt, pair_list, n_uniq_dev, max_uniq, h_act, y_pairs);
+    int max_uniq, const float* h_act, float* y_pairs, int fmt_hint = -1) {
+    k_moe_dn_sg16_q(Q(), ex_layer, topk_w, uexp, uoff, ucnt, pair_list, n_uniq_dev, max_uniq, h_act, y_pairs, fmt_hint);
 }
 
 inline void k_moe_reduce8_sg16_q(sycl::queue& q, const float* y_pairs, float* moe_out, int M,

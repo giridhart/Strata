@@ -141,9 +141,9 @@ void bench_moe_kernel(benchmark::State& state, int fmt, bool is_w2) {
 
     auto run_once = [&]() {
         if (!is_w2) {
-            k_moe_gu_situ_sg16(fix.d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact);
+            k_moe_gu_situ_sg16(fix.d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, fmt);
         } else {
-            k_moe_dn_sg16(fix.d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs);
+            k_moe_dn_sg16(fix.d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs, fmt);
         }
     };
 
@@ -182,6 +182,129 @@ void BM_MoE_W13_MX8(benchmark::State& st) { bench_moe_kernel(st, FMT_MX8, false)
 void BM_MoE_W2_MX8(benchmark::State& st)  { bench_moe_kernel(st, FMT_MX8, true); }
 void BM_MoE_W13_S4(benchmark::State& st)  { bench_moe_kernel(st, FMT_S4, false); }
 void BM_MoE_W2_S4(benchmark::State& st)   { bench_moe_kernel(st, FMT_S4, true); }
+
+// Prefill MoE benchmark: Args = {M, n_active_experts, mode}
+//   mode: 0 = baseline generic SG16, 1 = MOE_SPEC SG16, 2 = ESIMD DPAS MoE
+void bench_moe_prefill_kernel(benchmark::State& state, int fmt, bool is_w2) {
+    const int M = (int)state.range(0);
+    const int n_active = (int)state.range(1);
+    const int mode = (int)state.range(2);
+    if (mode == 2) {
+#if !INK_SY_HAS_ESIMD_DPAS
+        state.SkipWithMessage("INK_SY_HAS_ESIMD_DPAS=0");
+        return;
+#endif
+        if (!Q().get_device().has(sycl::aspect::ext_intel_matrix)) {
+            state.SkipWithMessage("Device lacks ext_intel_matrix");
+            return;
+        }
+    }
+
+    const int P = M * kTopK;
+    const int max_uniq = std::min(P, kExperts);
+    MoeFixture fix(fmt);
+
+    std::vector<int> h_topk_idx(P);
+    std::vector<float> h_topk_w(P, 0.125f);
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < kTopK; ++k) {
+            h_topk_idx[m * kTopK + k] = (m * kTopK + k) % n_active;
+        }
+    }
+    int n_uniq_actual = 0;
+    {
+        std::vector<int> seen(kExperts, 0);
+        for (int idx : h_topk_idx) seen[idx] = 1;
+        for (int s : seen) n_uniq_actual += s;
+    }
+
+    float* d_X = sycl::malloc_device<float>((size_t)M * kD, Q());
+    int* d_topk_idx = sycl::malloc_device<int>(P, Q());
+    float* d_topk_w = sycl::malloc_device<float>(P, Q());
+    int* d_uexp = sycl::malloc_device<int>(kExperts, Q());
+    int* d_uoff = sycl::malloc_device<int>(kExperts, Q());
+    int* d_ucnt = sycl::malloc_device<int>(kExperts, Q());
+    int* d_plist = sycl::malloc_device<int>(P, Q());
+    int* d_nuniq = sycl::malloc_device<int>(1, Q());
+    float* d_hact = sycl::malloc_device<float>((size_t)P * kInter, Q());
+    float* d_ypairs = sycl::malloc_device<float>((size_t)P * kD, Q());
+
+    Q().fill(d_X, 0.25f, (size_t)M * kD);
+    Q().fill(d_hact, 0.25f, (size_t)P * kInter);
+    Q().memcpy(d_topk_idx, h_topk_idx.data(), P * sizeof(int));
+    Q().memcpy(d_topk_w, h_topk_w.data(), P * sizeof(float));
+    Q().wait();
+
+    k_moe_plan_sg16(d_topk_idx, P, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq);
+    Q().wait_and_throw();
+
+    auto run_once = [&]() {
+        if (!is_w2) {
+            if (mode == 2) {
+                if (fmt == FMT_SF4)
+                    ink_esimd_moe_gu_situ_sf4_q(Q(), fix.d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, M);
+                else
+                    ink_esimd_moe_gu_situ_mx8_q(Q(), fix.d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, M);
+            } else if (mode == 1) {
+                if (fmt == FMT_SF4)
+                    k_moe_gu_situ_sf4_sg16_q(Q(), fix.d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, -1);
+                else
+                    k_moe_gu_situ_mx8_sg16_q(Q(), fix.d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, -1);
+            } else {
+                k_moe_gu_situ_sg16(fix.d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, -1);
+            }
+        } else {
+            if (mode == 2) {
+                if (fmt == FMT_SF4)
+                    ink_esimd_moe_dn_sf4_q(Q(), fix.d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs, M);
+                else
+                    ink_esimd_moe_dn_mx8_q(Q(), fix.d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs, M);
+            } else if (mode == 1) {
+                if (fmt == FMT_SF4)
+                    k_moe_dn_sf4_sg16_q(Q(), fix.d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs, -1);
+                else
+                    k_moe_dn_mx8_sg16_q(Q(), fix.d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs, -1);
+            } else {
+                k_moe_dn_sg16(fix.d_ex, d_topk_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, max_uniq, d_hact, d_ypairs, -1);
+            }
+        }
+    };
+
+    for (int w = 0; w < 3; ++w) run_once();
+    Q().wait_and_throw();
+
+    const size_t bytes_per_call = (size_t)n_uniq_actual * (is_w2 ? fix.w2_bytes_per_expert : fix.w13_bytes_per_expert);
+    const double flops = 2.0 * (double)P * (double)kD * (double)(is_w2 ? kInter : kD);
+    for (auto _ : state) {
+        auto t0 = std::chrono::steady_clock::now();
+        run_once();
+        Q().wait();
+        auto t1 = std::chrono::steady_clock::now();
+        state.SetIterationTime(std::chrono::duration<double>(t1 - t0).count());
+    }
+
+    state.SetBytesProcessed((int64_t)state.iterations() * (int64_t)bytes_per_call);
+    state.counters["GB/s"] = benchmark::Counter((double)state.iterations() * (double)bytes_per_call / 1e9,
+                                                benchmark::Counter::kIsRate);
+    state.counters["TFLOPS"] = benchmark::Counter((double)state.iterations() * flops / 1e12,
+                                                  benchmark::Counter::kIsRate);
+
+    sycl::free(d_X, Q());
+    sycl::free(d_topk_idx, Q());
+    sycl::free(d_topk_w, Q());
+    sycl::free(d_uexp, Q());
+    sycl::free(d_uoff, Q());
+    sycl::free(d_ucnt, Q());
+    sycl::free(d_plist, Q());
+    sycl::free(d_nuniq, Q());
+    sycl::free(d_hact, Q());
+    sycl::free(d_ypairs, Q());
+}
+
+void BM_Prefill_MoE_W13_SF4(benchmark::State& st) { bench_moe_prefill_kernel(st, FMT_SF4, false); }
+void BM_Prefill_MoE_W2_SF4(benchmark::State& st)  { bench_moe_prefill_kernel(st, FMT_SF4, true); }
+void BM_Prefill_MoE_W13_MX8(benchmark::State& st) { bench_moe_prefill_kernel(st, FMT_MX8, false); }
+void BM_Prefill_MoE_W2_MX8(benchmark::State& st)  { bench_moe_prefill_kernel(st, FMT_MX8, true); }
 
 void BM_Dense_Q8Row_DP4A(benchmark::State& state) {
     const int N = (int)state.range(0);
@@ -583,6 +706,29 @@ BENCHMARK(BM_MoE_W13_MX8)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchm
 BENCHMARK(BM_MoE_W2_MX8)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MoE_W13_S4)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MoE_W2_S4)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
+
+// Prefill MoE: {M, n_active_experts, mode (0=base, 1=MOE_SPEC, 2=ESIMD_MOE)}
+// M=64/32exp -> cnt=16/exp; M=256/64exp -> cnt=32/exp; M=256/32exp -> cnt=64/exp
+BENCHMARK(BM_Prefill_MoE_W13_SF4)
+    ->Args({64, 32, 0})->Args({64, 32, 1})->Args({64, 32, 2})
+    ->Args({256, 64, 0})->Args({256, 64, 1})->Args({256, 64, 2})
+    ->Args({256, 32, 0})->Args({256, 32, 1})->Args({256, 32, 2})
+    ->UseManualTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_Prefill_MoE_W2_SF4)
+    ->Args({64, 32, 0})->Args({64, 32, 1})->Args({64, 32, 2})
+    ->Args({256, 64, 0})->Args({256, 64, 1})->Args({256, 64, 2})
+    ->Args({256, 32, 0})->Args({256, 32, 1})->Args({256, 32, 2})
+    ->UseManualTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_Prefill_MoE_W13_MX8)
+    ->Args({64, 32, 0})->Args({64, 32, 1})->Args({64, 32, 2})
+    ->Args({256, 64, 0})->Args({256, 64, 1})->Args({256, 64, 2})
+    ->Args({256, 32, 0})->Args({256, 32, 1})->Args({256, 32, 2})
+    ->UseManualTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_Prefill_MoE_W2_MX8)
+    ->Args({64, 32, 0})->Args({64, 32, 1})->Args({64, 32, 2})
+    ->Args({256, 64, 0})->Args({256, 64, 1})->Args({256, 64, 2})
+    ->Args({256, 32, 0})->Args({256, 32, 1})->Args({256, 32, 2})
+    ->UseManualTime()->Unit(benchmark::kMicrosecond);
 
 BENCHMARK(BM_Dense_Q8Row_DP4A)->Args({2304, 2304, 1})->Args({2304, 2304, 4})->Args({2304, 2304, 8})->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Dense_MX8)->Args({4096, 2304, 1})->Args({4096, 2304, 4})->UseManualTime()->Unit(benchmark::kMicrosecond);
