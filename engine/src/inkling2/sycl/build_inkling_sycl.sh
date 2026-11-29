@@ -163,7 +163,7 @@ else
   echo "[build_inkling_sycl] Zero-oneMKL build (native SG16 joint_matrix XMX)"
 fi
 
-"${ICPX}" "${SYCL_FLAGS[@]}" "${MKL_FLAGS[@]}" \
+"${ICPX}" "${SYCL_FLAGS[@]}" "${MKL_FLAGS[@]}" "${CPU_ISA_FLAGS[@]}" \
   -I"${SCRIPT_DIR}" \
   -I"${ENG_ROOT}/include" \
   -I"${ENG_ROOT}/src/hy4flash/run" \

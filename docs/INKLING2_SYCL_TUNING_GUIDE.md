@@ -48,12 +48,16 @@ Every optimization flag in `engine/src/inkling2/sycl/` is **opt-in**. The defaul
 | `INK_SY_GRAPH` | `0` \| `1` | `0` | Enables SYCL `command_graph` capture/replay for decode, candidate decode, and verify steps. |
 | `STRATA_INK_SYCL_GRAPH_CAP` | `-1` \| `0` \| `N` | `16` | LRU cap on cached executable `command_graph` keys (`<= 0` or `off` disables graphs; `N > 0` caps at `N`). |
 | `STRATA_INK_SYCL_GRAPH_NATIVE` | `0` \| `1` | `0` | Enables `no_cycle_check` graph recording property. |
+| `STRATA_INK_HYBRID_FAST` | `0` \| `1` | `0` | Enables fast hybrid (`hybrid=1`) co-execution: `max_cpu_m=16` (keeps DSpark/DFlash2 verify on CPU+GPU instead of PCIe-only), CPU+PCIe cold-expert split (`pcie_split=2`), and dedicated Level Zero copy engine. |
+| `STRATA_INK_HYBRID_MAX_M` | `N` | `2` (or `16` w/ `HYBRID_FAST=1`) | Max batch size `M` handled by CPU+GPU hybrid co-execution before falling back to PCIe-only streaming. |
+| `STRATA_INK_HYBRID_PCIE_SPLIT` | `0` \| `1` \| `2` | `0` (or `2` w/ `HYBRID_FAST=1`) | Number of heaviest cold experts per visit peeled off to stream over PCIe `Q_copy()` in parallel with the CPU AVX2 pool (Qwen `STRATA_PCIE_BALANCE` pattern). |
+| `STRATA_INK_SYCL_COPY_ENGINE` | `0` \| `1` | `0` (or `1` w/ `HYBRID_FAST=1`) | Binds `Q_copy()` to a dedicated Level Zero hardware copy-only queue (`COPY && !COMPUTE`). |
 | `STRATA_INK_SYCL_L0_V2` | `0` \| `1` | `0` | Independent override for Level Zero V2 immediate command lists. |
 | `STRATA_INK_INTELARC` | `0` \| `1` | `0` | Enables the full Intel Arc profile (auto-clamped to `EXACT` on Battlemage unless individual flags above override it). |
 | `STRATA_INK_INTELARC_EXACT` | `0` \| `1` | `0` | Restricts `STRATA_INK_INTELARC=1` to 100% lossless exact-math optimizations. |
 | `SYCL_CACHE_PERSISTENT` | `1` | auto `1` | Persists compiled SPIR-V/IGC kernel binaries across runs to cut startup time. |
 | `NEO_CACHE_PERSISTENT` | `1` | unset | Persists Intel NEO driver shader cache across runs. |
-| `STRATA_INK_PROF` | `0` \| `1` | `0` | Prints per-stage host/device timing breakdown during `strata-inkling-sycl` runs. |
+| `INK_SY_PROF` / `INK_SY_TIMING` | `0` \| `1` \| `2` | `0` | Prints per-stage GPU wall time (`INK_SY_PROF=1|2`) or host-submit vs total time (`INK_SY_TIMING=1`) per decode step. |
 
 ---
 
@@ -165,7 +169,37 @@ IGC_EnableGEPSimplification=0 ./build-inkling-sycl/perf_inkling2_kernels \
    ```
 2. On multi-slot serving (up to 32 slots), keep `STRATA_INK_SYCL_GRAPH_CAP=16` (default) or `32` so Level Zero command lists stay bounded and never hit `UR_RESULT_ERROR_DEVICE_LOST`.
 
-### Stage 6: End-to-End Real Model A/B Verification
+### Stage 6: Hybrid (`hybrid=1`) Co-Execution Tuning (12 GB Arc B580 + `SQ-20`)
+
+When a model exceeds VRAM (for example `SQ-20` on a 12 GB Arc B580, where `~1582/3072` experts reside in VRAM and `~1490` run in host RAM), check the startup log for `hybrid=1` and tune the hybrid co-execution knobs:
+
+1. **Enable fast hybrid co-execution (`STRATA_INK_HYBRID_FAST=1`):**
+   - Raises `max_cpu_m` from `2` to `16` so decode and speculative verify (`M <= 16`) stay on CPU+GPU co-execution instead of streaming all cold experts over PCIe.
+   - Uses the dedicated Level Zero hardware copy-engine queue (`STRATA_INK_SYCL_COPY_ENGINE=1`) and main-thread work-stealing.
+   - Always uses the zero-`h2d_sync` pinned USM `bell->vram_*` plan (eliminating 240 blocking syncs/token).
+2. **Sweep `STRATA_INK_HYBRID_PCIE_SPLIT` (`0`, `1`, `2`):**
+   - Peels off the `N` heaviest cold experts per visit to stream over PCIe `Q_copy()` in parallel with the CPU AVX2 worker pool (`STRATA_PCIE_BALANCE` pattern).
+   - On fast PCIe Gen4/Gen5 links with many CPU cores, compare `0` vs `1` vs `2` to find the best CPU/PCIe balance.
+3. **Drafter & KV cache on 12 GB hybrid runs:**
+   - Use `--kv fp8` to halve KV VRAM at `ctx=8192` (`416 MiB -> 208 MiB`), freeing room for ~26 extra VRAM-resident experts.
+   - Avoid DSpark (`dspark=1`) when acceptance is low (`<30%`): `M=8` verify explodes the cold-expert union on CPU. Use **`--draft off`** (or **`--draft on`** if `dflash2.safetensors` is present, which achieves 70–90% acceptance).
+   - For 100% VRAM residency (`hybrid=0`, `INK_SY_GRAPH=1` active) on a 12 GB card, use **`SQ-10`**.
+
+```bash
+# Example 12 GB Arc B580 hybrid SQ-20 sweep at ctx=8192
+for split in 0 1 2; do
+  echo "=== HYBRID_PCIE_SPLIT=${split} ==="
+  IGC_EnableGEPSimplification=0 SYCL_CACHE_PERSISTENT=1 NEO_CACHE_PERSISTENT=1 \
+    STRATA_INK_HYBRID_FAST=1 STRATA_INK_HYBRID_PCIE_SPLIT=${split} \
+    STRATA_INK_SYCL_MOE_VEC=1 STRATA_INK_SYCL_KREG=2 STRATA_INK_SYCL_STREAM_L3=1 \
+    STRATA_INK_SYCL_XMX=1 STRATA_INK_SYCL_XMX_VNNI=1 STRATA_INK_SYCL_ESIMD_GEMM=1 \
+    STRATA_INK_SYCL_SPLITK_ATTN=1 STRATA_INK_SYCL_GQA_GROUP=1 \
+    INK_SY_PROF=1 INK_SY_TIMING=1 \
+    ./build-inkling-sycl/strata-inkling-sycl --model "$MODEL" --ctx 8192 --kv fp8 --draft off --gen 128 --bench
+done
+```
+
+### Stage 7: End-to-End Real Model A/B Verification
 
 Before locking in a config for a platform, run `strata-inkling-sycl` on a real Inkling-2-Mini model (`.strata` or `.gguf`) with greedy decoding (`--temp 0`):
 
@@ -178,9 +212,11 @@ IGC_EnableGEPSimplification=0 SYCL_CACHE_PERSISTENT=1 NEO_CACHE_PERSISTENT=1 \
   ./build-inkling-sycl/strata-inkling-sycl --model "$MODEL" --prompt "$PROMPT" \
   --max-tokens 128 --temp 0 --seed 42 > /tmp/ink_base.txt
 
-# 2. Candidate optimized config run (add STRATA_INK_PROF=1 to inspect per-stage timings)
+# 2. Candidate optimized config run (add INK_SY_PROF=1 INK_SY_TIMING=1 to inspect per-stage timings)
 IGC_EnableGEPSimplification=0 SYCL_CACHE_PERSISTENT=1 NEO_CACHE_PERSISTENT=1 \
-  STRATA_INK_SYCL_MOE_VEC=1 STRATA_INK_SYCL_KREG=2 STRATA_INK_SYCL_XMX=1 \
+  STRATA_INK_SYCL_MOE_VEC=1 STRATA_INK_SYCL_KREG=2 STRATA_INK_SYCL_STREAM_L3=1 \
+  STRATA_INK_SYCL_XMX=1 STRATA_INK_SYCL_XMX_VNNI=1 STRATA_INK_SYCL_ESIMD_GEMM=1 \
+  STRATA_INK_SYCL_GQA_GROUP=1 STRATA_INK_SYCL_SPLITK_ATTN=1 \
   INK_SY_GRAPH=1 STRATA_INK_SYCL_GRAPH_CAP=16 \
   ./build-inkling-sycl/strata-inkling-sycl --model "$MODEL" --prompt "$PROMPT" \
   --max-tokens 128 --temp 0 --seed 42 > /tmp/ink_opt.txt
@@ -189,7 +225,7 @@ IGC_EnableGEPSimplification=0 SYCL_CACHE_PERSISTENT=1 NEO_CACHE_PERSISTENT=1 \
 diff -u /tmp/ink_base.txt /tmp/ink_opt.txt
 ```
 
-Also test with `STRATA_INK_SYCL_VEC_LSC=1` and `STRATA_INK_SYCL_L0_V2=1` one at a time on the real model to confirm they improve tok/s and stay crash-free on long prompts and multi-slot runs.
+Also test with `STRATA_INK_SYCL_VEC_LSC=1`, `STRATA_INK_SYCL_GRAPH_NATIVE=1`, and `STRATA_INK_SYCL_L0_V2=1` one at a time on the real model to confirm they improve tok/s and stay crash-free on long prompts and multi-slot runs.
 
 ---
 
@@ -276,6 +312,10 @@ export STRATA_INK_SYCL_GQA_GROUP=1
 export STRATA_INK_SYCL_SPLITK_ATTN=1
 export INK_SY_GRAPH=1
 export STRATA_INK_SYCL_GRAPH_CAP=16
+# For hybrid runs (e.g. SQ-20 on 12 GB Arc B580):
+# export STRATA_INK_HYBRID_FAST=1
+# export STRATA_INK_HYBRID_PCIE_SPLIT=2
+# export STRATA_INK_SYCL_COPY_ENGINE=1
 ```
 
-On a different GPU (such as Arc B580 `bmg_g21` with 20 Xe2 cores and 456 GB/s GDDR6, or Arc Pro B70 `bmg_g31`), re-run Stages 0–6 above rather than assuming identical winners—especially `KREG=2` vs `4`, `GRF_MODE=128` vs `256`, and `STRATA_INK_SYCL_GRAPH_CAP=16` vs `32`.
+On a different GPU (such as Arc B580 `bmg_g21` with 20 Xe2 cores and 456 GB/s GDDR6, or Arc Pro B70 `bmg_g31`), re-run Stages 0–7 above rather than assuming identical winners—especially `KREG=2` vs `4`, `GRF_MODE=128` vs `256`, `STRATA_INK_HYBRID_PCIE_SPLIT=0|1|2`, and `STRATA_INK_SYCL_GRAPH_CAP=16` vs `32`.

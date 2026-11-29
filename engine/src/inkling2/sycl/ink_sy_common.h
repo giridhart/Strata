@@ -24,6 +24,13 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#if defined(__linux__) && __has_include(<level_zero/ze_api.h>) && __has_include(<dlfcn.h>)
+#include <dlfcn.h>
+#include <level_zero/ze_api.h>
+#define INK_SY_HAS_ZE_COPY_ENGINE 1
+#else
+#define INK_SY_HAS_ZE_COPY_ENGINE 0
+#endif
 #include <unordered_map>
 #include <vector>
 
@@ -199,9 +206,58 @@ inline bool probe_p2p(sycl::queue& q0, sycl::queue& q1) {
 #endif
 }
 
-// Secondary async DMA/prefetch queue on the same Intel Arc context & device (overlaps H2D with compute!)
+// Secondary async DMA/prefetch queue on the same Intel Arc context & device (overlaps H2D with compute!).
+// With STRATA_INK_SYCL_COPY_ENGINE=1 (or STRATA_INK_HYBRID_FAST=1), binds a dedicated Level Zero
+// hardware copy-only queue group (COPY && !COMPUTE, ported from Qwen device.cpp create_copy_stream).
 inline sycl::queue& Q_copy() {
     static sycl::queue qc = [] {
+#if INK_SY_HAS_ZE_COPY_ENGINE
+        const char* e_ce = std::getenv("STRATA_INK_SYCL_COPY_ENGINE");
+        const char* e_hf = std::getenv("STRATA_INK_HYBRID_FAST");
+        const bool want_ce = (e_ce && e_ce[0] == '1') || ((!e_ce || !e_ce[0]) && e_hf && e_hf[0] == '1');
+        if (want_ce && Q().get_device().get_backend() == sycl::backend::ext_oneapi_level_zero) {
+            try {
+                const auto dev = Q().get_device();
+                const auto ctx = Q().get_context();
+                void* lib = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_NOLOAD);
+                if (!lib) lib = dlopen("libze_loader.so.1", RTLD_NOW);
+                using GroupsFn = decltype(&zeDeviceGetCommandQueueGroupProperties);
+                using ImmFn = decltype(&zeCommandListCreateImmediate);
+                auto groups = lib ? reinterpret_cast<GroupsFn>(dlsym(lib, "zeDeviceGetCommandQueueGroupProperties")) : nullptr;
+                auto imm = lib ? reinterpret_cast<ImmFn>(dlsym(lib, "zeCommandListCreateImmediate")) : nullptr;
+                const auto zdev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev);
+                const auto zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx);
+                uint32_t n = 0;
+                if (groups && imm && groups(zdev, &n, nullptr) == ZE_RESULT_SUCCESS && n > 0) {
+                    std::vector<ze_command_queue_group_properties_t> g(n);
+                    for (auto& x : g) { std::memset(&x, 0, sizeof(x)); x.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES; }
+                    if (groups(zdev, &n, g.data()) == ZE_RESULT_SUCCESS) {
+                        for (uint32_t i = 0; i < n; ++i) {
+                            if (!(g[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) ||
+                                (g[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) || g[i].numQueues == 0)
+                                continue;
+                            ze_command_queue_desc_t d{};
+                            d.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+                            d.ordinal = i;
+                            d.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+                            d.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+                            d.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+                            ze_command_list_handle_t cl = nullptr;
+                            if (imm(zctx, zdev, &d, &cl) == ZE_RESULT_SUCCESS && cl != nullptr) {
+                                sycl::backend_input_t<sycl::backend::ext_oneapi_level_zero, sycl::queue> in(
+                                    cl, dev, sycl::ext::oneapi::level_zero::ownership::transfer,
+                                    sycl::property_list{sycl::property::queue::in_order{}});
+                                std::fprintf(stderr, "[ink_sycl] Dedicated L0 copy-engine queue active (ordinal=%u)\n", i);
+                                return sycl::make_queue<sycl::backend::ext_oneapi_level_zero>(in, ctx);
+                            }
+                            break;
+                        }
+                    }
+                }
+            } catch (...) {
+            }
+        }
+#endif
         return sycl::queue{Q().get_context(), Q().get_device(), sycl::property_list{sycl::property::queue::in_order()}};
     }();
     return qc;

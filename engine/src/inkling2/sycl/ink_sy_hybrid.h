@@ -416,49 +416,53 @@ struct InkSyHybridEngine {
         for (int d = 0; d < kSyHybridD; ++d) dst[d] = src[d] * w;
     }
 
-#if defined(__clang__)
-    __attribute__((noinline, optnone))
-#elif defined(__GNUC__)
+    // Helper executed by BOTH worker threads and the main thread (eliminates main-thread busy-spin!)
+    void drain_cpu_groups(std::vector<float>& x_local, std::vector<float>& y_local) {
+        const int ng = cur_n_groups;
+        while (true) {
+            const int gi = next_group.fetch_add(1, std::memory_order_relaxed);
+            if (gi >= ng) break;
+            const CpuGroup& g = cur_groups[gi];
+            const InkSyExpertDev& ed = mod->h_ed[g.gid];
+            const uint8_t* hbody = mod->host_body_ptrs[g.gid];
+            const size_t m = (size_t)g.count;
+            x_local.resize(m * kSyHybridD);
+            y_local.resize(m * kSyHybridD);
+            for (size_t t = 0; t < m; ++t) {
+                std::memcpy(x_local.data() + t * kSyHybridD,
+                            bell->x_in + (size_t)g.tok_ids[t] * kSyHybridD,
+                            kSyHybridD * sizeof(float));
+            }
+            strata::inkling2::eval_inkling2_expert_batch(
+                hbody,
+                static_cast<strata::quant::sk::SkCode>(ed.gu_code),
+                static_cast<strata::quant::sk::SkCode>(ed.dn_code),
+                ed.dn_off, x_local.data(), m, kSyHybridD, kSyHybridI, y_local.data());
+            for (size_t t = 0; t < m; ++t) {
+                const int oi = g.out_base + (int)t;
+                bell->cpu_pair_ids[oi] = g.pair_ids[t];
+                scale_copy_row(bell->y_cpu + (size_t)oi * kSyHybridD,
+                               y_local.data() + t * kSyHybridD, g.weights[t]);
+            }
+            done_groups.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
     __attribute__((noinline))
 #endif
     void worker_loop() {
         uint64_t seen = 0;
         std::vector<float> x_local;
         std::vector<float> y_local;
+        x_local.reserve(16 * kSyHybridD);
+        y_local.reserve(16 * kSyHybridD);
         while (!stop_flag.load(std::memory_order_acquire)) {
             uint64_t ep = wait_next_epoch(seen);
             if (stop_flag.load(std::memory_order_acquire)) break;
             if (ep == seen) continue;
             seen = ep;
-
-            const int ng = cur_n_groups;
-            while (true) {
-                const int gi = next_group.fetch_add(1, std::memory_order_relaxed);
-                if (gi >= ng) break;
-                const CpuGroup& g = cur_groups[gi];
-                const InkSyExpertDev& ed = mod->h_ed[g.gid];
-                const uint8_t* hbody = mod->host_body_ptrs[g.gid];
-                const size_t m = (size_t)g.count;
-                x_local.resize(m * kSyHybridD);
-                y_local.resize(m * kSyHybridD);
-                for (size_t t = 0; t < m; ++t) {
-                    std::memcpy(x_local.data() + t * kSyHybridD,
-                                bell->x_in + (size_t)g.tok_ids[t] * kSyHybridD,
-                                kSyHybridD * sizeof(float));
-                }
-                strata::inkling2::eval_inkling2_expert_batch(
-                    hbody,
-                    static_cast<strata::quant::sk::SkCode>(ed.gu_code),
-                    static_cast<strata::quant::sk::SkCode>(ed.dn_code),
-                    ed.dn_off, x_local.data(), m, kSyHybridD, kSyHybridI, y_local.data());
-                for (size_t t = 0; t < m; ++t) {
-                    const int oi = g.out_base + (int)t;
-                    bell->cpu_pair_ids[oi] = g.pair_ids[t];
-                    scale_copy_row(bell->y_cpu + (size_t)oi * kSyHybridD,
-                                   y_local.data() + t * kSyHybridD, g.weights[t]);
-                }
-                done_groups.fetch_add(1, std::memory_order_release);
-            }
+            drain_cpu_groups(x_local, y_local);
         }
     }
 
@@ -571,13 +575,13 @@ struct InkSyHybridEngine {
                     slot_of_gid[old_gid] = -1;
                     mod->h_ed[old_gid].body_ptr = mod->host_body_ptrs[old_gid];
                     mod->h_ed[old_gid].in_vram = 0;
-                    h2d_sync(mod->expert_dev + old_gid, &mod->h_ed[old_gid], sizeof(InkSyExpertDev));
+                    h2d(mod->expert_dev + old_gid, &mod->h_ed[old_gid], sizeof(InkSyExpertDev));
                 }
                 gid_of_slot[slot] = gid;
                 slot_of_gid[gid] = slot;
                 mod->h_ed[gid].body_ptr = cache_ring_dev + (size_t)slot * slot_stride;
                 mod->h_ed[gid].in_vram = 1;
-                h2d_sync(mod->expert_dev + gid, &mod->h_ed[gid], sizeof(InkSyExpertDev));
+                h2d(mod->expert_dev + gid, &mod->h_ed[gid], sizeof(InkSyExpertDev));
                 ++stat_promotions;
             } else {
                 if (w != i) pending_proms[w] = std::move(pr);
@@ -652,10 +656,32 @@ struct InkSyHybridEngine {
         const float freq_inc = is_core ? 3.0f : 1.0f;
 
         // OFF: M <= 2 CPU worker pool.
-        // STRATA_INK_INTELARC=1 (Phase 8 Iso-Time Hybrid): M <= 16 concurrent CPU+GPU decode/DFlash2 verify with
-        // pinned USM vram_plan (0 h2d_sync stalls!).
+        // Opt-in fast hybrid co-execution (STRATA_INK_HYBRID_FAST=1 / STRATA_INK_HYBRID_MAX_M=16 /
+        // STRATA_INK_HYBRID_PCIE_SPLIT=N):
+        //   1. Keeps M <= 16 (decode + DSpark/DFlash2 verify!) on CPU+GPU co-execution instead of
+        //      streaming 100% of cold experts over PCIe.
+        //   2. Always uses pinned USM bell->vram_* plan (zero h2d_sync stalls — saves 240 syncs/token!).
+        //   3. Optionally peels off up to pcie_split heaviest cold experts to stream over Q_copy()
+        //      in parallel with the CPU AVX2 worker pool (ported from Qwen STRATA_PCIE_BALANCE).
+        //   4. Main thread helps drain CPU groups instead of busy-spinning.
         const auto& acfg = arc_cfg();
-        const int max_cpu_m = acfg.active ? acfg.hybrid_max_m : 2;
+        static const bool hybrid_fast = []() {
+            const char* e = std::getenv("STRATA_INK_HYBRID_FAST");
+            return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+        }();
+        static const int env_max_m = []() {
+            const char* e = std::getenv("STRATA_INK_HYBRID_MAX_M");
+            return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const int env_pcie_split = []() {
+            const char* e = std::getenv("STRATA_INK_HYBRID_PCIE_SPLIT");
+            if (e && e[0]) return std::atoi(e);
+            return -1;
+        }();
+        const int max_cpu_m = (env_max_m > 0) ? env_max_m
+                            : (hybrid_fast ? 16 : (acfg.active ? acfg.hybrid_max_m : 2));
+        const int pcie_split = (env_pcie_split >= 0) ? std::min(env_pcie_split, 2)
+                             : (hybrid_fast ? 2 : 0);
         if (M <= max_cpu_m && M <= kSyHybridMaxBatch) {
             // 1. Copy tiny router output + MoE input (M * 9 KB) to pinned USM doorbell
             d2h(bell->topk_idx, b_topk_idx, (size_t)P * sizeof(int32_t));
@@ -664,12 +690,11 @@ struct InkSyHybridEngine {
             wait();
 
             // 2. Partition P pairs into VRAM-resident vs CPU-RAM groups
-            int* h_uexp = acfg.active ? bell->vram_uexp : nullptr;
-            int* h_uoff = acfg.active ? bell->vram_uoff : nullptr;
-            int* h_ucnt = acfg.active ? bell->vram_ucnt : nullptr;
-            int* h_pairs = acfg.active ? bell->vram_pairs : nullptr;
-            int s_uexp[128], s_uoff[128], s_ucnt[128], s_pairs[kSyHybridMaxPairs];
-            if (!acfg.active) { h_uexp = s_uexp; h_uoff = s_uoff; h_ucnt = s_ucnt; h_pairs = s_pairs; }
+            // Always use pinned USM bell->vram_* plan (eliminates 5x48 = 240 blocking h2d_sync/token!)
+            int* h_uexp = bell->vram_uexp;
+            int* h_uoff = bell->vram_uoff;
+            int* h_ucnt = bell->vram_ucnt;
+            int* h_pairs = bell->vram_pairs;
             int n_vram_u = 0, vram_p = 0;
             int n_cpu_g = 0, cpu_p = 0;
             int exp_to_vg[128], exp_to_cg[128];
@@ -716,12 +741,46 @@ struct InkSyHybridEngine {
                 h_uoff[vg] = vram_p;
                 for (int k = 0; k < h_ucnt[vg]; ++k) h_pairs[vram_p++] = v_pair_tmp[vg][k];
             }
+
+            // Optional CPU+PCIe co-execution (Qwen STRATA_PCIE_BALANCE pattern):
+            // Peel off up to pcie_split heaviest cold experts to stream over Q_copy() -> stage_vram[0..1]
+            // and run on GPU in parallel while the CPU AVX2 pool processes the remaining cold experts.
+            static const bool is_opencl_hyb = (dev_caps().platform.find("OpenCL") != std::string::npos);
+            CpuGroup pcie_groups[2]{};
+            int n_pcie_g = 0;
+            if (pcie_split > 0 && !is_opencl_hyb && stage_vram[0] && n_cpu_g >= 3) {
+                const int take = std::min(pcie_split, n_cpu_g - 1);
+                for (int ti = 0; ti < take; ++ti) {
+                    int best = 0;
+                    for (int cg = 1; cg < n_cpu_g; ++cg) {
+                        if (cur_groups[cg].count > cur_groups[best].count) best = cg;
+                    }
+                    pcie_groups[n_pcie_g++] = cur_groups[best];
+                    cur_groups[best] = cur_groups[--n_cpu_g];
+                }
+            }
+
             for (int cg = 0; cg < n_cpu_g; ++cg) {
                 cur_groups[cg].out_base = cpu_p;
                 cpu_p += cur_groups[cg].count;
             }
 
-            // 3. Ring CPU worker pool FIRST (runs cold experts in DDR4/DDR5 in parallel with GPU VRAM!)
+            // Start async PCIe DMA for peeled-off cold experts on Q_copy() immediately!
+            sycl::event pcie_dma_ev[2];
+            int pcie_pair_off[2]{0, 0};
+            if (n_pcie_g > 0) {
+                int p_off = vram_p;
+                for (int pi = 0; pi < n_pcie_g; ++pi) {
+                    const int gid = pcie_groups[pi].gid;
+                    pcie_dma_ev[pi] = Q_copy().memcpy(stage_vram[pi], mod->host_body_ptrs[gid], mod->expert_body_bytes[gid]);
+                    pcie_pair_off[pi] = p_off;
+                    for (int k = 0; k < pcie_groups[pi].count; ++k) {
+                        h_pairs[p_off++] = pcie_groups[pi].pair_ids[k];
+                    }
+                }
+            }
+
+            // 3. Ring CPU worker pool FIRST (runs cold experts in DDR4/DDR5 in parallel with GPU VRAM + PCIe!)
             if (n_cpu_g > 0) {
                 cur_n_groups = n_cpu_g;
                 next_group.store(0, std::memory_order_relaxed);
@@ -734,33 +793,36 @@ struct InkSyHybridEngine {
                 // Schedule predictive async promotions for hot/3x-loop misses on Q_copy() in parallel!
                 for (int cg = 0; cg < n_cpu_g; ++cg) {
                     maybe_schedule_promote(cur_groups[cg].gid, is_loop_pass0,
-                                           acfg.active ? bell->vram_uexp : h_uexp, n_vram_u, ip * E);
+                                           bell->vram_uexp, n_vram_u, ip * E);
                 }
             }
 
-            // 4. Launch GPU VRAM-resident experts simultaneously on Q()!
+            // 4. Launch GPU VRAM-resident experts simultaneously on Q() (zero h2d_sync stalls!)
             if (n_vram_u > 0) {
                 const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * E;
-                if (acfg.active) {
-                    // Iso-Time Hybrid: zero h2d_sync stalls! GPU reads pinned USM vram_plan directly!
-                    bell->vram_n_uniq[0] = n_vram_u;
-                    k_moe_gu_situ_sg16(ex_layer, b_mlp_in, bell->vram_uexp, bell->vram_uoff, bell->vram_ucnt,
-                                       bell->vram_pairs, bell->vram_n_uniq, n_vram_u, b_moe_h);
-                    k_moe_dn_sg16(ex_layer, b_topk_w, bell->vram_uexp, bell->vram_uoff, bell->vram_ucnt,
-                                  bell->vram_pairs, bell->vram_n_uniq, n_vram_u, b_moe_h, b_moe_yp);
-                } else {
-                    h2d_sync(b_moe_uexp, h_uexp, (size_t)n_vram_u * sizeof(int));
-                    h2d_sync(b_moe_uoff, h_uoff, (size_t)n_vram_u * sizeof(int));
-                    h2d_sync(b_moe_ucnt, h_ucnt, (size_t)n_vram_u * sizeof(int));
-                    h2d_sync(b_moe_pairs, h_pairs, (size_t)vram_p * sizeof(int));
-                    h2d_sync(b_moe_n_uniq, &n_vram_u, sizeof(int));
-                    k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_vram_u, b_moe_h);
-                    k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_vram_u, b_moe_h, b_moe_yp);
-                }
+                bell->vram_n_uniq[0] = n_vram_u;
+                k_moe_gu_situ_sg16(ex_layer, b_mlp_in, bell->vram_uexp, bell->vram_uoff, bell->vram_ucnt,
+                                   bell->vram_pairs, bell->vram_n_uniq, n_vram_u, b_moe_h);
+                k_moe_dn_sg16(ex_layer, b_topk_w, bell->vram_uexp, bell->vram_uoff, bell->vram_ucnt,
+                              bell->vram_pairs, bell->vram_n_uniq, n_vram_u, b_moe_h, b_moe_yp);
             }
 
-            // 5. Wait for CPU pool completion & scatter ONLY 9 KB/pair outputs back into b_moe_yp!
+            // 4b. Enqueue peeled-off PCIe cold experts on Q() behind device-side DMA barriers (zero host wait!)
+            for (int pi = 0; pi < n_pcie_g; ++pi) {
+                Q().ext_oneapi_submit_barrier({pcie_dma_ev[pi]});
+                InkSyExpertDev sed = mod->h_ed[pcie_groups[pi].gid];
+                sed.body_ptr = stage_vram[pi];
+                sed.in_vram = 1;
+                k_moe_gu_situ_single_sg16(sed, b_mlp_in, bell->vram_pairs, pcie_pair_off[pi], pcie_groups[pi].count, b_moe_h);
+                k_moe_dn_single_sg16(sed, b_topk_w, bell->vram_pairs, pcie_pair_off[pi], pcie_groups[pi].count, b_moe_h, b_moe_yp);
+                stat_prefill_streamed += (uint64_t)pcie_groups[pi].count;
+            }
+
+            // 5. Help drain remaining CPU groups on the main thread, then scatter outputs to b_moe_yp!
             if (n_cpu_g > 0) {
+                static thread_local std::vector<float> main_x_local;
+                static thread_local std::vector<float> main_y_local;
+                drain_cpu_groups(main_x_local, main_y_local);
                 while (done_groups.load(std::memory_order_acquire) < n_cpu_g) {
                     cpu_pause();
                 }
