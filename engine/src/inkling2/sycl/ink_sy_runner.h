@@ -91,6 +91,7 @@ struct InkSyRunner {
     int32_t* b_cand_idx = nullptr;
     uint8_t* b_cand_fin = nullptr;
     InkSyDFlash2 df2;
+    HeadScreenSycl hs;
 
     // DSpark persistent state
     half* dsp_ctx_k[3]{};
@@ -566,6 +567,19 @@ struct InkSyRunner {
         if (hit_ring && use_dspark) {
             d2d(dsp_frnn_slot + (size_t)s * INK_D, dsp_frnn_tmp + (size_t)step_idx * INK_D, (size_t)INK_D * 4);
         }
+    }
+
+    bool head_screen_top128(const float* d_h_src, float* out_val, int32_t* out_idx, uint8_t* out_fin, int* out_argmax = nullptr) {
+        static const bool hs_on = [] {
+            const char* e = std::getenv("STRATA_INK_SYCL_HEAD_SCREEN");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (!hs_on) return false;
+        const auto& unemb = mod->man.get("model.llm.unembed.weight");
+        if (unemb.fmt != FMT_BF16) return false;
+        const int V_un = mod->man.c.vocab_unpadded;
+        const uint16_t* W = reinterpret_cast<const uint16_t*>(unemb.dev_ptr);
+        return hs.screen_top128(W, d_h_src, mod->man.c.logit_softcap, V_un, out_val, out_idx, out_fin, out_argmax);
     }
 
     void dispatch_linear(const InkTensorInfo& ti, const float* X, float* Y, int M, int N_override = -1) {
@@ -1051,7 +1065,9 @@ struct InkSyRunner {
 
             dispatch_linear(man.get(p + ".mlp.gate.weight"), b_mlp_in, b_r_logits, M);
             sy_prof_fmark(FX_GATE);
-            k_router_topk8_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"), b_topk_idx, b_topk_w, c.route_scale, M);
+            const bool tail_ok = (!mod->ep2_active);
+            const InkTailArgs ta = tail_ok ? ink_tail_args_now(visit, b_moe_yp) : InkTailArgs{};
+            k_router_topk8_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"), b_topk_idx, b_topk_w, c.route_scale, M, ta);
             sy_prof_mark(PF_ROUTER);
 
             if (mod->ep2_active && mod->q_peer) {
@@ -1180,7 +1196,7 @@ struct InkSyRunner {
                     const int dn_hint = ink_sycl_moe_spec_enabled() ? dn_fmt : -1;
                     k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_moe_yp, dn_hint);
                 }
-                k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
+                k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M, b_topk_idx);
 #if INK_SY_HAS_JOINT_MATRIX
             } else if (acfg.use_joint_matrix_xmx && M >= 16) {
                 // Zero-oneMKL GPU-side active-expert bucket planner + native SG16 joint_matrix XMX MoE (0 CPU d2h, 0 global w_f16!)
@@ -1198,7 +1214,7 @@ struct InkSyRunner {
                                    b_moe_pairs, &b_moe_bk->n_sm, max_uniq, b_moe_h, gu_fmt_hint);
                 k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_bk->sm_uexp, b_moe_bk->sm_uoff, b_moe_bk->sm_ucnt,
                               b_moe_pairs, &b_moe_bk->n_sm, max_uniq, b_moe_h, b_moe_yp, dn_fmt_hint);
-                k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
+                k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M, b_topk_idx);
 #endif
             } else if (xmx_enabled() && M >= 32) {
                 const int P = M * 8;
@@ -1237,7 +1253,7 @@ struct InkSyRunner {
                     k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h, gu_fmt_hint);
                     k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h, b_moe_yp, dn_fmt_hint);
                 }
-                k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
+                k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M, b_topk_idx);
             } else {
                 const int P = M * 8;
                 const int max_uniq = std::min(128, P);
@@ -1249,7 +1265,7 @@ struct InkSyRunner {
                     ? ink_layer_uniform_dn_fmt(mod->h_ed.data() + (size_t)ip * c.n_experts, c.n_experts) : -1;
                 k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, gu_fmt_hint);
                 k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_moe_yp, dn_fmt_hint);
-                k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
+                k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M, b_topk_idx);
             }
             sy_prof_mark(PF_MOE);
 
@@ -1339,14 +1355,18 @@ struct InkSyRunner {
             const int V_un = c.vocab_unpadded;
             if (logits_mode == 1 && !out_cand_val) {
                 const float* x_un = b_h_norm + (size_t)(M - 1) * D;
-                dispatch_linear(man.get("model.llm.unembed.weight"), x_un, b_logits, 1, V_un);
-                k_softcap_sg16(b_logits, V_un, c.logit_softcap);
-                if (out_argmax_host) {
-                    k_argmax_rows_sg16(b_logits, b_argmax, V_un, 1);
-                    if (!capturing) d2h(out_argmax_host, b_argmax, 4);
-                }
-                if (out_logits_host && !capturing) {
-                    d2h(out_logits_host, b_logits, (size_t)V_un * 4);
+                if (!out_logits_host && M == 1 && head_screen_top128(x_un, b_cand_val, b_cand_idx, b_cand_fin, b_argmax)) {
+                    if (out_argmax_host && !capturing) d2h(out_argmax_host, b_argmax, 4);
+                } else {
+                    dispatch_linear(man.get("model.llm.unembed.weight"), x_un, b_logits, 1, V_un);
+                    k_softcap_sg16(b_logits, V_un, c.logit_softcap);
+                    if (out_argmax_host) {
+                        k_argmax_rows_sg16(b_logits, b_argmax, V_un, 1);
+                        if (!capturing) d2h(out_argmax_host, b_argmax, 4);
+                    }
+                    if (out_logits_host && !capturing) {
+                        d2h(out_logits_host, b_logits, (size_t)V_un * 4);
+                    }
                 }
             } else {
                 const int total_out = (want_idx_host && n_want > 0) ? n_want : (logits_mode == 1 ? 1 : M);
@@ -1362,22 +1382,31 @@ struct InkSyRunner {
                         }
                         x_src = b_h_out;
                     }
-                    dispatch_linear(man.get("model.llm.unembed.weight"), x_src, b_logits, rc, V_un);
-                    k_softcap_sg16(b_logits, rc * V_un, c.logit_softcap);
-                    if (out_cand_val && out_cand_idx && out_cand_fin) {
-                        k_top128_rows_sg16(b_logits, V_un, rc, b_cand_val, b_cand_idx, b_cand_fin);
-                        d2h(out_cand_val + (size_t)r0 * 128, b_cand_val, (size_t)rc * 128 * sizeof(float));
-                        d2h(out_cand_idx + (size_t)r0 * 128, b_cand_idx, (size_t)rc * 128 * sizeof(int32_t));
-                        d2h(out_cand_fin + r0, b_cand_fin, (size_t)rc);
+                    if (rc == 1 && !out_logits_host && (out_cand_val && out_cand_idx && out_cand_fin) &&
+                        head_screen_top128(x_src, b_cand_val, b_cand_idx, b_cand_fin, b_argmax)) {
+                        d2h(out_cand_val + (size_t)r0 * 128, b_cand_val, 128 * sizeof(float));
+                        d2h(out_cand_idx + (size_t)r0 * 128, b_cand_idx, 128 * sizeof(int32_t));
+                        d2h(out_cand_fin + r0, b_cand_fin, 1);
+                        if (out_argmax_host) d2h(out_argmax_host + r0, b_argmax, 4);
+                        wait();
+                    } else {
+                        dispatch_linear(man.get("model.llm.unembed.weight"), x_src, b_logits, rc, V_un);
+                        k_softcap_sg16(b_logits, rc * V_un, c.logit_softcap);
+                        if (out_cand_val && out_cand_idx && out_cand_fin) {
+                            k_top128_rows_sg16(b_logits, V_un, rc, b_cand_val, b_cand_idx, b_cand_fin);
+                            d2h(out_cand_val + (size_t)r0 * 128, b_cand_val, (size_t)rc * 128 * sizeof(float));
+                            d2h(out_cand_idx + (size_t)r0 * 128, b_cand_idx, (size_t)rc * 128 * sizeof(int32_t));
+                            d2h(out_cand_fin + r0, b_cand_fin, (size_t)rc);
+                        }
+                        if (out_argmax_host) {
+                            k_argmax_rows_sg16(b_logits, b_argmax, V_un, rc);
+                            d2h(out_argmax_host + r0, b_argmax, (size_t)rc * 4);
+                        }
+                        if (out_logits_host) {
+                            d2h(out_logits_host + (size_t)r0 * V_un, b_logits, (size_t)rc * V_un * 4);
+                        }
+                        wait();
                     }
-                    if (out_argmax_host) {
-                        k_argmax_rows_sg16(b_logits, b_argmax, V_un, rc);
-                        d2h(out_argmax_host + r0, b_argmax, (size_t)rc * 4);
-                    }
-                    if (out_logits_host) {
-                        d2h(out_logits_host + (size_t)r0 * V_un, b_logits, (size_t)rc * V_un * 4);
-                    }
-                    wait();
                 }
             }
         }

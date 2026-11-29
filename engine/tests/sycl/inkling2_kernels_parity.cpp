@@ -1123,6 +1123,282 @@ static bool test_audit_fixes_and_opts(std::mt19937& rng) {
     return all_ok;
 }
 
+// ----------------------------------------------------------------------------
+// Issue 5: Router Tail-Skip Parity Tests
+// ----------------------------------------------------------------------------
+bool test_router_tail_skip(std::mt19937& rng) {
+    bool ok = true;
+    std::printf("\n--- Test Router Tail-Skip Parser & Kernel Masking ---\n");
+
+    // 1. Parser verification
+    {
+        InkTailCfg c;
+        std::string err;
+        // Test preset "turbo"
+        ok &= ink_tail_parse("turbo", c, err);
+        ok &= (c.on && c.thr == 0.08f && c.first_rank == 7 && c.renorm == 0 && c.cap == 0.0f);
+        uint64_t turbo_expected = 0;
+        for (int v = 30; v <= 41; ++v) turbo_expected |= (1ull << v);
+        ok &= (c.visit_mask == turbo_expected);
+
+        // Test preset "turbo-max"
+        ok &= ink_tail_parse("turbo-max", c, err);
+        ok &= (c.on && c.thr == 0.08f && c.first_rank == 6 && c.renorm == 1 && c.cap == 0.0f);
+        ok &= (c.visit_mask == ((1ull << kInkTailVisits) - 1));
+
+        // Test custom config
+        ok &= ink_tail_parse("thr=0.04,rank=5,visits=0-2+10,cap=0.10,renorm=1", c, err);
+        ok &= (c.on && std::fabs(c.thr - 0.04f) < 1e-6f && c.first_rank == 5 && c.renorm == 1 && std::fabs(c.cap - 0.10f) < 1e-6f);
+        uint64_t custom_expected = (1ull << 0) | (1ull << 1) | (1ull << 2) | (1ull << 10);
+        ok &= (c.visit_mask == custom_expected);
+
+        // Test off / empty
+        ok &= ink_tail_parse("off", c, err);
+        ok &= (!c.on);
+        ok &= ink_tail_parse("0", c, err);
+        ok &= (!c.on);
+
+        // Test invalid inputs
+        ok &= !ink_tail_parse("rank=1", c, err);
+        ok &= !ink_tail_parse("rank=9", c, err);
+        ok &= !ink_tail_parse("thr=0.8", c, err);
+        std::printf("[%s] Tail-skip config parser and presets\n", ok ? "PASS" : "FAIL");
+    }
+
+    // 2. Kernel execution & masking & weight renormalization verification
+    {
+        const int M = 4;
+        const float route_scale = 2.5f;
+        std::uniform_real_distribution<float> l_dist(-3.0f, 3.0f);
+        std::vector<float> h_logits((size_t)M * 128);
+        std::vector<float> h_bias(128);
+        for (auto& v : h_logits) v = l_dist(rng);
+        for (auto& v : h_bias) v = l_dist(rng) * 0.5f;
+
+        float* d_logits = sycl::malloc_device<float>(h_logits.size(), Q());
+        float* d_bias = sycl::malloc_device<float>(h_bias.size(), Q());
+        int* d_idx_base = sycl::malloc_device<int>(M * 8, Q());
+        float* d_w_base = sycl::malloc_device<float>(M * 8, Q());
+        int* d_idx_tail = sycl::malloc_device<int>(M * 8, Q());
+        float* d_w_tail = sycl::malloc_device<float>(M * 8, Q());
+        float* d_yp = sycl::malloc_device<float>((size_t)M * 8 * 2304, Q());
+
+        Q().memcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float));
+        Q().memcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float));
+        Q().fill(d_yp, 1.0f, (size_t)M * 8 * 2304);
+        Q().wait();
+
+        // Baseline (no tail-skip)
+        k_router_topk8_sg16(d_logits, d_bias, d_idx_base, d_w_base, route_scale, M);
+        Q().wait();
+
+        std::vector<int> h_idx_base(M * 8);
+        std::vector<float> h_w_base(M * 8);
+        Q().memcpy(h_idx_base.data(), d_idx_base, (size_t)M * 8 * sizeof(int));
+        Q().memcpy(h_w_base.data(), d_w_base, (size_t)M * 8 * sizeof(float));
+        Q().wait();
+
+        // Test Modes: turbo (renorm=0, rank=7, thr=0.08) and turbo-max (renorm=1, rank=6, thr=0.08)
+        for (int mode = 0; mode < 2; ++mode) {
+            InkTailArgs ta;
+            ta.on = 1;
+            ta.thr = 0.08f;
+            ta.first_rank0 = (mode == 0) ? 6 : 5;  // rank 7 vs rank 6
+            ta.renorm = (mode == 0) ? 0 : 1;
+            ta.cap = 0.0f;
+            ta.visit = 35;
+            ta.y_pair = d_yp;
+
+            Q().fill(d_yp, 42.0f, (size_t)M * 8 * 2304).wait();
+            k_router_topk8_sg16(d_logits, d_bias, d_idx_tail, d_w_tail, route_scale, M, ta);
+            Q().wait();
+
+            std::vector<int> h_idx_tail(M * 8);
+            std::vector<float> h_w_tail(M * 8);
+            std::vector<float> h_yp((size_t)M * 8 * 2304);
+            Q().memcpy(h_idx_tail.data(), d_idx_tail, (size_t)M * 8 * sizeof(int));
+            Q().memcpy(h_w_tail.data(), d_w_tail, (size_t)M * 8 * sizeof(float));
+            Q().memcpy(h_yp.data(), d_yp, (size_t)M * 8 * 2304 * sizeof(float));
+            Q().wait();
+
+            // Compute CPU reference for this mode
+            bool mode_ok = true;
+            for (int m = 0; m < M; ++m) {
+                float p_vals[8];
+                float sum_p = 0.0f;
+                for (int k = 0; k < 8; ++k) {
+                    const int e = h_idx_base[m * 8 + k];
+                    const float l = h_logits[m * 128 + e];
+                    const float p = 1.0f / (1.0f + std::exp(-l));
+                    p_vals[k] = p;
+                    sum_p += p;
+                }
+
+                uint32_t drop_mask = 0;
+                float dropped_share = 0.0f, dropped_p = 0.0f;
+                const float inv_ps = 1.0f / (sum_p + 1e-20f);
+                for (int k = 7; k >= 1; --k) {
+                    if (k < ta.first_rank0) continue;
+                    const float s = p_vals[k] * inv_ps;
+                    if (s <= ta.thr && (ta.cap <= 0.0f || dropped_share + s <= ta.cap)) {
+                        drop_mask |= (1u << k);
+                        dropped_share += s;
+                        dropped_p += p_vals[k];
+                    }
+                }
+                float kept_sum = (ta.renorm && drop_mask) ? (sum_p - dropped_p) : sum_p;
+                const float inv = route_scale / (kept_sum + 1e-20f);
+
+                for (int k = 0; k < 8; ++k) {
+                    const int got_id = h_idx_tail[m * 8 + k];
+                    const float got_w = h_w_tail[m * 8 + k];
+                    if (drop_mask & (1u << k)) {
+                        if (got_id != -1 || got_w != 0.0f) mode_ok = false;
+                        // Verify y_pair row for dropped slot was zeroed
+                        const float* row = h_yp.data() + ((size_t)m * 8 + k) * 2304;
+                        for (int d = 0; d < 2304; ++d) {
+                            if (row[d] != 0.0f) { mode_ok = false; break; }
+                        }
+                    } else {
+                        const int exp_id = h_idx_base[m * 8 + k];
+                        const float exp_w = p_vals[k] * inv;
+                        if (got_id != exp_id || std::fabs(got_w - exp_w) > 1e-5f) mode_ok = false;
+                    }
+                }
+            }
+            std::printf("[%s] Router tail-skip mode: %s (M=%d, drop & renorm parity + y_pair zeroing)\n",
+                        mode_ok ? "PASS" : "FAIL", mode == 0 ? "turbo" : "turbo-max", M);
+            ok &= mode_ok;
+        }
+
+        sycl::free(d_logits, Q()); sycl::free(d_bias, Q());
+        sycl::free(d_idx_base, Q()); sycl::free(d_w_base, Q());
+        sycl::free(d_idx_tail, Q()); sycl::free(d_w_tail, Q());
+        sycl::free(d_yp, Q());
+    }
+
+    return ok;
+}
+
+// ----------------------------------------------------------------------------
+// Issue 5: Exact Cauchy-Schwarz INT8 Head Screening Parity Tests
+// ----------------------------------------------------------------------------
+bool test_head_screen_parity(std::mt19937& rng) {
+    bool ok = true;
+    std::printf("\n--- Test Exact Cauchy-Schwarz INT8 Head Screening Parity ---\n");
+
+    const int K = 2304;
+    const float logit_cap = 30.0f;
+    std::normal_distribution<float> w_dist(0.0f, 0.05f);
+    std::normal_distribution<float> h_dist(0.0f, 1.0f);
+
+    const std::vector<int> test_vocabs = {4096, 16384};
+
+    for (int V : test_vocabs) {
+        std::vector<uint16_t> h_W((size_t)V * K);
+        for (size_t i = 0; i < (size_t)V * K; ++i) {
+            h_W[i] = f32_to_bf16(w_dist(rng));
+        }
+
+        uint16_t* d_W = sycl::malloc_device<uint16_t>(h_W.size(), Q());
+        float* d_logits_base = sycl::malloc_device<float>(V, Q());
+        float* d_h = sycl::malloc_device<float>(K, Q());
+
+        float* d_ref_val = sycl::malloc_device<float>(128, Q());
+        int32_t* d_ref_idx = sycl::malloc_device<int32_t>(128, Q());
+        uint8_t* d_ref_fin = sycl::malloc_device<uint8_t>(1, Q());
+
+        float* d_scr_val = sycl::malloc_device<float>(128, Q());
+        int32_t* d_scr_idx = sycl::malloc_device<int32_t>(128, Q());
+        uint8_t* d_scr_fin = sycl::malloc_device<uint8_t>(1, Q());
+        int* d_scr_argmax = sycl::malloc_device<int>(1, Q());
+
+        Q().memcpy(d_W, h_W.data(), h_W.size() * sizeof(uint16_t)).wait();
+
+        HeadScreenSycl hs;
+        hs.ensure_index(d_W, V);
+
+        bool vocab_ok = true;
+        for (int step = 0; step < 3; ++step) {
+            std::vector<float> h_h(K);
+            for (auto& v : h_h) v = h_dist(rng);
+            Q().memcpy(d_h, h_h.data(), K * sizeof(float)).wait();
+
+            // 1. Full Unembed Baseline: linear -> softcap -> top128
+            k_linear_bf16_sg16(d_W, V, K, d_h, d_logits_base, 1);
+            k_softcap_sg16(d_logits_base, V, logit_cap);
+            k_top128_rows_sg16(d_logits_base, V, 1, d_ref_val, d_ref_idx, d_ref_fin);
+            Q().wait();
+
+            std::vector<float> ref_val(128);
+            std::vector<int32_t> ref_idx(128);
+            uint8_t ref_fin = 0;
+            Q().memcpy(ref_val.data(), d_ref_val, 128 * sizeof(float));
+            Q().memcpy(ref_idx.data(), d_ref_idx, 128 * sizeof(int32_t));
+            Q().memcpy(&ref_fin, d_ref_fin, 1);
+            Q().wait();
+
+            // 2. HeadScreenSycl: screen -> candidates -> exact eval -> sort
+            bool hs_succ = hs.screen_top128(d_W, d_h, logit_cap, V, d_scr_val, d_scr_idx, d_scr_fin, d_scr_argmax);
+            if (!hs_succ) {
+                std::printf("  [FAIL] HeadScreen failed / fell back on step %d\n", step);
+                vocab_ok = false;
+                break;
+            }
+
+            std::vector<float> scr_val(128);
+            std::vector<int32_t> scr_idx(128);
+            uint8_t scr_fin = 0;
+            int scr_argmax = -1;
+            Q().memcpy(scr_val.data(), d_scr_val, 128 * sizeof(float));
+            Q().memcpy(scr_idx.data(), d_scr_idx, 128 * sizeof(int32_t));
+            Q().memcpy(&scr_fin, d_scr_fin, 1);
+            Q().memcpy(&scr_argmax, d_scr_argmax, 4);
+            Q().wait();
+
+            // Check bit-identical match
+            if (ref_fin != scr_fin) {
+                std::printf("  [FAIL] finite flag mismatch: ref=%d, scr=%d\n", ref_fin, scr_fin);
+                vocab_ok = false;
+            }
+            if (ref_idx[0] != scr_argmax) {
+                std::printf("  [FAIL] argmax mismatch: ref=%d, scr=%d\n", ref_idx[0], scr_argmax);
+                vocab_ok = false;
+            }
+
+            int diff_keys = 0;
+            for (int j = 0; j < 128; ++j) {
+                if (ref_idx[j] != scr_idx[j] ||
+                    sycl::bit_cast<uint32_t>(ref_val[j]) != sycl::bit_cast<uint32_t>(scr_val[j])) {
+                    if (diff_keys < 5) {
+                        std::printf("  [MISMATCH] rank %d: ref=(id=%d, val=%.6f / 0x%08x), scr=(id=%d, val=%.6f / 0x%08x)\n",
+                                    j, ref_idx[j], ref_val[j], sycl::bit_cast<uint32_t>(ref_val[j]),
+                                    scr_idx[j], scr_val[j], sycl::bit_cast<uint32_t>(scr_val[j]));
+                    }
+                    ++diff_keys;
+                }
+            }
+            if (diff_keys > 0) {
+                std::printf("  [FAIL] Step %d: %d of 128 keys differ\n", step, diff_keys);
+                vocab_ok = false;
+            }
+        }
+
+        std::printf("[%s] HeadScreenSycl bit-identical Top-128 vs Full Unembed (V=%d, calls=%ld, mean_cands=%.1f)\n",
+                    vocab_ok ? "PASS" : "FAIL", V, hs.calls, (double)hs.cand_sum / (double)std::max(1L, hs.calls));
+        ok &= vocab_ok;
+
+        sycl::free(d_W, Q());
+        sycl::free(d_logits_base, Q());
+        sycl::free(d_h, Q());
+        sycl::free(d_ref_val, Q()); sycl::free(d_ref_idx, Q()); sycl::free(d_ref_fin, Q());
+        sycl::free(d_scr_val, Q()); sycl::free(d_scr_idx, Q()); sycl::free(d_scr_fin, Q());
+        sycl::free(d_scr_argmax, Q());
+    }
+
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1134,6 +1410,9 @@ int main() {
     bool ok = true;
 
     ok &= test_audit_fixes_and_opts(rng);
+
+    ok &= test_router_tail_skip(rng);
+    ok &= test_head_screen_parity(rng);
 
     ok &= test_dense_q8row(rng);
     ok &= test_dense_mx8(rng);

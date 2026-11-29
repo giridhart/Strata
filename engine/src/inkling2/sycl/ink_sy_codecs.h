@@ -2483,9 +2483,9 @@ inline void k_moe_reduce8_sg16_q(sycl::queue& q, const float* y_pairs, float* mo
         if (d >= 2304) return;
         float s = 0.0f;
         for (int k = 0; k < 8; ++k) {
-            if (ex_layer && topk_idx) {
+            if (topk_idx) {
                 const int e = topk_idx[m * 8 + k];
-                if (e < 0 || e >= 128 || ex_layer[e].body_ptr == nullptr) continue;
+                if (e < 0 || e >= 128 || (ex_layer && ex_layer[e].body_ptr == nullptr)) continue;
             }
             s += y_pairs[((size_t)m * 8 + k) * 2304 + d];
         }
@@ -2493,8 +2493,8 @@ inline void k_moe_reduce8_sg16_q(sycl::queue& q, const float* y_pairs, float* mo
     });
 }
 
-inline void k_moe_reduce8_sg16(const float* y_pairs, float* moe_out, int M) {
-    k_moe_reduce8_sg16_q(Q(), y_pairs, moe_out, M, nullptr, nullptr);
+inline void k_moe_reduce8_sg16(const float* y_pairs, float* moe_out, int M, const int* topk_idx = nullptr) {
+    k_moe_reduce8_sg16_q(Q(), y_pairs, moe_out, M, nullptr, topk_idx);
 }
 
 }  // namespace ink_sycl

@@ -700,6 +700,138 @@ void BM_Prefill_BF16_XMX(benchmark::State& state) {
 #endif
 }
 
+void BM_Unembed_Decode(benchmark::State& state) {
+    const int V = (int)state.range(0);    // e.g. 200058 (Qwen vocab size)
+    const int mode = (int)state.range(1); // 0 = Full BF16 Unembed (linear + softcap + top128)
+                                          // 1 = HeadScreen INT8 Cauchy-Schwarz top128
+    const int K = kD; // 2304
+    const float logit_cap = 30.0f;
+
+    uint16_t* d_W = sycl::malloc_device<uint16_t>((size_t)V * K, Q());
+    float* d_h = sycl::malloc_device<float>(K, Q());
+    float* d_logits = sycl::malloc_device<float>(V, Q());
+    float* d_val = sycl::malloc_device<float>(128, Q());
+    int32_t* d_idx = sycl::malloc_device<int32_t>(128, Q());
+    uint8_t* d_fin = sycl::malloc_device<uint8_t>(1, Q());
+    int* d_argmax = sycl::malloc_device<int>(1, Q());
+
+    Q().parallel_for(NR(((size_t)V * K + 255) / 256, 256), [=](sycl::nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i < (size_t)V * K) {
+            uint32_t h = (uint32_t)i * 1664525u + 1013904223u;
+            float v = (float)(int)(h & 0xFFFF) / 65536.0f - 0.5f;
+            d_W[i] = f32_to_bf16(v);
+        }
+    });
+    Q().parallel_for(NR((K + 255) / 256, 256), [=](sycl::nd_item<1> it) {
+        const int i = (int)it.get_global_id(0);
+        if (i < K) {
+            uint32_t h = (uint32_t)i * 22695477u + 1u;
+            d_h[i] = (float)(int)(h & 0xFFFF) / 65536.0f - 0.5f;
+        }
+    });
+    Q().wait();
+
+    HeadScreenSycl hs;
+    if (mode == 1) {
+        hs.ensure_index(d_W, V);
+        Q().wait();
+    }
+
+    auto run_once = [&]() {
+        if (mode == 1) {
+            hs.screen_top128(d_W, d_h, logit_cap, V, d_val, d_idx, d_fin, d_argmax);
+        } else {
+            k_linear_bf16_sg16(d_W, V, K, d_h, d_logits, 1);
+            k_softcap_sg16(d_logits, V, logit_cap);
+            k_top128_rows_sg16(d_logits, V, 1, d_val, d_idx, d_fin);
+        }
+    };
+    for (int w = 0; w < 3; ++w) run_once();
+    Q().wait_and_throw();
+
+    // DRAM bytes read from memory:
+    // Full BF16: V * K * 2 (W) + K * 4 (h) + V * 4 (logits write + read)
+    // HeadScreen: V * K * 1 (Q8) + V * 4 (sc) + V * 4 (eps) + exact candidates (~600 * K * 2)
+    const size_t bytes = (mode == 1)
+        ? ((size_t)V * K * sizeof(int8_t) + (size_t)V * sizeof(float) * 2 + 1024 * K * sizeof(uint16_t))
+        : ((size_t)V * K * sizeof(uint16_t) + (size_t)V * sizeof(float));
+
+    for (auto _ : state) {
+        auto t0 = std::chrono::steady_clock::now();
+        run_once();
+        Q().wait();
+        auto t1 = std::chrono::steady_clock::now();
+        state.SetIterationTime(std::chrono::duration<double>(t1 - t0).count());
+    }
+    state.SetBytesProcessed((int64_t)state.iterations() * (int64_t)bytes);
+    state.counters["GB/s"] = benchmark::Counter((double)state.iterations() * (double)bytes / 1e9,
+                                                benchmark::Counter::kIsRate);
+    if (mode == 1 && hs.calls > 0) {
+        state.counters["cands"] = (double)hs.cand_sum / (double)hs.calls;
+    }
+
+    sycl::free(d_W, Q());
+    sycl::free(d_h, Q());
+    sycl::free(d_logits, Q());
+    sycl::free(d_val, Q());
+    sycl::free(d_idx, Q());
+    sycl::free(d_fin, Q());
+    sycl::free(d_argmax, Q());
+}
+
+void BM_Router_TailSkip(benchmark::State& state) {
+    const int M = (int)state.range(0);       // 1, 16
+    const int mode = (int)state.range(1);    // 0 = baseline, 1 = turbo, 2 = turbo-max
+    const int E = kExperts;                  // 128
+    const int K = kTopK;                     // 8
+
+    float* d_logits = sycl::malloc_device<float>((size_t)M * E, Q());
+    float* d_bias = sycl::malloc_device<float>(E, Q());
+    int* d_idx = sycl::malloc_device<int>((size_t)M * K, Q());
+    float* d_w = sycl::malloc_device<float>((size_t)M * K, Q());
+
+    std::vector<float> h_logits((size_t)M * E);
+    for (size_t i = 0; i < h_logits.size(); ++i) h_logits[i] = -2.0f + 0.05f * (float)(i % E);
+    Q().memcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float));
+    Q().fill(d_bias, 0.0f, E);
+    Q().wait();
+
+    InkTailArgs ta{};
+    if (mode > 0) {
+        InkTailCfg cfg;
+        std::string err;
+        ink_tail_parse(mode == 1 ? "turbo" : "turbo-max", cfg, err);
+        ta.on = 1;
+        ta.first_rank0 = cfg.first_rank - 1;
+        ta.renorm = cfg.renorm;
+        ta.visit = 35;
+        ta.thr = cfg.thr;
+        ta.cap = cfg.cap;
+    }
+
+    auto run_once = [&]() {
+        k_router_topk8_sg16(d_logits, d_bias, d_idx, d_w, 1.0f, M, ta);
+    };
+    for (int w = 0; w < 3; ++w) run_once();
+    Q().wait_and_throw();
+
+    const size_t bytes = (size_t)M * E * sizeof(float) + (size_t)M * K * (sizeof(int) + sizeof(float));
+    for (auto _ : state) {
+        auto t0 = std::chrono::steady_clock::now();
+        run_once();
+        Q().wait();
+        auto t1 = std::chrono::steady_clock::now();
+        state.SetIterationTime(std::chrono::duration<double>(t1 - t0).count());
+    }
+    state.SetBytesProcessed((int64_t)state.iterations() * (int64_t)bytes);
+
+    sycl::free(d_logits, Q());
+    sycl::free(d_bias, Q());
+    sycl::free(d_idx, Q());
+    sycl::free(d_w, Q());
+}
+
 BENCHMARK(BM_MoE_W13_SF4)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MoE_W2_SF4)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MoE_W13_MX8)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
@@ -739,6 +871,9 @@ BENCHMARK(BM_Prefill_Q8Row_ESIMD_DPAS)->Args({2304, 2304, 16})->Args({2304, 2304
 BENCHMARK(BM_Prefill_MX8_XMX_JM)->Args({2304, 2304, 64, 0})->Args({2304, 2304, 64, 1})->Args({2304, 2304, 64, 2})->Args({4096, 2304, 64, 0})->Args({4096, 2304, 64, 1})->Args({4096, 2304, 64, 2})->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Prefill_BF16_XMX)->Args({2304, 2304, 64, 0})->Args({2304, 2304, 64, 1})->Args({2304, 2304, 64, 2})->Args({2304, 2304, 64, 3})->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Attn_GQA_Decode)->Args({1024, 0})->Args({1024, 1})->Args({1024, 2})->Args({4096, 0})->Args({4096, 1})->Args({4096, 2})->Args({8192, 0})->Args({8192, 1})->Args({8192, 2})->UseManualTime()->Unit(benchmark::kMicrosecond);
+
+BENCHMARK(BM_Unembed_Decode)->Args({200058, 0})->Args({200058, 1})->UseManualTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_Router_TailSkip)->Args({1, 0})->Args({1, 1})->Args({1, 2})->Args({16, 0})->Args({16, 1})->Args({16, 2})->UseManualTime()->Unit(benchmark::kMicrosecond);
 
 }  // namespace
 

@@ -534,6 +534,11 @@ inline float sg_sum(const It& it, float v) {
     return sycl::reduce_over_group(it.get_sub_group(), v, sycl::plus<float>());
 }
 
+template <class It>
+inline float sg_max(const It& it, float v) {
+    return sycl::reduce_over_group(it.get_sub_group(), v, sycl::maximum<float>());
+}
+
 // Work-group sum for 1-D or 2-D group whose size is a multiple of 16 (up to 256 -> max 16 subgroups)
 template <class It, class P>
 inline float wg_sum16(const It& it, float v, P sh) {

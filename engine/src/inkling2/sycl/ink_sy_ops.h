@@ -4,6 +4,15 @@
 // 100% MIT clean-room implementation.
 #pragma once
 
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <type_traits>
+#include <vector>
+
 #include "ink_sy_common.h"
 
 namespace ink_sycl {
@@ -664,8 +673,129 @@ inline void k_relpos_sink_gqa_sg16(
     });
 }
 
+// ============================================================================
+// Router Tail-Skip (STRATA_INK_TAIL_SKIP=turbo|turbo-max|...)
+// ============================================================================
+constexpr int kInkTailVisits = 48;
+
+struct InkTailCfg {
+    bool on = false;
+    int first_rank = 7;                 // 1-based (2..8)
+    float thr = 0.05f;
+    float cap = 0.0f;
+    int renorm = 1;
+    uint64_t visit_mask = 0;            // bit v = visit v
+};
+
+struct InkTailArgs {
+    int on = 0;
+    int first_rank0 = 6;                // 0-based first droppable index
+    int renorm = 1;
+    int visit = 0;
+    float thr = 0.0f;
+    float cap = 0.0f;
+    float* y_pair = nullptr;            // [M * 8, 2304] zeroed for a dropped slot
+};
+
+inline bool ink_tail_parse_visits(const std::string& s, uint64_t& mask, std::string& err) {
+    mask = 0;
+    if (s == "all") { mask = (1ull << kInkTailVisits) - 1; return true; }
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = s.find('+', i);
+        if (j == std::string::npos) j = s.size();
+        const std::string part = s.substr(i, j - i);
+        int a = -1, b = -1;
+        if (std::sscanf(part.c_str(), "%d-%d", &a, &b) != 2) {
+            if (std::sscanf(part.c_str(), "%d", &a) != 1) { err = "bad visits: " + s; return false; }
+            b = a;
+        }
+        if (a < 0 || b < a || b >= kInkTailVisits) { err = "visits out of 0..47: " + s; return false; }
+        for (int v = a; v <= b; ++v) mask |= (1ull << v);
+        i = j + 1;
+    }
+    if (!mask) { err = "empty visits"; return false; }
+    return true;
+}
+
+inline const char* ink_tail_preset(const std::string& name) {
+    if (name == "turbo") return "thr=0.08,rank=7,visits=30-41,cap=0,renorm=0";
+    if (name == "turbo-max" || name == "turbo_max") return "thr=0.08,rank=6,visits=all,cap=0,renorm=1";
+    return nullptr;
+}
+
+inline bool ink_tail_parse(const std::string& spec_in, InkTailCfg& out, std::string& err) {
+    InkTailCfg c;
+    const char* preset = ink_tail_preset(spec_in);
+    const std::string spec = preset ? std::string(preset) : spec_in;
+    if (spec.empty() || spec == "off" || spec == "0") { out = c; return true; }
+    c.on = true;
+    (void)ink_tail_parse_visits("18-41", c.visit_mask, err);
+    size_t i = 0;
+    while (i < spec.size()) {
+        size_t j = spec.find(',', i);
+        if (j == std::string::npos) j = spec.size();
+        const std::string kv = spec.substr(i, j - i);
+        const size_t eq = kv.find('=');
+        const std::string k = kv.substr(0, eq);
+        const std::string v = eq == std::string::npos ? "" : kv.substr(eq + 1);
+        if (k == "thr") c.thr = (float)std::atof(v.c_str());
+        else if (k == "rank") c.first_rank = std::atoi(v.c_str());
+        else if (k == "cap") c.cap = (float)std::atof(v.c_str());
+        else if (k == "renorm") c.renorm = std::atoi(v.c_str());
+        else if (k == "visits") { if (!ink_tail_parse_visits(v, c.visit_mask, err)) return false; }
+        else if (k == "on") { /* accepted */ }
+        else { err = "unknown tail-skip key: " + k; return false; }
+        i = j + 1;
+    }
+    if (c.first_rank < 2 || c.first_rank > 8) { err = "rank must be 2..8"; return false; }
+    if (!(c.thr >= 0.0f && c.thr <= 0.5f)) { err = "thr must be 0..0.5"; return false; }
+    if (!(c.cap >= 0.0f && c.cap <= 1.0f)) { err = "cap must be 0..1"; return false; }
+    out = c;
+    return true;
+}
+
+inline InkTailCfg& ink_tail_cfg_ref() { static InkTailCfg c; return c; }
+
+inline InkTailCfg& ink_tail_cfg() {
+    static bool once = false;
+    InkTailCfg& c = ink_tail_cfg_ref();
+    if (!once) {
+        once = true;
+        if (const char* e = std::getenv("STRATA_INK_TAIL_SKIP"); e && e[0]) {
+            std::string err;
+            InkTailCfg t;
+            if (ink_tail_parse(e, t, err)) {
+                c = t;
+            } else {
+                std::fprintf(stderr, "[InkSYCL] STRATA_INK_TAIL_SKIP ignored: %s\n", err.c_str());
+            }
+            if (c.on) {
+                std::fprintf(stderr, "[InkSYCL] STRATA_INK_TAIL_SKIP is ON: thr=%.4f first_rank=%d cap=%.3f renorm=%d visit_mask=0x%llx\n",
+                             c.thr, c.first_rank, c.cap, c.renorm, (unsigned long long)c.visit_mask);
+            }
+        }
+    }
+    return c;
+}
+
+inline InkTailArgs ink_tail_args_now(int visit, float* y_pair = nullptr) {
+    InkTailArgs ta;
+    const InkTailCfg& tc = ink_tail_cfg();
+    if (!tc.on || visit < 0 || visit >= kInkTailVisits) return ta;
+    if (!((tc.visit_mask >> visit) & 1ull)) return ta;
+    ta.on = 1;
+    ta.first_rank0 = tc.first_rank - 1;
+    ta.renorm = tc.renorm;
+    ta.visit = visit;
+    ta.thr = tc.thr;
+    ta.cap = tc.cap;
+    ta.y_pair = y_pair;
+    return ta;
+}
+
 inline void k_router_topk8_sg16(const float* r_logits, const float* r_bias, int* topk_idx, float* topk_w,
-                                float route_scale, int M) {
+                                float route_scale, int M, const InkTailArgs& ta = InkTailArgs{}) {
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh_p(128, h);
         sycl::local_accessor<float, 1> sh_s(128, h);
@@ -693,9 +823,49 @@ inline void k_router_topk8_sg16(const float* r_logits, const float* r_bias, int*
                 if (tid == bi) sh_s[tid] = -1e30f;
                 sycl::group_barrier(grp);
             }
+            uint32_t drop_mask = 0;
+            float kept_sum = sum;
+            if (ta.on) {
+                float dropped_share = 0.0f, dropped_p = 0.0f;
+                const float inv_ps = 1.0f / (sum + 1e-20f);
+                for (int k = 7; k >= 1; --k) {
+                    if (k < ta.first_rank0) continue;
+                    const float s = pw[k] * inv_ps;
+                    if (s <= ta.thr && (ta.cap <= 0.0f || dropped_share + s <= ta.cap)) {
+                        drop_mask |= (1u << k);
+                        dropped_share += s;
+                        dropped_p += pw[k];
+                    }
+                }
+                if (ta.renorm && drop_mask) {
+                    kept_sum = sum - dropped_p;
+                }
+            }
+            const float inv = route_scale / (kept_sum + 1e-20f);
             if (tid == 0) {
-                const float inv = route_scale / (sum + 1e-20f);
-                for (int k = 0; k < 8; ++k) { topk_idx[(size_t)m * 8 + k] = sel[k]; topk_w[(size_t)m * 8 + k] = pw[k] * inv; }
+                for (int k = 0; k < 8; ++k) {
+                    if (drop_mask & (1u << k)) {
+                        topk_idx[(size_t)m * 8 + k] = -1;
+                        topk_w[(size_t)m * 8 + k] = 0.0f;
+                    } else {
+                        topk_idx[(size_t)m * 8 + k] = sel[k];
+                        topk_w[(size_t)m * 8 + k] = pw[k] * inv;
+                    }
+                }
+            }
+            if (ta.y_pair) {
+                if (tid == 0) sh_s[0] = (float)drop_mask;
+                sycl::group_barrier(grp);
+                const uint32_t dmask = (uint32_t)sh_s[0];
+                if (dmask) {
+                    for (int k = 1; k < 8; ++k) {
+                        if (dmask & (1u << k)) {
+                            float* row = ta.y_pair + ((size_t)m * 8 + k) * 2304;
+                            for (int d = tid; d < 2304; d += 128) row[d] = 0.0f;
+                        }
+                    }
+                }
+                sycl::group_barrier(grp);
             }
         });
     });
@@ -734,5 +904,422 @@ inline void k_argmax_rows_sg16(const float* logits, int* out_ids, int V, int M) 
         });
     });
 }
+
+// ============================================================================
+// Exact Cauchy-Schwarz INT8 Head Screening (STRATA_INK_SYCL_HEAD_SCREEN=1)
+// ============================================================================
+constexpr int kHsBins = 65536;
+constexpr int kHsCap = 2048;
+
+inline uint32_t hs_ordered(float v) {
+    const uint32_t b = sycl::bit_cast<uint32_t>(v);
+    return b ^ ((b & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+}
+
+inline float hs_from_ordered(uint32_t o) {
+    const uint32_t b = o ^ ((o & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu);
+    return sycl::bit_cast<float>(b);
+}
+
+inline uint64_t ink_topk_key(float v, int idx) {
+    if (v != v) return 0ull;
+    if (v == 0.0f) v = 0.0f;
+    uint32_t b = sycl::bit_cast<uint32_t>(v);
+    b ^= (b & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return ((uint64_t)b << 32) | (uint64_t)(0xFFFFFFFFu - (uint32_t)idx);
+}
+
+inline float ink_topk_key_value(uint64_t key) {
+    uint32_t b = (uint32_t)(key >> 32);
+    b ^= (b & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    return sycl::bit_cast<float>(b);
+}
+
+inline int32_t ink_topk_key_index(uint64_t key) {
+    return (int32_t)(0xFFFFFFFFu - (uint32_t)(key & 0xFFFFFFFFu));
+}
+
+template <typename AccT>
+inline void ink_topk_sort2048(AccT& a, sycl::nd_item<1>& it) {
+    const int tid = (int)it.get_local_id(0);
+    auto grp = it.get_group();
+    for (int k = 2; k <= 2048; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < 2048; i += 256) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const uint64_t x = a[i], y = a[ixj];
+                    if ((i & k) == 0) {
+                        if (x < y) { a[i] = y; a[ixj] = x; }
+                    } else {
+                        if (x > y) { a[i] = y; a[ixj] = x; }
+                    }
+                }
+            }
+            sycl::group_barrier(grp);
+        }
+    }
+}
+
+// Build exact INT8 Cauchy-Schwarz screening index from BF16 unembed weights [V, 2304]
+inline void k_build_unembed_screen_bf16(const uint16_t* W, int8_t* q8_out, float* sc_out, float* eps_out, int V) {
+    Q().parallel_for(NR((V + 15) / 16, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        const int sg = (int)it.get_local_id(0) >> 4;
+        const int lane = (int)it.get_local_id(0) & 15;
+        const int row = (int)it.get_group(0) * 16 + sg;
+        if (row >= V) return;
+        const uint16_t* wr = W + (size_t)row * 2304;
+        float am = 0.0f;
+        for (int k = lane; k < 2304; k += 16) {
+            const float w = sycl::fabs(bf16_to_f32(wr[k]));
+            if (w > am) am = w;
+        }
+        am = sg_max(it, am);
+        const float s = am * (1.0f / 127.0f);
+        const float inv = (s > 0.0f) ? (127.0f / am) : 0.0f;
+        int8_t* dst = q8_out + (size_t)row * 2304;
+        float err2 = 0.0f;
+        for (int k = lane; k < 2304; k += 16) {
+            const float w = bf16_to_f32(wr[k]);
+            int q = (int)sycl::round(w * inv);
+            q = sycl::clamp(q, -127, 127);
+            dst[k] = (int8_t)q;
+            const float d = w - (float)q * s;
+            err2 += d * d;
+        }
+        err2 = sg_sum(it, err2);
+        if (lane == 0) {
+            sc_out[row] = s;
+            eps_out[row] = sycl::sqrt(err2) * 1.001f + 1e-4f;
+        }
+    });
+}
+
+// Build exact INT8 Cauchy-Schwarz screening index from FP32 unembed weights [V, 2304]
+inline void k_build_unembed_screen_f32(const float* W, int8_t* q8_out, float* sc_out, float* eps_out, int V) {
+    Q().parallel_for(NR((V + 15) / 16, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        const int sg = (int)it.get_local_id(0) >> 4;
+        const int lane = (int)it.get_local_id(0) & 15;
+        const int row = (int)it.get_group(0) * 16 + sg;
+        if (row >= V) return;
+        const float* wr = W + (size_t)row * 2304;
+        float am = 0.0f;
+        for (int k = lane; k < 2304; k += 16) {
+            const float w = sycl::fabs(wr[k]);
+            if (w > am) am = w;
+        }
+        am = sg_max(it, am);
+        const float s = am * (1.0f / 127.0f);
+        const float inv = (s > 0.0f) ? (127.0f / am) : 0.0f;
+        int8_t* dst = q8_out + (size_t)row * 2304;
+        float err2 = 0.0f;
+        for (int k = lane; k < 2304; k += 16) {
+            const float w = wr[k];
+            int q = (int)sycl::round(w * inv);
+            q = sycl::clamp(q, -127, 127);
+            dst[k] = (int8_t)q;
+            const float d = w - (float)q * s;
+            err2 += d * d;
+        }
+        err2 = sg_sum(it, err2);
+        if (lane == 0) {
+            sc_out[row] = s;
+            eps_out[row] = sycl::sqrt(err2) * 1.001f + 1e-4f;
+        }
+    });
+}
+
+// Hidden vector L2 norm ||h||_2
+inline void k_hs_l2norm(const float* h, float* out_norm) {
+    Q().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(NR(1, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const int tid = (int)it.get_local_id(0);
+            auto grp = it.get_group();
+            float ss = 0.0f;
+            for (int i = tid; i < 2304; i += 256) ss += h[i] * h[i];
+            ss = sycl::reduce_over_group(grp, ss, sycl::plus<float>());
+            if (tid == 0) out_norm[0] = sycl::sqrt(ss);
+        });
+    });
+}
+
+// Pass 1: INT8 dot against h + 65536-bin lower-bound histogram
+inline void k_hs_pass1(const int8_t* q8, const float* sc, const float* eps,
+                       const float* h, const float* h_norm,
+                       float* dot_hat, int* hist, int V) {
+    Q().submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> s_h(2304, cgh);
+        cgh.parallel_for(NR((V + 15) / 16, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const int tid = (int)it.get_local_id(0);
+            const int sg = tid >> 4;
+            const int lane = tid & 15;
+            const int row = (int)it.get_group(0) * 16 + sg;
+            for (int i = tid; i < 2304; i += 256) s_h[i] = h[i];
+            sycl::group_barrier(it.get_group());
+            if (row >= V) return;
+
+            const int8_t* qr = q8 + (size_t)row * 2304;
+            float acc = 0.0f;
+            for (int k4 = lane * 4; k4 < 2304; k4 += 64) {
+                const float x0 = s_h[k4 + 0], x1 = s_h[k4 + 1], x2 = s_h[k4 + 2], x3 = s_h[k4 + 3];
+                acc = sycl::fma((float)qr[k4 + 0], x0, acc);
+                acc = sycl::fma((float)qr[k4 + 1], x1, acc);
+                acc = sycl::fma((float)qr[k4 + 2], x2, acc);
+                acc = sycl::fma((float)qr[k4 + 3], x3, acc);
+            }
+            acc = sg_sum(it, acc);
+            if (lane == 0) {
+                const float d = acc * sc[row];
+                dot_hat[row] = d;
+                const float lb = d - eps[row] * h_norm[0];
+                if (sycl::isfinite(lb)) {
+                    const uint32_t bin = hs_ordered(lb) >> 16;
+                    sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space> r(hist[bin]);
+                    r.fetch_add(1);
+                }
+            }
+        });
+    });
+}
+
+// Find threshold T where >= min_count (128) rows reach lower bound; clear histogram & reset counters
+inline void k_hs_threshold(int* hist, float* d_T, int* cnt, int* flag, int* fin, int V_target) {
+    const int min_count = sycl::min(128, V_target);
+    Q().submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<int, 1> s_sum(256, cgh);
+        sycl::local_accessor<int, 1> s_pre(256, cgh);
+        sycl::local_accessor<int, 1> s_found(1, cgh);
+        cgh.parallel_for(NR(1, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const int t = (int)it.get_local_id(0);
+            auto grp = it.get_group();
+            const int b0 = (255 - t) * 256;
+            int sum = 0;
+            for (int i = 0; i < 256; ++i) sum += hist[b0 + i];
+            s_sum[t] = sum;
+            if (t == 0) s_found[0] = -1;
+            sycl::group_barrier(grp);
+
+            if (t == 0) {
+                int run = 0;
+                for (int i = 0; i < 256; ++i) {
+                    s_pre[i] = run;
+                    run += s_sum[i];
+                    if (s_found[0] < 0 && run >= min_count) s_found[0] = i;
+                }
+                cnt[0] = 0;
+                fin[0] = 1;
+                flag[0] = (s_found[0] < 0) ? 1 : 0;
+            }
+            sycl::group_barrier(grp);
+
+            if (t == s_found[0]) {
+                int run = s_pre[t];
+                for (int i = 255; i >= 0; --i) {
+                    run += hist[b0 + i];
+                    if (run >= min_count) {
+                        d_T[0] = hs_from_ordered((uint32_t)(b0 + i) << 16);
+                        break;
+                    }
+                }
+            }
+            for (int i = 0; i < 256; ++i) hist[b0 + i] = 0;
+        });
+    });
+}
+
+// Candidates with upper bound ub >= T; finite check on every 67th row
+inline void k_hs_cand(const float* dot_hat, const float* eps, const float* h_norm,
+                      const float* d_T, int32_t* cand, int* cnt, int* fin, int V) {
+    Q().parallel_for(NR((V + 255) / 256, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        const int row = (int)it.get_global_id(0);
+        if (row >= V) return;
+        const float d = dot_hat[row];
+        if (row % 67 == 0 && !sycl::isfinite(d)) {
+            sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space> r(*fin);
+            r.fetch_and(0);
+        }
+        if (d + eps[row] * h_norm[0] >= d_T[0]) {
+            sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space> r(*cnt);
+            const int pos = r.fetch_add(1);
+            if (pos < kHsCap) cand[pos] = row;
+        }
+    });
+}
+
+// Exact logit evaluation for candidates: matches k_linear_bf16_sg16 FMA & softcap arithmetic bit-for-bit!
+template <typename WT>
+inline void k_hs_exact(const WT* W, const float* h, const int32_t* cand,
+                       const int* cnt, uint64_t* keys, float cap) {
+    const float inv = 1.0f / cap;
+    Q().parallel_for(NR(64, 128), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        const int tid = (int)it.get_local_id(0);
+        const int sub = tid >> 4;
+        const int lane = tid & 15;
+
+        const int n = sycl::min(cnt[0], kHsCap);
+        const int grid_step = (int)it.get_group_range(0) * 8;
+        for (int ci = (int)it.get_group(0) * 8 + sub; ci < n; ci += grid_step) {
+            const int row = cand[ci];
+            const WT* wp = W + (size_t)row * 2304;
+            float a = 0.0f;
+            for (int k = lane * 4; k < 2304; k += 64) {
+                float w0, w1, w2, w3;
+                if constexpr (std::is_same_v<WT, uint16_t>) {
+                    w0 = bf16_to_f32(wp[k + 0]); w1 = bf16_to_f32(wp[k + 1]);
+                    w2 = bf16_to_f32(wp[k + 2]); w3 = bf16_to_f32(wp[k + 3]);
+                } else {
+                    w0 = (float)wp[k + 0]; w1 = (float)wp[k + 1];
+                    w2 = (float)wp[k + 2]; w3 = (float)wp[k + 3];
+                }
+                const float* xp = h + k;
+                a += w0 * xp[0] + w1 * xp[1] + w2 * xp[2] + w3 * xp[3];
+            }
+            const float v = sg_sum(it, a);
+            if (lane == 0) {
+                const float val = cap * sycl::tanh(sycl::clamp(v * inv, -15.0f, 15.0f));
+                keys[ci] = ink_topk_key(val, row);
+            }
+        }
+    });
+}
+
+// Bitonic sort 2048 keys and extract Top-128
+inline void k_hs_sort(const uint64_t* keys, const int* cnt, int* flag,
+                      float* out_val, int32_t* out_idx, int* out_argmax,
+                      uint8_t* out_fin, const int* fin, int V_target) {
+    const int min_count = sycl::min(128, V_target);
+    Q().submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<uint64_t, 1> s_key(2048, cgh);
+        cgh.parallel_for(NR(1, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const int tid = (int)it.get_local_id(0);
+            const int n = cnt[0];
+            for (int i = tid; i < 2048; i += 256) {
+                s_key[i] = (i < n && i < kHsCap) ? keys[i] : 0ull;
+            }
+            sycl::group_barrier(it.get_group());
+
+            ink_topk_sort2048(s_key, it);
+
+            if (tid < 128) {
+                const uint64_t k = s_key[tid];
+                if (out_val) out_val[tid] = ink_topk_key_value(k);
+                if (out_idx) out_idx[tid] = ink_topk_key_index(k);
+            }
+            if (tid == 0) {
+                if (out_argmax) out_argmax[0] = ink_topk_key_index(s_key[0]);
+                if (out_fin && fin) out_fin[0] = (uint8_t)(fin[0] != 0 ? 1 : 0);
+                if (n > kHsCap || n < min_count) flag[0] = 1;
+            }
+        });
+    });
+}
+
+// Head screening state & memory manager for SYCL
+struct HeadScreenSycl {
+    int8_t* d_q8 = nullptr;       // [V * 2304]
+    float* d_sc = nullptr;        // [V]
+    float* d_eps = nullptr;       // [V]
+    float* d_dot = nullptr;       // [V]
+    int* d_hist = nullptr;        // [kHsBins = 65536]
+    float* d_T = nullptr;         // [1]
+    float* d_hn = nullptr;        // [1]
+    int32_t* d_cand = nullptr;    // [kHsCap = 2048]
+    uint64_t* d_keys = nullptr;   // [kHsCap = 2048]
+    int* d_misc = nullptr;        // [8] {cnt, flag, fin, ...}
+    int* h_misc = nullptr;        // host pinned [8]
+
+    int V = 0;
+    bool ready = false;
+    bool index_built = false;
+    long calls = 0, fallbacks = 0, cand_sum = 0;
+
+    bool ensure(int v) {
+        if (ready && V == v) return true;
+        free_all();
+        V = v;
+        auto& q = Q();
+        d_q8 = sycl::malloc_device<int8_t>((size_t)V * 2304, q);
+        d_sc = sycl::malloc_device<float>(V, q);
+        d_eps = sycl::malloc_device<float>(V, q);
+        d_dot = sycl::malloc_device<float>(V, q);
+        d_hist = sycl::malloc_device<int>(kHsBins, q);
+        d_T = sycl::malloc_device<float>(1, q);
+        d_hn = sycl::malloc_device<float>(1, q);
+        d_cand = sycl::malloc_device<int32_t>(kHsCap, q);
+        d_keys = sycl::malloc_device<uint64_t>(kHsCap, q);
+        d_misc = sycl::malloc_device<int>(8, q);
+        h_misc = sycl::malloc_host<int>(8, q);
+        if (!d_q8 || !d_sc || !d_eps || !d_dot || !d_hist || !d_T || !d_hn || !d_cand || !d_keys || !d_misc || !h_misc) {
+            free_all();
+            return false;
+        }
+        q.memset(d_hist, 0, kHsBins * sizeof(int));
+        q.memset(d_misc, 0, 8 * sizeof(int));
+        q.wait();
+        ready = true;
+        return true;
+    }
+
+    template <typename WT>
+    void ensure_index(const WT* W, int v) {
+        if (index_built && V == v) return;
+        if (!ensure(v)) return;
+        if constexpr (std::is_same_v<WT, uint16_t>) {
+            k_build_unembed_screen_bf16(W, d_q8, d_sc, d_eps, V);
+        } else {
+            k_build_unembed_screen_f32(reinterpret_cast<const float*>(W), d_q8, d_sc, d_eps, V);
+        }
+        Q().wait();
+        index_built = true;
+    }
+
+    void free_all() {
+        auto& q = Q();
+        if (d_q8) sycl::free(d_q8, q);
+        if (d_sc) sycl::free(d_sc, q);
+        if (d_eps) sycl::free(d_eps, q);
+        if (d_dot) sycl::free(d_dot, q);
+        if (d_hist) sycl::free(d_hist, q);
+        if (d_T) sycl::free(d_T, q);
+        if (d_hn) sycl::free(d_hn, q);
+        if (d_cand) sycl::free(d_cand, q);
+        if (d_keys) sycl::free(d_keys, q);
+        if (d_misc) sycl::free(d_misc, q);
+        if (h_misc) sycl::free(h_misc, q);
+        d_q8 = nullptr; d_sc = nullptr; d_eps = nullptr; d_dot = nullptr;
+        d_hist = nullptr; d_T = nullptr; d_hn = nullptr; d_cand = nullptr;
+        d_keys = nullptr; d_misc = nullptr; h_misc = nullptr;
+        ready = false; index_built = false; V = 0;
+    }
+
+    ~HeadScreenSycl() { free_all(); }
+
+    template <typename WT>
+    bool screen_top128(const WT* W, const float* d_h, float cap, int v,
+                       float* out_val, int32_t* out_idx, uint8_t* out_fin, int* out_argmax = nullptr) {
+        if (!index_built || V != v) ensure_index(W, v);
+        if (!ready || !index_built) return false;
+
+        auto& q = Q();
+        k_hs_l2norm(d_h, d_hn);
+        k_hs_pass1(d_q8, d_sc, d_eps, d_h, d_hn, d_dot, d_hist, V);
+        k_hs_threshold(d_hist, d_T, d_misc + 0, d_misc + 1, d_misc + 2, V);
+        k_hs_cand(d_dot, d_eps, d_hn, d_T, d_cand, d_misc + 0, d_misc + 2, V);
+        k_hs_exact(W, d_h, d_cand, d_misc + 0, d_keys, cap);
+        k_hs_sort(d_keys, d_misc + 0, d_misc + 1, out_val, out_idx, out_argmax, out_fin, d_misc + 2, V);
+
+        q.memcpy(h_misc, d_misc, 3 * sizeof(int)).wait();
+        ++calls;
+        cand_sum += h_misc[0];
+        if (h_misc[1] != 0) {
+            ++fallbacks;
+            return false;
+        }
+        return true;
+    }
+};
 
 }  // namespace ink_sycl
