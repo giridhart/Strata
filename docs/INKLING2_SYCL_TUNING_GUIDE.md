@@ -4,6 +4,9 @@ This guide explains how to systematically test build flags and runtime environme
 
 Every optimization flag in `engine/src/inkling2/sycl/` is **opt-in**. The default path stays unchanged until a flag is proven both parity-clean and faster on the target GPU.
 
+> [!TIP]
+> For a dedicated guide specifically focused on the **Intel Arc B580 (12 GB)** and **Inkling-2-Mini SQ-20 v2** hybrid co-execution, see **[docs/B580_INKLING2_SQ20_TUNING_GUIDE.md](B580_INKLING2_SQ20_TUNING_GUIDE.md)**, which includes pre-built platform presets and an automated sweep script (`tools/tune_b580_inkling2.sh`).
+
 ---
 
 ## 1. Ground Rules
@@ -33,7 +36,13 @@ Every optimization flag in `engine/src/inkling2/sycl/` is **opt-in**. The defaul
 
 | Env Var | Values | Default | Scope |
 |---|---|---|---|
-| `IGC_EnableGEPSimplification` | `0` | auto `0` on Xe2 | **Required on Xe2/Battlemage** to avoid IGC miscompilation / `DEVICE_LOST`. Auto-set pre-init on Linux Xe2 PCI IDs (`0xE2xx`/`0x64xx`) if unset. |
+| `IGC_EnableGEPSimplification` | `0` | auto `0` on Xe2 | **Required on Xe2/Battlemage** to avoid IGC miscompilation / `DEVICE_LOST`. Automatically gated via dynamic `libigc.so.2` version check on versions `[2.25, 2.32)`. |
+| `STRATA_INK_SYCL_MOE_SPEC` | `0` \| `1` | `0` | Dedicated SG16 MoE decode kernels for `SF4` and `MX8` (2 KiB SLM256 lookup tables, explicit 128-GRF default, 128B coalesced LSC loads). |
+| `STRATA_INK_SYCL_ESIMD_MOE` | `0` \| `1` | `0` | Zero-SLM, zero-barrier ESIMD `xmx::dpas<8, 8, fp16, fp16>` MoE prefill GEMM for `SF4` and `MX8` ($M \ge 16$). |
+| `STRATA_INK_SYCL_HEAD_SCREEN` | `0` \| `1` | `0` | Exact Cauchy-Schwarz INT8 head screening with $L_2$ error bounds. Halves unembed DRAM read traffic (**saves 461 MB/token** on $V=200058$) with bit-identical Top-128 logits. |
+| `STRATA_INK_SYCL_PREFILL_CHUNK` | `1024` \| `2048` \| `4096` | auto | Decoupled prefill chunk override on Battlemage to use intra-chunk SWA staging (`b_k_chunk`/`b_v_chunk`), reducing 4K prefill PCIe passes from 8 down to 1–2. |
+| `STRATA_INK_SYCL_HYBRID_GRAPH` | `0` \| `1` | `0` | Graph-captured Level Zero uncached device doorbell for hybrid decode. Keeps hybrid CPU/GPU MoE decode inside `command_graph` across 48 visits with zero host sync bubbles. |
+| `STRATA_INK_TAIL_SKIP` | `off` \| `turbo` \| `turbo-max` \| custom | `off` | Opt-in router tail-skip. Prunes low-confidence tail experts (e.g. rank 7–8 with share $\le 8\%$ on late layers). Speeds router by 29–32% and skips cold expert GEMV/PCIe transfers. |
 | `STRATA_INK_SYCL_MOE_VEC` | `0` \| `1` | `0` | Vectorized MoE `w13` + `w2` (`SF4` `uint2`+branchless `e2m1_fast`, `MX8` coalesced `uchar16` with hoisted FP8 dequant, templated `S2..S8`). |
 | `STRATA_INK_SYCL_KREG` | `1` \| `2` \| `4` | `1` | Multi-row-per-subgroup dense decode GEMV (`Q8_ROW` dp4a, `MX8`, `S2..S8`) with `M==1` decode specialization. |
 | `STRATA_INK_SYCL_STREAM_L3` | `0` \| `1` | `0` | L3 `cache_mode::streaming` `annotated_ptr` weight loads in dense decode GEMV (prevents weight streaming from evicting activations/KV from L3). |
