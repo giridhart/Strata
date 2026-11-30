@@ -422,6 +422,120 @@ static bool test_hybrid_doorbell_handshake() {
     return fails == 0;
 }
 
+static bool test_sy_prof_pf_and_perfetto() {
+    int fails = 0;
+    auto check = [&](const char* what, bool ok) {
+        if (!ok) { std::printf("[FAIL] %s\n", what); ++fails; }
+        else { std::printf("[PASS] %s\n", what); }
+    };
+
+    const std::string trace_path = "/tmp/ink_test_perfetto_trace.json";
+    std::remove(trace_path.c_str());
+
+    setenv("INK_SY_PF", "1", 1);
+    setenv("INK_SY_PERFETTO", trace_path.c_str(), 1);
+    sy_prof_reinit();
+
+    check("sy_prof_active() is true when INK_SY_PF=1", sy_prof_active());
+    check("sy_prof().pf_on is true", sy_prof().pf_on);
+    check("sy_prof().perfetto_on is true", sy_prof().perfetto_on);
+
+    auto& q = Q();
+
+    // 1. Batched speculative verify step (M = 4)
+    sy_prof_begin(4);
+    sy_prof_set_visit(0);
+    sy_prof_mark(PF_MIX);
+    q.parallel_for(sycl::range<1>(1024), [=](sycl::id<1> i) {}).wait();
+    sy_prof_mark(PF_QKV);
+    q.parallel_for(sycl::range<1>(2048), [=](sycl::id<1> i) {}).wait();
+    sy_prof_mark(PF_ATTN);
+    q.parallel_for(sycl::range<1>(2048), [=](sycl::id<1> i) {}).wait();
+    sy_prof_mark(PF_MOE);
+    q.parallel_for(sycl::range<1>(4096), [=](sycl::id<1> i) {}).wait();
+    sy_prof_set_visit(-1);
+    sy_prof_mark(PF_HEAD);
+    sy_prof_before_wait();
+    q.wait();
+    sy_prof_end();
+
+    check("sy_prof().pf_batches == 1 after 1 batched step", sy_prof().pf_batches == 1);
+    check("sy_prof().pf_tokens == 4 after M=4 step", sy_prof().pf_tokens == 4);
+    check("sy_prof().pf_step_acc[PF_MOE] > 0.0 ms", sy_prof().pf_step_acc[PF_MOE] > 0.0);
+    check("sy_prof().pf_acc[PF_MOE] > 0.0 ms", sy_prof().pf_acc[PF_MOE] > 0.0);
+
+    // 2. Batched prompt prefill step (M = 64)
+    sy_prof_begin(64);
+    sy_prof_set_visit(1);
+    sy_prof_mark(PF_MIX);
+    q.parallel_for(sycl::range<1>(4096), [=](sycl::id<1> i) {});
+    sy_prof_mark(PF_MOE);
+    q.parallel_for(sycl::range<1>(8192), [=](sycl::id<1> i) {});
+    sy_prof_set_visit(-1);
+    sy_prof_mark(PF_HEAD);
+    sy_prof_before_wait();
+    q.wait();
+    sy_prof_end();
+
+    check("sy_prof().pf_batches == 2 after prefill step", sy_prof().pf_batches == 2);
+    check("sy_prof().pf_tokens == 68 after M=64 step", sy_prof().pf_tokens == 68);
+
+    // 3. Single-token decode step (M = 1)
+    sy_prof_begin(1);
+    sy_prof_set_visit(2);
+    sy_prof_mark(PF_ROUTER);
+    q.parallel_for(sycl::range<1>(1024), [=](sycl::id<1> i) {});
+    sy_prof_mark(PF_MOE);
+    q.parallel_for(sycl::range<1>(2048), [=](sycl::id<1> i) {});
+    sy_prof_set_visit(-1);
+    sy_prof_mark(PF_HEAD);
+    sy_prof_before_wait();
+    q.wait();
+    sy_prof_end();
+
+    check("sy_prof().steps == 1 after M=1 step", sy_prof().steps == 1);
+    check("sy_prof().acc[PF_MOE] > 0.0 ms for decode", sy_prof().acc[PF_MOE] > 0.0);
+
+    // 4. Test 32-batch rolling average by simulating 30 more batched steps
+    for (int k = 0; k < 30; ++k) {
+        sy_prof_begin(4);
+        sy_prof_mark(PF_MOE);
+        q.parallel_for(sycl::range<1>(1024), [=](sycl::id<1> i) {});
+        sy_prof_mark(PF_HEAD);
+        sy_prof_before_wait();
+        q.wait();
+        sy_prof_end();
+    }
+    check("32 batched steps reached (pf_ring_count == 32)", sy_prof().pf_ring_count == 32);
+
+    // 5. Test Perfetto trace flush and file generation
+    sy_prof_perfetto_flush();
+
+    std::FILE* fp = std::fopen(trace_path.c_str(), "r");
+    check("Perfetto trace file created", fp != nullptr);
+    if (fp) {
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        check("Perfetto trace file is non-empty (>100 bytes)", sz > 100);
+        std::vector<char> buf((size_t)sz + 1, 0);
+        std::fseek(fp, 0, SEEK_SET);
+        std::fread(buf.data(), 1, (size_t)sz, fp);
+        std::fclose(fp);
+        std::string content(buf.data());
+        check("Perfetto JSON contains traceEvents", content.find("\"traceEvents\"") != std::string::npos);
+        check("Perfetto JSON contains process_name", content.find("\"process_name\"") != std::string::npos);
+        check("Perfetto JSON contains moe phase", content.find("\"moe\"") != std::string::npos);
+        check("Perfetto JSON contains prefill category", content.find("\"prefill\"") != std::string::npos);
+        check("Perfetto JSON contains decode category", content.find("\"decode\"") != std::string::npos);
+        std::remove(trace_path.c_str());
+    }
+
+    unsetenv("INK_SY_PF");
+    unsetenv("INK_SY_PERFETTO");
+    sy_prof_reinit();
+    return fails == 0;
+}
+
 int main() {
     const auto dev = Q().get_device();
     std::printf("=== inkling2_graph_limit_test on %s ===\n",
@@ -432,6 +546,7 @@ int main() {
     ok &= test_prefill_chunk_and_igc();
     ok &= test_bounded_graph_lru();
     ok &= test_hybrid_doorbell_handshake();
+    ok &= test_sy_prof_pf_and_perfetto();
 
     std::printf("\n=== inkling2_graph_limit_test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;

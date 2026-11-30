@@ -825,7 +825,7 @@ struct InkSyRunner {
                                 (M == 4 || M == 5 || M == 6 || M == 8 || M == 12 || M == 16));
         // Allow graph capture for logits_mode <= 2 (including candidate-mode decode & DFlash2 verify!)
         // Exclude swa_ring_wraps chunks because swa_chunk_pos0 is baked into kernel args per call.
-        const bool graph_ok = want_graph && !graph_failed && graph_m_ok && !dbg && !sy_prof().on &&
+        const bool graph_ok = want_graph && !graph_failed && graph_m_ok && !dbg && !sy_prof_active() &&
                               (!hybrid.active || (M == 1 && ink_sycl_hybrid_graph_enabled())) &&
                               !(mod->ep2_active && mod->q_peer) && logits_mode <= 2 && !out_taps4_host &&
                               !swa_ring_wraps && !(is_img_host && img_emb_host);
@@ -860,6 +860,7 @@ struct InkSyRunner {
         int prelude_n_blocks = 0;
 
         auto run_visit = [&](int ip, int visit, int visit_pass, bool has_msgs) {
+            sy_prof_set_visit(visit);
             if ((record_dspark_ctx && (use_dspark || use_dflash2)) || out_taps4_host != nullptr) {
                 const int taps3[3] = { (use_dflash2 || out_taps4_host != nullptr) ? 5 : c.dspark_taps[0],
                                        (use_dflash2 || out_taps4_host != nullptr) ? 23 : c.dspark_taps[1],
@@ -1318,6 +1319,7 @@ struct InkSyRunner {
 
         // 4. Coda (18..23)
         for (int ip = c.core_end; ip < c.n_phys; ++ip) run_visit(ip, visit++, 0, false);
+        sy_prof_set_visit(-1);
 
         // 5. Final Output Attention-Residual + model.llm.norm
         k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.output_query"), b_h_out, n_blocks, block_stride, M, 1);

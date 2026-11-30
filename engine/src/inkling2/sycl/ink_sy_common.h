@@ -151,16 +151,41 @@ inline std::vector<sycl::device> enum_gpu_devices() {
     return filtered;
 }
 
+inline bool sy_prof_queue_profiling_enabled() noexcept {
+    const char* p = std::getenv("INK_SY_PROF");
+    const char* pf = std::getenv("INK_SY_PF");
+    const char* perf = std::getenv("INK_SY_PERFETTO");
+    const char* perf2 = std::getenv("STRATA_INK_PERFETTO");
+    const char* t = std::getenv("INK_SY_TIMING");
+    return (p && p[0] && p[0] != '0') ||
+           (pf && pf[0] && pf[0] != '0') ||
+           (perf && perf[0] && perf[0] != '0') ||
+           (perf2 && perf2[0] && perf2[0] != '0') ||
+           (t && t[0] && t[0] != '0');
+}
+
 inline sycl::queue& Q() {
     static sycl::queue q = [] {
         ensure_l0_v1_default();
         auto devs = enum_gpu_devices();
+        sycl::property_list props = sy_prof_queue_profiling_enabled()
+            ? sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}
+            : sycl::property_list{sycl::property::queue::in_order()};
         if (!devs.empty()) {
             const int idx = std::min(std::max(primary_gpu_index(), 0), (int)devs.size() - 1);
-            return sycl::queue{devs[idx], sycl::property_list{sycl::property::queue::in_order()}};
+            return sycl::queue{devs[idx], props};
         }
-        return sycl::queue{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()}};
+        return sycl::queue{sycl::gpu_selector_v, props};
     }();
+    const bool want_prof = sy_prof_queue_profiling_enabled();
+    const bool has_prof = q.has_property<sycl::property::queue::enable_profiling>();
+    if (want_prof != has_prof) {
+        try { q.wait(); } catch (...) {}
+        sycl::property_list props = want_prof
+            ? sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}
+            : sycl::property_list{sycl::property::queue::in_order()};
+        q = sycl::queue{q.get_context(), q.get_device(), props};
+    }
     return q;
 }
 
@@ -258,7 +283,10 @@ inline sycl::queue& Q_copy() {
             }
         }
 #endif
-        return sycl::queue{Q().get_context(), Q().get_device(), sycl::property_list{sycl::property::queue::in_order()}};
+        sycl::property_list props = sy_prof_queue_profiling_enabled()
+            ? sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}
+            : sycl::property_list{sycl::property::queue::in_order()};
+        return sycl::queue{Q().get_context(), Q().get_device(), props};
     }();
     return qc;
 }
@@ -269,86 +297,356 @@ inline const IntelArcCfg& arc_cfg() {
     return intelarc_cfg(Q().get_device(), primary_gpu_index());
 }
 
-// Decode step profiler (off by default; every call below is a single bool test when off).
-//   INK_SY_TIMING=1  host submit time vs total time per decode step (no extra waits)
-//   INK_SY_PROF=1    wait() after each phase group: wall time per group, summed over decode steps
-//   INK_SY_PROF=2    the same plus finer marks inside the mix and router groups (fx_*: residual copy, attention-residual mix, controller
-//                    concat, controller down linear, controller apply, norm, gate linear, top-k); each mark costs one wait(), so the
-//                    summary also prints the measured cost of an empty wait() and the number of marks per step
-// Only single-token steps (M == 1) are counted. A summary goes to stderr every 64 steps.
+// Step profiler for single-token decode (M == 1) and batched prefill / verify (M > 1).
+//   INK_SY_PROF=1|2     Phase group profiling for decode steps (1 = group, 2 = fine marks fx_*)
+//   INK_SY_PF=1|2       Prefill and verify phase split for batched steps (M > 1) + decode
+//   INK_SY_TIMING=1     Host submit time vs total time per step (no extra waits)
+//   INK_SY_PERFETTO=p   Export Chrome/Perfetto Trace Event JSON file to path p (ui.perfetto.dev)
+//
+// By default, profiling records non-blocking device barrier events (ext_oneapi_submit_barrier)
+// into an in-order queue created with enable_profiling, avoiding host wait roundtrip inflation.
+// When profiling is active, SYCL command_graph capture is strictly refused.
 enum SyProfCat { PF_MIX = 0, PF_QKV, PF_SCONV, PF_ATTN, PF_WO, PF_ROUTER, PF_MOE, PF_TAILV, PF_HEAD,
                  FX_RES, FX_ARM, FX_CCAT, FX_CLIN, FX_CAPP, FX_NORM, FX_MARM, FX_MCCAT, FX_MCLIN, FX_MCAPP, FX_MNORM, FX_GATE, FX_TOPK, PF_N };
+
+struct SyProfMarkEv {
+    sycl::event ev;
+    int cat = -1;
+    int visit = -1;
+    int M = 1;
+};
+
+struct SyPerfettoTraceEvent {
+    std::string name;
+    std::string cat;
+    uint64_t ts_us = 0;
+    uint64_t dur_us = 0;
+    int pid = 1;
+    int tid = 0;
+    int visit = -1;
+    int M = 1;
+    long step = 0;
+};
+
+struct PfBatchRecord {
+    double total_ms = 0.0;
+    int M = 0;
+    double phase_ms[PF_N] = {};
+};
+
 struct SyProf {
-    bool on = false, timing = false, step = false, fine = false;
+    bool on = false;              // INK_SY_PROF=1|2
+    bool pf_on = false;           // INK_SY_PF=1|2
+    bool timing = false;          // INK_SY_TIMING=1
+    bool step_active = false;
+    bool is_decode = false;
+    bool fine = false;
+    bool use_device_events = true;
+
+    int cur_M = 1;
+    int cur_visit = -1;
     double last = 0.0, t_enter = 0.0, t_submit = 0.0;
+
+    // Decode (M == 1) statistics
     double acc[PF_N] = {};
     long cnt[PF_N] = {};
     double sum_submit = 0.0, sum_total = 0.0;
     long steps = 0;
+
+    // Prefill & verify (M > 1) statistics
+    double pf_acc[PF_N] = {};
+    long pf_cnt[PF_N] = {};
+    double pf_step_acc[PF_N] = {};
+    long pf_batches = 0;
+    long pf_tokens = 0;
+    double pf_sum_total = 0.0;
+    double pf_sum_submit = 0.0;
+
+    // Rolling 32-batch window for verify / batched steps
+    PfBatchRecord pf_ring_32[32] = {};
+    int pf_ring_count = 0;
+
+    // Non-blocking device barrier events
+    std::vector<SyProfMarkEv> ev_marks;
+
+    // Perfetto trace capture
+    bool perfetto_on = false;
+    bool perfetto_flushed = false;
+    std::string perfetto_path;
+    uint64_t perfetto_base_ns = 0;
+    std::vector<SyPerfettoTraceEvent> perfetto_events;
+
+    void init_env() {
+        const char* e = std::getenv("INK_SY_PROF");
+        on = e && (e[0] == '1' || e[0] == '2');
+        const char* ep = std::getenv("INK_SY_PF");
+        pf_on = ep && (ep[0] == '1' || ep[0] == '2');
+        fine = (e && e[0] == '2') || (ep && ep[0] == '2');
+        const char* t = std::getenv("INK_SY_TIMING");
+        timing = (t && t[0] == '1') || on || pf_on;
+
+        const char* sync = std::getenv("INK_SY_PROF_SYNC");
+        use_device_events = !(sync && sync[0] == '1');
+
+        const char* p1 = std::getenv("INK_SY_PERFETTO");
+        const char* p2 = std::getenv("STRATA_INK_PERFETTO");
+        const char* p_path = (p1 && p1[0]) ? p1 : p2;
+        if (p_path && p_path[0] && p_path[0] != '0') {
+            perfetto_on = true;
+            std::string s(p_path);
+            perfetto_path = (s == "1" || s == "true" || s == "on") ? "strata_inkling_perfetto.json" : s;
+        } else {
+            perfetto_on = false;
+            perfetto_path.clear();
+        }
+    }
 };
+
+inline void sy_prof_perfetto_flush();
+
 inline SyProf& sy_prof() {
     static SyProf p = [] {
         SyProf q;
-        const char* e = std::getenv("INK_SY_PROF");
-        q.on = e && (e[0] == '1' || e[0] == '2');
-        q.fine = e && e[0] == '2';
-        const char* t = std::getenv("INK_SY_TIMING");
-        q.timing = (t && t[0] == '1') || q.on;
+        q.init_env();
+        if (q.perfetto_on) {
+            std::atexit(sy_prof_perfetto_flush);
+        }
         return q;
     }();
     return p;
 }
+
+inline void sy_prof_reinit() {
+    sy_prof().init_env();
+}
+
+inline bool sy_prof_active() noexcept {
+    const SyProf& p = sy_prof();
+    return p.on || p.pf_on || p.perfetto_on || p.timing;
+}
+
+inline void sy_prof_perfetto_flush() {
+    SyProf& p = sy_prof();
+    if (!p.perfetto_on || p.perfetto_flushed || p.perfetto_events.empty()) return;
+    p.perfetto_flushed = true;
+    std::FILE* fp = std::fopen(p.perfetto_path.c_str(), "w");
+    if (!fp) {
+        std::fprintf(stderr, "[ink_sy_perfetto] Error opening %s for writing\n", p.perfetto_path.c_str());
+        return;
+    }
+    std::fprintf(fp, "{\n  \"traceEvents\": [\n");
+    std::fprintf(fp, "    {\"name\": \"process_name\", \"ph\": \"M\", \"pid\": 1, \"args\": {\"name\": \"Strata Inkling2 SYCL\"}},\n");
+    std::fprintf(fp, "    {\"name\": \"thread_name\", \"ph\": \"M\", \"pid\": 1, \"tid\": 0, \"args\": {\"name\": \"Intel Arc Xe2 GPU Stream\"}},\n");
+    std::fprintf(fp, "    {\"name\": \"thread_name\", \"ph\": \"M\", \"pid\": 1, \"tid\": 1, \"args\": {\"name\": \"Host Submission\"}}");
+
+    for (const auto& ev : p.perfetto_events) {
+        std::fprintf(fp, ",\n    {\"name\": \"%s\", \"cat\": \"%s\", \"ph\": \"X\", \"ts\": %llu, \"dur\": %llu, \"pid\": %d, \"tid\": %d, "
+                         "\"args\": {\"visit\": %d, \"M\": %d, \"step\": %ld}}",
+                     ev.name.c_str(), ev.cat.c_str(),
+                     (unsigned long long)ev.ts_us, (unsigned long long)ev.dur_us,
+                     ev.pid, ev.tid, ev.visit, ev.M, ev.step);
+    }
+    std::fprintf(fp, "\n  ]\n}\n");
+    std::fclose(fp);
+    std::fprintf(stderr, "[ink_sy_perfetto] Wrote %zu trace events to %s (open at https://ui.perfetto.dev)\n",
+                 p.perfetto_events.size(), p.perfetto_path.c_str());
+}
+
+inline void sy_prof_flush() {
+    sy_prof_perfetto_flush();
+}
+
 inline void sy_prof_begin(int M) {
     SyProf& p = sy_prof();
-    p.step = (M == 1) && (p.on || p.timing);
-    if (!p.step) return;
-    if (p.on) wait();
+    p.cur_M = M;
+    p.cur_visit = -1;
+    p.is_decode = (M == 1);
+    p.step_active = p.is_decode ? (p.on || p.pf_on || p.perfetto_on || p.timing)
+                                : (p.pf_on || p.on || p.perfetto_on);
+    if (!p.step_active) return;
+
+    std::memset(p.pf_step_acc, 0, sizeof(p.pf_step_acc));
+    if (p.use_device_events) {
+        p.ev_marks.clear();
+        try {
+            p.ev_marks.push_back({Q().ext_oneapi_submit_barrier(), -1, -1, M});
+        } catch (...) {}
+    } else if (p.on || p.pf_on) {
+        wait();
+    }
     p.t_enter = p.last = now_s();
 }
+
+inline void sy_prof_set_visit(int visit) noexcept {
+    sy_prof().cur_visit = visit;
+}
+
 inline void sy_prof_mark(int cat) {
     SyProf& p = sy_prof();
-    if (!p.step || !p.on) return;
-    wait();
-    const double t = now_s();
-    p.acc[cat] += t - p.last;
-    ++p.cnt[cat];
-    p.last = t;
+    if (!p.step_active) return;
+    if (p.use_device_events) {
+        try {
+            p.ev_marks.push_back({Q().ext_oneapi_submit_barrier(), cat, p.cur_visit, p.cur_M});
+        } catch (...) {}
+    } else {
+        wait();
+        const double t = now_s();
+        const double delta = t - p.last;
+        if (p.is_decode) {
+            p.acc[cat] += delta;
+            ++p.cnt[cat];
+        } else {
+            p.pf_acc[cat] += delta;
+            p.pf_step_acc[cat] += delta;
+            ++p.pf_cnt[cat];
+        }
+        p.last = t;
+    }
 }
-inline void sy_prof_fmark(int cat) {   // a mark of the finer groups: only with INK_SY_PROF=2
+
+inline void sy_prof_fmark(int cat) {   // a mark of the finer groups: only with INK_SY_PROF=2 or INK_SY_PF=2
     if (sy_prof().fine) sy_prof_mark(cat);
 }
+
 inline void sy_prof_before_wait() {
     SyProf& p = sy_prof();
-    if (!p.step) return;
+    if (!p.step_active) return;
     p.t_submit = now_s();
 }
+
 inline void sy_prof_end() {
     SyProf& p = sy_prof();
-    if (!p.step) return;
-    const double t = now_s();
-    p.sum_submit += p.t_submit - p.t_enter;
-    p.sum_total += t - p.t_enter;
-    ++p.steps;
-    if (p.steps % 64 == 0) {
-        const double n = (double)p.steps;
-        static const char* kNames[PF_N] = {"mix", "qkv", "sconv", "attn", "wo", "router", "moe", "tailv", "head",
-                                           "fx_res", "fx_armix", "fx_ccat", "fx_clin", "fx_capp", "fx_norm",
-                                           "fx_mlp_armix", "fx_mlp_ccat", "fx_mlp_clin", "fx_mlp_capp", "fx_mlp_norm", "fx_gate", "fx_topk"};
-        std::fprintf(stderr, "[ink_sy_prof] steps=%ld host-submit=%.2f ms total=%.2f ms per step", p.steps,
-                     p.sum_submit / n * 1e3, p.sum_total / n * 1e3);
-        if (p.on) {
-            for (int i = 0; i < PF_N; ++i) {
-                if (i >= FX_RES && p.cnt[i] == 0) continue;
-                std::fprintf(stderr, " | %s=%.2f", kNames[i], p.acc[i] / n * 1e3);
-                if (p.fine && i >= FX_RES) std::fprintf(stderr, "(%.0f marks)", (double)p.cnt[i] / n);
-            }
-            if (p.fine) {
-                const double t0 = now_s();
-                for (int i = 0; i < 200; ++i) wait();
-                std::fprintf(stderr, " | empty_wait=%.1f us", (now_s() - t0) / 200 * 1e6);
-            }
+    if (!p.step_active) return;
+    const double t_end = now_s();
+    const double t_submit_ms = (p.t_submit - p.t_enter) * 1e3;
+    const double t_total_ms = (t_end - p.t_enter) * 1e3;
+
+    static const char* kNames[PF_N] = {
+        "mix", "qkv", "sconv", "attn", "wo", "router", "moe", "tailv", "head",
+        "fx_res", "fx_armix", "fx_ccat", "fx_clin", "fx_capp", "fx_norm",
+        "fx_mlp_armix", "fx_mlp_ccat", "fx_mlp_clin", "fx_mlp_capp", "fx_mlp_norm", "fx_gate", "fx_topk"
+    };
+
+    double step_device_total_ms = 0.0;
+    if (p.use_device_events && p.ev_marks.size() >= 2) {
+        for (size_t i = 0; i + 1 < p.ev_marks.size(); ++i) {
+            try {
+                uint64_t t0 = p.ev_marks[i].ev.template get_profiling_info<sycl::info::event_profiling::command_end>();
+                uint64_t t1 = p.ev_marks[i+1].ev.template get_profiling_info<sycl::info::event_profiling::command_end>();
+                double dur_ms = (t1 > t0) ? (double)(t1 - t0) * 1e-6 : 0.0;
+                int cat = p.ev_marks[i+1].cat;
+                int visit = p.ev_marks[i+1].visit;
+                int M = p.ev_marks[i+1].M;
+                if (cat >= 0 && cat < PF_N) {
+                    step_device_total_ms += dur_ms;
+                    if (p.is_decode) {
+                        p.acc[cat] += dur_ms;
+                        ++p.cnt[cat];
+                    } else {
+                        p.pf_acc[cat] += dur_ms;
+                        p.pf_step_acc[cat] += dur_ms;
+                        ++p.pf_cnt[cat];
+                    }
+                    if (p.perfetto_on) {
+                        if (p.perfetto_base_ns == 0) p.perfetto_base_ns = t0;
+                        uint64_t ts_us = (t0 >= p.perfetto_base_ns) ? (t0 - p.perfetto_base_ns) / 1000 : 0;
+                        uint64_t dur_us = (t1 > t0) ? (t1 - t0) / 1000 : 0;
+                        p.perfetto_events.push_back({
+                            kNames[cat],
+                            p.is_decode ? "decode" : (M >= 32 ? "prefill" : "verify"),
+                            ts_us, dur_us, 1, 0, visit, M,
+                            p.is_decode ? p.steps : p.pf_batches
+                        });
+                    }
+                }
+            } catch (...) {}
         }
-        std::fprintf(stderr, "\n");
+        p.ev_marks.clear();
+    }
+
+    // Record host submission event for Perfetto on thread 1
+    if (p.perfetto_on && p.perfetto_base_ns != 0) {
+        uint64_t enter_us = (p.t_enter > 0) ? (uint64_t)(p.t_enter * 1e6) : 0;
+        uint64_t submit_dur_us = (p.t_submit > p.t_enter) ? (uint64_t)((p.t_submit - p.t_enter) * 1e6) : 0;
+        uint64_t base_us = p.perfetto_base_ns / 1000;
+        uint64_t rel_ts_us = (enter_us >= base_us) ? (enter_us - base_us) : 0;
+        p.perfetto_events.push_back({
+            p.is_decode ? "host_submit_decode" : (p.cur_M >= 32 ? "host_submit_prefill" : "host_submit_verify"),
+            "host", rel_ts_us, submit_dur_us, 1, 1, -1, p.cur_M,
+            p.is_decode ? p.steps : p.pf_batches
+        });
+    }
+
+    if (p.is_decode) {
+        p.sum_submit += (p.t_submit - p.t_enter);
+        p.sum_total += (t_end - p.t_enter);
+        ++p.steps;
+        if (p.steps % 32 == 0) {
+            const double n = (double)p.steps;
+            const double avg_ms = (p.sum_total / n) * 1e3;
+            const double tok_s = avg_ms > 0 ? (1e3 / avg_ms) : 0.0;
+            std::fprintf(stderr, "[ink_sy_prof] decode steps=%ld avg=%.2f ms (%.1f tok/s) host-submit=%.2f ms",
+                         p.steps, avg_ms, tok_s, (p.sum_submit / n) * 1e3);
+            if (p.on || p.pf_on) {
+                for (int i = 0; i < PF_N; ++i) {
+                    if (i >= FX_RES && p.cnt[i] == 0) continue;
+                    std::fprintf(stderr, " | %s=%.2f", kNames[i], (p.acc[i] / n));
+                    if (p.fine && i >= FX_RES) std::fprintf(stderr, "(%.0f marks)", (double)p.cnt[i] / n);
+                }
+            }
+            std::fprintf(stderr, "\n");
+        }
+    } else {
+        ++p.pf_batches;
+        p.pf_tokens += p.cur_M;
+        p.pf_sum_total += (t_end - p.t_enter);
+        p.pf_sum_submit += (p.t_submit - p.t_enter);
+
+        int idx = (int)((p.pf_batches - 1) % 32);
+        p.pf_ring_32[idx].total_ms = (step_device_total_ms > 0) ? step_device_total_ms : t_total_ms;
+        p.pf_ring_32[idx].M = p.cur_M;
+        for (int i = 0; i < PF_N; ++i) p.pf_ring_32[idx].phase_ms[i] = p.pf_step_acc[i];
+        if (p.pf_ring_count < 32) ++p.pf_ring_count;
+
+        // Immediate per-step prefill breakdown for chunk steps (M >= 32)
+        if (p.cur_M >= 32) {
+            const double step_ms = (step_device_total_ms > 0) ? step_device_total_ms : t_total_ms;
+            const double tok_s = step_ms > 0 ? ((double)p.cur_M / (step_ms * 1e-3)) : 0.0;
+            std::fprintf(stderr, "[ink_sy_pf] prefill step %ld tokens=%d GPU=%.2f ms (%.1f tok/s) host-submit=%.2f ms",
+                         p.pf_batches, p.cur_M, step_ms, tok_s, t_submit_ms);
+            for (int i = 0; i < PF_N; ++i) {
+                if (i >= FX_RES && !p.fine) continue;
+                if (p.pf_step_acc[i] > 0.0) {
+                    std::fprintf(stderr, " | %s=%.2f", kNames[i], p.pf_step_acc[i]);
+                }
+            }
+            std::fprintf(stderr, "\n");
+        }
+
+        // Rolling 32-batch average for speculative verify batches / batched prefill
+        if (p.pf_batches % 32 == 0) {
+            double roll_ms_sum = 0.0;
+            int roll_M_sum = 0;
+            double roll_phase_sum[PF_N] = {};
+            for (int k = 0; k < p.pf_ring_count; ++k) {
+                roll_ms_sum += p.pf_ring_32[k].total_ms;
+                roll_M_sum += p.pf_ring_32[k].M;
+                for (int i = 0; i < PF_N; ++i) roll_phase_sum[i] += p.pf_ring_32[k].phase_ms[i];
+            }
+            const double roll_avg_ms = roll_ms_sum / (double)p.pf_ring_count;
+            const double roll_avg_M = (double)roll_M_sum / (double)p.pf_ring_count;
+            const double roll_tok_s = roll_avg_ms > 0 ? (roll_avg_M / (roll_avg_ms * 1e-3)) : 0.0;
+            std::fprintf(stderr, "[ink_sy_pf] verify batches=%ld (last 32 avg=%.2f ms, M_avg=%.1f, %.1f tok/s)",
+                         p.pf_batches, roll_avg_ms, roll_avg_M, roll_tok_s);
+            for (int i = 0; i < PF_N; ++i) {
+                if (i >= FX_RES && !p.fine) continue;
+                const double ph_avg = roll_phase_sum[i] / (double)p.pf_ring_count;
+                if (ph_avg > 0.005) {
+                    std::fprintf(stderr, " | %s=%.2f", kNames[i], ph_avg);
+                }
+            }
+            std::fprintf(stderr, "\n");
+        }
     }
 }
 
@@ -1208,7 +1506,10 @@ struct InkSyclModel {
                 if (g1 < 0) g1 = (g0 == 0) ? 1 : 0;
                 try {
                     auto dev1 = all_devs[g1];
-                    q_peer = new sycl::queue(dev1, sycl::property_list{sycl::property::queue::in_order()});
+                    sycl::property_list peer_props = sy_prof_queue_profiling_enabled()
+                        ? sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}
+                        : sycl::property_list{sycl::property::queue::in_order()};
+                    q_peer = new sycl::queue(dev1, peer_props);
                     ep2_gpu0_idx = g0;
                     ep2_gpu1_idx = g1;
                     ep2_dev1_name = dev1.get_info<sycl::info::device::name>();
