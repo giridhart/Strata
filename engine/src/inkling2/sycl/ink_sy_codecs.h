@@ -2497,4 +2497,244 @@ inline void k_moe_reduce8_sg16(const float* y_pairs, float* moe_out, int M, cons
     k_moe_reduce8_sg16_q(Q(), y_pairs, moe_out, M, nullptr, topk_idx);
 }
 
+// ============================================================================
+// Opt-in Multi-Row Subgroup-Shared SWAR fp4x4 + dp4a SF4 MoE Decode + Fused Tail
+// (STRATA_INK_SYCL_MOE_DP4A=1, ported from ArcAngel fast.cpp / kernels.h, adapted
+//  to Strata's interleaved even/odd SF4 nibble layout and [3, C] ShortConv history).
+// ============================================================================
+inline bool ink_sycl_moe_dp4a_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("STRATA_INK_SYCL_MOE_DP4A");
+        return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T');
+    }();
+    return enabled;
+}
+
+// Branchless SWAR decode: 4 NVFP4 nibbles (low 4 bits of each byte) -> 4 int8 values = 2 * E2M1 in [-12, 12]
+inline int32_t ink_fp4x4_s8(uint32_t n) {
+    const uint32_t m = n & 0x07070707u;
+    const uint32_t gt4 = ((m + 0x03030303u) >> 3) & 0x01010101u;
+    const uint32_t eq7 = ((m + 0x01010101u) >> 3) & 0x01010101u;
+    const uint32_t mask = gt4 * 0xFFu;
+    const uint32_t v = m + ((m & mask) - (0x04040404u & mask)) + 2u * eq7;
+    const uint32_t neg = (0x80808080u - v) ^ 0x80808080u;
+    const uint32_t smask = ((n >> 3) & 0x01010101u) * 0xFFu;
+    return (int32_t)(v ^ ((v ^ neg) & smask));
+}
+
+// 32-element block dot of SF4 row against even/odd-permuted int8 activations (x0, x1) using dp4a_s8
+inline float ink_sf4_q8_dot32(const uint8_t* p_row, const uint8_t* sc_row, int ib,
+                              const sycl::int4 x0, const sycl::int4 x1) {
+    const sycl::uint4 w = reinterpret_cast<const sycl::uint4*>(p_row)[ib];
+    int32_t is0 = dp4a_s8(ink_fp4x4_s8(w.x()),      x0.x(), 0);
+    is0         = dp4a_s8(ink_fp4x4_s8(w.x() >> 4), x0.y(), is0);
+    is0         = dp4a_s8(ink_fp4x4_s8(w.y()),      x0.z(), is0);
+    is0         = dp4a_s8(ink_fp4x4_s8(w.y() >> 4), x0.w(), is0);
+    int32_t is1 = dp4a_s8(ink_fp4x4_s8(w.z()),      x1.x(), 0);
+    is1         = dp4a_s8(ink_fp4x4_s8(w.z() >> 4), x1.y(), is1);
+    is1         = dp4a_s8(ink_fp4x4_s8(w.w()),      x1.z(), is1);
+    is1         = dp4a_s8(ink_fp4x4_s8(w.w() >> 4), x1.w(), is1);
+    const float sc0 = e4m3_to_f32_fast(sc_row[2 * ib]);
+    const float sc1 = e4m3_to_f32_fast(sc_row[2 * ib + 1]);
+    return sc0 * (float)is0 + sc1 * (float)is1;
+}
+
+// Quantize n_elems (multiple of 32) float activations into block-32 int8 with even/odd packing matching Strata SF4 nibbles.
+// Pre-folds 0.5f into xd[b] to cancel the 2x factor in ink_fp4x4_s8!
+inline void k_quant_x_q8_1_eo_sg16_q(sycl::queue& q, const float* x, int n_elems, int8_t* xq, float* xd) {
+    const int nblk = n_elems >> 5;
+    if (nblk <= 0) return;
+    constexpr int RPG = 16;  // 256 / 16
+    const int nwg = (nblk + RPG - 1) / RPG;
+    q.parallel_for(NR(nwg, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        const auto sg = it.get_sub_group();
+        const int b = (int)it.get_group(0) * RPG + (int)sg.get_group_linear_id();
+        if (b >= nblk) return;
+        const int lane = (int)sg.get_local_linear_id();
+        const float v0 = x[32 * b + 2 * lane];
+        const float v1 = x[32 * b + 2 * lane + 1];
+        const float amax = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
+        const float d = amax * (1.0f / 127.0f);
+        const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q0 = sycl::clamp((int)sycl::rint(v0 * id), -127, 127);
+        const int q1 = sycl::clamp((int)sycl::rint(v1 * id), -127, 127);
+        const int grp4 = lane >> 2;
+        const int sub4 = lane & 3;
+        xq[32 * b + grp4 * 8 + sub4] = (int8_t)q0;
+        xq[32 * b + grp4 * 8 + 4 + sub4] = (int8_t)q1;
+        if (lane == 0) xd[b] = d * 0.5f;
+    });
+}
+
+struct InkMoeDp4aScratch {
+    int8_t* xq = nullptr;  // [2304]
+    float* xd = nullptr;   // [72]
+    int8_t* hq = nullptr;  // [8 * 1152]
+    float* hd = nullptr;   // [8 * 36]
+    InkSyDeviceArena arena;
+    void ensure() {
+        if (xq) return;
+        arena.reserve<int8_t>(2304);
+        arena.reserve<float>(72);
+        arena.reserve<int8_t>(8 * 1152);
+        arena.reserve<float>(8 * 36);
+        arena.allocate();
+        xq = arena.claim<int8_t>(2304);
+        xd = arena.claim<float>(72);
+        hq = arena.claim<int8_t>(8 * 1152);
+        hd = arena.claim<float>(8 * 36);
+    }
+};
+
+inline InkMoeDp4aScratch& moe_dp4a_scratch() {
+    static InkMoeDp4aScratch s;
+    s.ensure();
+    return s;
+}
+
+// Multi-row SG16 SF4 Gate+Up+SITU for M==1 (8 chosen experts):
+// GR=4 rows/SG, lanes 0..7 = gate rows r0..r0+3, lanes 8..15 = up rows r0..r0+3.
+// Each 32-value Q8_1 activation block is loaded once and reused across 8 weight rows (4 gate + 4 up).
+inline void k_moe_gu_situ_sf4_dp4a_sg16_q(
+    sycl::queue& q,
+    const InkSyExpertDev* ex_layer, const int* topk_idx,
+    const int8_t* xq, const float* xd, float* h_act) {
+    constexpr int GR = 4;
+    constexpr int kInter = 1152;
+    constexpr int nsg_tot = 8 * (kInter / GR);  // 2304 SGs
+    constexpr int RPG = 16;                     // 256 threads / 16
+    constexpr int nwg = nsg_tot / RPG;          // 144 WGs
+    q.parallel_for(NR(nwg, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        const auto sg = it.get_sub_group();
+        const int gid = (int)it.get_group(0) * RPG + (int)sg.get_group_linear_id();
+        const int lane = (int)sg.get_local_linear_id();
+        const int half_id = lane >> 3;  // 0 = gate, 1 = up
+        const int l8 = lane & 7;
+        const int k = gid / (kInter / GR);
+        const int r0 = (gid % (kInter / GR)) * GR;
+        const int e = topk_idx[k];
+        if (e < 0 || e >= 128) {
+            if (lane < GR) h_act[(size_t)k * kInter + r0 + lane] = 0.0f;
+            return;
+        }
+        const InkSyExpertDev ed = ex_layer[e];
+        const uint8_t* body = ed.body_ptr;
+        const float* hdr = reinterpret_cast<const float*>(body);
+        const float outer = (hdr[1] != 0.0f) ? (hdr[0] / hdr[1]) : 0.0f;
+        const uint8_t* pb = body + 16;
+        const uint8_t* sb = pb + 2654208;
+
+        const uint8_t* pr[GR];
+        const uint8_t* sr[GR];
+#pragma unroll
+        for (int r = 0; r < GR; ++r) {
+            const size_t row = (size_t)(2 * (r0 + r) + half_id);
+            pr[r] = pb + row * 1152;
+            sr[r] = sb + row * 144;
+        }
+
+        float acc[GR] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int ib = l8; ib < 72; ib += 8) {
+            const sycl::int4* xv = reinterpret_cast<const sycl::int4*>(xq + 32 * ib);
+            const sycl::int4 x0 = xv[0], x1 = xv[1];
+            const float xdb = xd[ib];
+#pragma unroll
+            for (int r = 0; r < GR; ++r) {
+                acc[r] = sycl::fma(ink_sf4_q8_dot32(pr[r], sr[r], ib, x0, x1), xdb, acc[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < GR; ++r) {
+            acc[r] += sycl::permute_group_by_xor(sg, acc[r], 4);
+            acc[r] += sycl::permute_group_by_xor(sg, acc[r], 2);
+            acc[r] += sycl::permute_group_by_xor(sg, acc[r], 1);
+            const float gg = sycl::select_from_group(sg, acc[r], 0) * outer;
+            const float uu = sycl::select_from_group(sg, acc[r], 8) * outer;
+            if (lane == r) h_act[(size_t)k * kInter + r0 + r] = situ_act(gg, uu);
+        }
+    });
+}
+
+// Multi-row SG16 SF4 Down + 8-Expert Reduce + Optional Fused 4-tap ShortConv + Residual Add for M==1:
+// DR=2 output rows/SG, one balanced run over all 8*36 = 288 blocks (exact 18 iterations/lane).
+// If sc_static_w != nullptr: fuses 4-tap ShortConv (updating sc_hist_f32 or sc_hist_bf16) + residual add into out_buf!
+// Otherwise: writes reduced MoE output directly to out_buf (fusing w2 + reduce8).
+inline void k_moe_dn_sf4_dp4a_fused_sg16_q(
+    sycl::queue& q,
+    const InkSyExpertDev* ex_layer, const int* topk_idx, const float* topk_w,
+    const int8_t* hq, const float* hd, float* out_buf,
+    const float* sc_static_w = nullptr, float* sc_hist_f32 = nullptr, uint16_t* sc_hist_bf16 = nullptr,
+    const int* slot_ids = nullptr, const float* res_in = nullptr) {
+    constexpr int DR = 2;
+    constexpr int D = 2304;
+    constexpr int kNB = 36;           // 1152 / 32
+    constexpr int nsg_tot = D / DR;   // 1152 SGs
+    constexpr int RPG = 16;           // 256 / 16
+    constexpr int nwg = nsg_tot / RPG;  // 72 WGs
+    const bool fuse_tail = (sc_static_w != nullptr && slot_ids != nullptr && res_in != nullptr);
+    q.parallel_for(NR(nwg, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        const auto sg = it.get_sub_group();
+        const int i0 = ((int)it.get_group(0) * RPG + (int)sg.get_group_linear_id()) * DR;
+        const int lane = (int)sg.get_local_linear_id();
+
+        float y[DR] = {0.0f, 0.0f};
+        for (int u = lane; u < 8 * kNB; u += 16) {
+            const int k = u / kNB;
+            const int ub = u % kNB;
+            const int e = topk_idx[k];
+            if (e < 0 || e >= 128) continue;
+            const InkSyExpertDev ed = ex_layer[e];
+            const uint8_t* body = ed.body_ptr;
+            if (!body) continue;
+            const float* hdr = reinterpret_cast<const float*>(body);
+            const float outer = (hdr[3] != 0.0f) ? (hdr[2] / hdr[3]) : 0.0f;
+            const float f = hd[u] * topk_w[k] * outer;
+            const uint8_t* pb = body + ed.dn_off;
+            const uint8_t* sb = pb + 1327104;
+            const sycl::int4* xv = reinterpret_cast<const sycl::int4*>(hq + (size_t)u * 32);
+            const sycl::int4 x0 = xv[0], x1 = xv[1];
+#pragma unroll
+            for (int r = 0; r < DR; ++r) {
+                const size_t row = (size_t)(i0 + r);
+                y[r] = sycl::fma(ink_sf4_q8_dot32(pb + row * 576, sb + row * 72, ub, x0, x1), f, y[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < DR; ++r) {
+            const float yy = sycl::reduce_over_group(sg, y[r], sycl::plus<float>());
+            if (lane == r) {
+                const int c = i0 + r;
+                if (fuse_tail) {
+                    const int slot = slot_ids[0];
+                    const float* sw = sc_static_w + (size_t)c * 4;
+                    float h0, h1, h2;
+                    if (sc_hist_bf16 != nullptr) {
+                        uint16_t* h = sc_hist_bf16 + (size_t)slot * 3 * D;
+                        h0 = bf16_to_f32(h[0 * D + c]);
+                        h1 = bf16_to_f32(h[1 * D + c]);
+                        h2 = bf16_to_f32(h[2 * D + c]);
+                        const uint32_t cb = sycl::bit_cast<uint32_t>(yy);
+                        const uint16_t yy16 = (uint16_t)((cb + 0x7FFFu + ((cb >> 16) & 1u)) >> 16);
+                        h[0 * D + c] = h[1 * D + c];
+                        h[1 * D + c] = h[2 * D + c];
+                        h[2 * D + c] = yy16;
+                    } else {
+                        float* h = sc_hist_f32 + (size_t)slot * 3 * D;
+                        h0 = h[0 * D + c];
+                        h1 = h[1 * D + c];
+                        h2 = h[2 * D + c];
+                        h[0 * D + c] = h1;
+                        h[1 * D + c] = h2;
+                        h[2 * D + c] = yy;
+                    }
+                    const float acc = h0 * sw[0] + h1 * sw[1] + h2 * sw[2] + yy * sw[3];
+                    out_buf[c] = res_in[c] + (yy + acc) * 0.4472135954999579f;
+                } else {
+                    out_buf[c] = yy;
+                }
+            }
+        }
+    });
+}
+
 }  // namespace ink_sycl

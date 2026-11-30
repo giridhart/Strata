@@ -92,6 +92,24 @@ inline float e2m1_sg16_lane_val(int lane) {
 #define INK_SY_DEV_JM_SG16 0
 #endif
 
+// Dedicated Xe2/SG16 guard for packed FP16 joint_matrix FlashAttention (safe on both spir64 JIT and BMG/LNL AOT;
+// excludes Alchemist acm_g10/g11/g12 where SIMD8 DPAS is required).
+#if defined(__SYCL_DEVICE_ONLY__) && ( \
+    (defined(__SYCL_TARGET_INTEL_GPU_BMG_G21__) && __SYCL_TARGET_INTEL_GPU_BMG_G21__ == 1) || \
+    (defined(__SYCL_TARGET_INTEL_GPU_BMG_G31__) && __SYCL_TARGET_INTEL_GPU_BMG_G31__ == 1) || \
+    (defined(__SYCL_TARGET_INTEL_GPU_LNL_M__)   && __SYCL_TARGET_INTEL_GPU_LNL_M__   == 1) || \
+    (defined(__SYCL_TARGET_INTEL_GPU_PTL_H__)   && __SYCL_TARGET_INTEL_GPU_PTL_H__   == 1) || \
+    (defined(__SYCL_TARGET_INTEL_GPU_PTL_U__)   && __SYCL_TARGET_INTEL_GPU_PTL_U__   == 1) || \
+    (defined(__SYCL_TARGET_INTEL_GPU_PVC__)     && __SYCL_TARGET_INTEL_GPU_PVC__     == 1) || \
+    (defined(STRATA_XMX_SG16) && STRATA_XMX_SG16 == 1 && \
+     (!defined(__SYCL_TARGET_INTEL_GPU_ACM_G10__) || __SYCL_TARGET_INTEL_GPU_ACM_G10__ == 0) && \
+     (!defined(__SYCL_TARGET_INTEL_GPU_ACM_G11__) || __SYCL_TARGET_INTEL_GPU_ACM_G11__ == 0) && \
+     (!defined(__SYCL_TARGET_INTEL_GPU_ACM_G12__) || __SYCL_TARGET_INTEL_GPU_ACM_G12__ == 0)))
+#define INK_SY_DEV_XMX_ATTN_SG16 1
+#else
+#define INK_SY_DEV_XMX_ATTN_SG16 0
+#endif
+
 // Native SG16 joint_matrix FP16 DPAS GEMM: Y[M, N] = X_f16[M, K] @ W_f16[N, K]^T (FP32 accum!)
 // Tile: BM=32, BN=64, BK=16 | WG = 128 threads = 8 SG16 (4 along M x 2 along N, each SG owns 8x32 = 2x(8x16) acc!)
 // Zero oneMKL linkage; strictly INK_REQD_SG16!
@@ -1389,6 +1407,349 @@ inline void k_kv_commit_swa_ring_sg16(
     });
 }
 
+// Opt-in Packed-XMX FlashAttention Prefill (STRATA_INK_SYCL_XMX_ATTN=1).
+// Uses SG16 joint_matrix FP16 DPAS (QB=16, KT=32, 3:1 GQA -> 48 rows/WG, packed ext_intel_packed K^T & V,
+// register-owned Q/O via joint_matrix_apply, SLM-staged rel_bias, unmasked interior tile fast path).
+inline bool ink_sycl_xmx_attn_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("STRATA_INK_SYCL_XMX_ATTN");
+        return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+    }();
+    return enabled;
+}
+
+inline void k_xmx_flash_relpos_gqa_sg16(
+    const float* q_buf, const float* r_buf, const float* rel_proj_pad, const float* sinks_buf,
+    const float* gate_buf,
+    const half* k_cache_f16, const half* v_cache_f16,
+    const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
+    const half* k_scale_fp8, const half* v_scale_fp8,
+    const half* k_chunk_f16, const half* v_chunk_f16, int chunk_pos0,
+    const int* slot_ids, const int* pos_buf, float* attn_out,
+    int M, int is_swa, int swa_win, int rel_extent, int kv_stride, int use_fp8) {
+#if INK_SY_HAS_JOINT_MATRIX
+    if (M <= 0) return;
+    constexpr int QB = 16;
+    constexpr int KT = 32;
+    constexpr int WG = 256;
+    constexpr int RPG = WG / 16;   // 16 SG16 sub-groups
+    constexpr int RATIO = 3;
+    constexpr int ROWS = RATIO * QB;  // 48
+    constexpr int HD = INK_HD;        // 128
+    constexpr int MT = ROWS / 8;      // 6
+    constexpr int PVT = (MT * (HD / 16)) / RPG;  // 3
+    const int nqb = (M + QB - 1) / QB;
+    const float scale = 1.0f / std::sqrt((float)HD);
+    const int swa_mask = (swa_win > 0) ? (swa_win - 1) : 1023;
+    const bool has_chunk = (k_chunk_f16 != nullptr && v_chunk_f16 != nullptr && chunk_pos0 >= 0);
+
+    Q().submit([&](sycl::handler& cgh) {
+        using Half16 = sycl::vec<half, 16>;
+        constexpr int kv_tile = (2 * HD * KT > ROWS * HD) ? (2 * HD * KT) : (ROWS * HD);  // 8192 halfs = 16 KB
+        sycl::local_accessor<Half16, 1> sKV(kv_tile / 16, cgh);
+        sycl::local_accessor<float, 1> sS(ROWS * KT, cgh);
+        sycl::local_accessor<half, 1> sP(ROWS * KT, cgh);
+        sycl::local_accessor<float, 1> sR(ROWS * 16, cgh);
+        sycl::local_accessor<float, 1> sRfar(ROWS, cgh);
+        sycl::local_accessor<float, 1> sM(ROWS, cgh), sL(ROWS, cgh), sA(ROWS, cgh);
+        sycl::local_accessor<float, 1> sRB((QB + KT) * 16, cgh);
+        cgh.parallel_for(NR((size_t)INK_NKV * nqb, WG), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            // Pin identical capture order between host and device compiler passes (prevents local_accessor arg swapping!)
+            (void)sKV; (void)sS; (void)sP; (void)sR; (void)sRfar; (void)sM; (void)sL; (void)sA; (void)sRB;
+            const auto grp = it.get_group();
+            const auto sg = it.get_sub_group();
+            const int g = (int)it.get_group(0), t = (int)it.get_local_id(0);
+            const int sgid = (int)sg.get_group_linear_id(), lane = (int)sg.get_local_linear_id();
+            const int kvh = g / nqb, qb = g % nqb;
+            const int tq0 = qb * QB, nu = sycl::min(QB, M - tq0);
+            const int h0 = kvh * RATIO;
+            const int slot = slot_ids[0], pos0 = pos_buf[0];
+            const size_t slot_base = (size_t)slot * kv_stride;
+
+            half* kv = reinterpret_cast<half*>(sKV.template get_multi_ptr<sycl::access::decorated::no>().get());
+            for (int i = t; i < ROWS * HD; i += WG) {
+                const int r = i / HD, d = i % HD, j = r / QB, u = r % QB;
+                kv[i] = (half)(u < nu ? q_buf[((size_t)(tq0 + u) * INK_NH + (h0 + j)) * HD + d] * scale : 0.0f);
+            }
+            for (int i = t; i < ROWS * 16; i += WG) {
+                const int r = i >> 4, k = i & 15, j = r / QB, u = r % QB;
+                sR[i] = (u < nu) ? r_buf[((size_t)(tq0 + u) * INK_NH + (h0 + j)) * 16 + k] : 0.0f;
+            }
+            for (int r = t; r < ROWS; r += WG) {
+                sM[r] = -INFINITY;
+                sL[r] = 0.0f;
+            }
+            sycl::group_barrier(grp);
+
+            // Precompute far-distance clamped RelPos bias once per row (0 for production rel_proj_pad, exact for arbitrary test data)
+            for (int r = sgid; r < ROWS; r += RPG) {
+                const float far_dot = sycl::reduce_over_group(
+                    sg, sR[r * 16 + lane] * rel_proj_pad[(size_t)lane * 1025 + rel_extent], sycl::plus<float>());
+                if (lane == 0) sRfar[r] = far_dot;
+            }
+
+            const int pfirst = pos0 + tq0, plast = pos0 + tq0 + nu - 1;
+            const int klo = is_swa ? sycl::max(0, pfirst - swa_win + 1) : 0;
+
+            using Half8 = sycl::vec<half, 8>;
+            auto load8 = [&](bool is_v, int k, int d8) -> Half8 {
+                if (has_chunk && k >= chunk_pos0 && (k - chunk_pos0) < M) {
+                    const size_t coff = ((size_t)(k - chunk_pos0) * INK_NKV + kvh) * HD + d8;
+                    return *reinterpret_cast<const Half8*>((is_v ? v_chunk_f16 : k_chunk_f16) + coff);
+                }
+                const int kidx = is_swa ? (k & swa_mask) : k;
+                const size_t kv_off = ((slot_base + kidx) * INK_NKV + kvh) * HD + d8;
+                if (!use_fp8) {
+                    return *reinterpret_cast<const Half8*>((is_v ? v_cache_f16 : k_cache_f16) + kv_off);
+                }
+                const size_t soff = (slot_base + kidx) * INK_NKV + kvh;
+                const float sc = (float)(is_v ? v_scale_fp8[soff] : k_scale_fp8[soff]);
+                const sycl::uint2 raw = *reinterpret_cast<const sycl::uint2*>((is_v ? v_cache_fp8 : k_cache_fp8) + kv_off);
+                const uint32_t w0 = raw.x(), w1 = raw.y();
+                Half8 out;
+                out[0] = (half)(e4m3_to_f32((w0 >> 0) & 0xFFu) * sc);
+                out[1] = (half)(e4m3_to_f32((w0 >> 8) & 0xFFu) * sc);
+                out[2] = (half)(e4m3_to_f32((w0 >> 16) & 0xFFu) * sc);
+                out[3] = (half)(e4m3_to_f32((w0 >> 24) & 0xFFu) * sc);
+                out[4] = (half)(e4m3_to_f32((w1 >> 0) & 0xFFu) * sc);
+                out[5] = (half)(e4m3_to_f32((w1 >> 8) & 0xFFu) * sc);
+                out[6] = (half)(e4m3_to_f32((w1 >> 16) & 0xFFu) * sc);
+                out[7] = (half)(e4m3_to_f32((w1 >> 24) & 0xFFu) * sc);
+                return out;
+            };
+
+#if INK_SY_DEV_XMX_ATTN_SG16
+            namespace jm = sycl::ext::oneapi::experimental::matrix;
+            namespace xi = sycl::ext::intel::experimental::matrix;
+            auto pKV = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(kv);
+            auto pS = sS.template get_multi_ptr<sycl::access::decorated::no>();
+            auto pP = sP.template get_multi_ptr<sycl::access::decorated::no>();
+            const auto pKT = pKV;
+            const auto pV = pKV + HD * KT;
+
+            const bool qk = (sgid < MT * (KT / 16));
+            const int qm = sgid / (KT / 16), qn = sgid % (KT / 16);
+            jm::joint_matrix<sycl::sub_group, half, jm::use::a, 8, 16, jm::layout::row_major> qa[HD / 16];
+            if (qk) {
+#pragma unroll
+                for (int kk = 0; kk < HD / 16; ++kk) {
+                    jm::joint_matrix_load(sg, qa[kk], pKV + qm * 8 * HD + kk * 16, HD);
+                }
+            }
+            jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16> acc[PVT];
+#pragma unroll
+            for (int i = 0; i < PVT; ++i) jm::joint_matrix_fill(sg, acc[i], 0.0f);
+            sycl::group_barrier(grp);
+
+            for (int kt = klo; kt <= plast; kt += KT) {
+                // Stage K^T packed in VNNI2 (ext_intel_packed along K=HD)
+                for (int i = t; i < KT * HD / 8; i += WG) {
+                    const int j = i % KT, d8 = (i / KT) * 8;
+                    const int k = kt + j;
+                    Half8 values(half(0.0f));
+                    if (k <= plast) values = load8(false, k, d8);
+#pragma unroll
+                    for (int e = 0; e < 8; e += 2) {
+                        *reinterpret_cast<sycl::vec<half, 2>*>(&kv[(d8 + e) * KT + 2 * j]) =
+                            sycl::vec<half, 2>(values[e], values[e + 1]);
+                    }
+                }
+                // Stage V packed in VNNI2 (ext_intel_packed along K=KT consecutive key pairs)
+                for (int i = t; i < KT * HD / 16; i += WG) {
+                    const int j = 2 * (i / (HD / 8)), d8 = (i % (HD / 8)) * 8;
+                    const int k = kt + j;
+                    Half8 v0(half(0.0f)), v1(half(0.0f));
+                    if (k <= plast) v0 = load8(true, k, d8);
+                    if (k + 1 <= plast) v1 = load8(true, k + 1, d8);
+                    Half16 packed;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        packed[2 * e] = v0[e];
+                        packed[2 * e + 1] = v1[e];
+                    }
+                    sKV[(HD * KT + j * HD + 2 * d8) / 16] = packed;
+                }
+                const int dlo = sycl::max(0, pfirst - (kt + KT - 1));
+                const bool has_bias = (dlo < rel_extent);
+                const bool unmasked = (!is_swa) && (!has_bias) && (nu == QB) && (kt + KT - 1 <= pfirst);
+                if (has_bias) {
+                    for (int i = t; i < (QB + KT) * 16; i += WG) {
+                        const int dist = dlo + (i >> 4), e = i & 15;
+                        sRB[i] = rel_proj_pad[(size_t)e * 1025 + sycl::min(dist, rel_extent)];
+                    }
+                }
+                sycl::group_barrier(grp);
+
+                // S = Q @ K^T on XMX
+                if (qk) {
+                    jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16> sc;
+                    jm::joint_matrix_fill(sg, sc, 0.0f);
+#pragma unroll
+                    for (int kk = 0; kk < HD / 16; ++kk) {
+                        jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::ext_intel_packed> mb;
+                        jm::joint_matrix_load(sg, mb, pKT + kk * 16 * KT + qn * 32, 2 * KT);
+                        jm::joint_matrix_mad(sg, sc, qa[kk], mb, sc);
+                    }
+                    jm::joint_matrix_store(sg, sc, pS + qm * 8 * KT + qn * 16, KT, jm::layout::row_major);
+                }
+                sycl::group_barrier(grp);
+
+                // Per-row bias, causal/SWA mask, and online softmax (1 SG per row, 2 keys per lane)
+                for (int r = sgid; r < ROWS; r += RPG) {
+                    const int u = r % QB, p = pos0 + tq0 + u;
+                    const float rfar = sRfar[r];
+                    float sv[2];
+#pragma unroll
+                    for (int e2 = 0; e2 < 2; ++e2) {
+                        const int j = 2 * lane + e2, k = kt + j;
+                        float sx = -INFINITY;
+                        if (unmasked) {
+                            sx = sS[r * KT + j] + rfar;
+                        } else if (u < nu && k <= p && (!is_swa || p - k < swa_win)) {
+                            sx = sS[r * KT + j];
+                            const int dist = p - k;
+                            if (dist < rel_extent) {
+#pragma unroll
+                                for (int e = 0; e < 16; ++e) sx = sycl::fma(sRB[(dist - dlo) * 16 + e], sR[r * 16 + e], sx);
+                            } else {
+                                sx += rfar;
+                            }
+                        }
+                        sv[e2] = sx;
+                    }
+                    const float mx = sycl::reduce_over_group(sg, sycl::fmax(sv[0], sv[1]), sycl::maximum<float>());
+                    const float mo = sM[r];
+                    const float mn = sycl::fmax(mo, mx);
+                    float p0 = 0.0f, p1 = 0.0f, al = 1.0f;
+                    if (mn != -INFINITY) {
+                        p0 = (sv[0] == -INFINITY) ? 0.0f : sycl::exp(sv[0] - mn);
+                        p1 = (sv[1] == -INFINITY) ? 0.0f : sycl::exp(sv[1] - mn);
+                        al = (mo == -INFINITY) ? 0.0f : sycl::exp(mo - mn);
+                    }
+                    const float rs = sycl::reduce_over_group(sg, p0 + p1, sycl::plus<float>());
+                    sP[r * KT + 2 * lane] = (half)p0;
+                    sP[r * KT + 2 * lane + 1] = (half)p1;
+                    if (lane == 0) {
+                        sL[r] = sL[r] * al + rs;
+                        sM[r] = mn;
+                        sA[r] = al;
+                    }
+                }
+                sycl::group_barrier(grp);
+
+                // O = O * alpha + P @ V in registers
+#pragma unroll
+                for (int i = 0; i < PVT; ++i) {
+                    const int tl = sgid + i * RPG;
+                    if (tl >= MT * (HD / 16)) break;
+                    const int m = tl / (HD / 16), nn = tl % (HD / 16);
+                    xi::joint_matrix_apply(sg, acc[i], [&](float& x, size_t row, size_t) {
+                        x *= sA[m * 8 + (int)row];
+                    });
+#pragma unroll
+                    for (int kk = 0; kk < KT; kk += 16) {
+                        jm::joint_matrix<sycl::sub_group, half, jm::use::a, 8, 16, jm::layout::row_major> ma;
+                        jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::ext_intel_packed> mb;
+                        jm::joint_matrix_load(sg, ma, pP + m * 8 * KT + kk, KT);
+                        jm::joint_matrix_load(sg, mb, pV + kk * HD + nn * 32, 2 * HD);
+                        jm::joint_matrix_mad(sg, acc[i], ma, mb, acc[i]);
+                    }
+                }
+                sycl::group_barrier(grp);
+            }
+
+            // Overflow-proof sink denominator + output sigmoid gate
+            for (int r = t; r < ROWS; r += WG) {
+                const int j = r / QB, u = r % QB;
+                if (u < nu) {
+                    const float m = sM[r];
+                    const float sink = sinks_buf[(size_t)(tq0 + u) * INK_NH + (h0 + j)];
+                    const float mf = sycl::fmax(m, sink);
+                    const float sc_o = (m == -INFINITY) ? 0.0f : sycl::exp(m - mf);
+                    const float den = sL[r] * sc_o + sycl::exp(sink - mf);
+                    sA[r] = sc_o / den;
+                } else {
+                    sA[r] = 0.0f;
+                }
+            }
+            sycl::group_barrier(grp);
+
+            float* sTmp = reinterpret_cast<float*>(kv) + sgid * 128;  // 128 floats/SG in dead sKV for partial tail stores
+#pragma unroll
+            for (int i = 0; i < PVT; ++i) {
+                const int tl = sgid + i * RPG;
+                if (tl >= MT * (HD / 16)) break;
+                const int m = tl / (HD / 16), nn = tl % (HD / 16);
+                const int j = (m * 8) / QB, u0 = (m * 8) % QB, head = h0 + j;
+                xi::joint_matrix_apply(sg, acc[i], [&](float& x, size_t row, size_t col) {
+                    const int u = u0 + (int)row, d = nn * 16 + (int)col;
+                    if (u < nu) {
+                        const float gv = gate_buf[((size_t)(tq0 + u) * INK_NH + head) * HD + d];
+                        x = (x * sA[m * 8 + (int)row]) / (1.0f + sycl::exp(-gv));
+                    } else {
+                        x = 0.0f;
+                    }
+                });
+                if (u0 + 8 <= nu) {
+                    auto dst = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                        attn_out + ((size_t)(tq0 + u0) * INK_NH + head) * HD + nn * 16);
+                    jm::joint_matrix_store(sg, acc[i], dst, (size_t)INK_NH * HD, jm::layout::row_major);
+                } else if (u0 < nu) {
+                    auto pTmp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sTmp);
+                    jm::joint_matrix_store(sg, acc[i], pTmp, 16, jm::layout::row_major);
+                    sycl::group_barrier(sg);
+                    const int n_rem = nu - u0;
+                    for (int rr = 0; rr < n_rem; ++rr) {
+                        attn_out[((size_t)(tq0 + u0 + rr) * INK_NH + head) * HD + nn * 16 + lane] = sTmp[rr * 16 + lane];
+                    }
+                    sycl::group_barrier(sg);
+                }
+            }
+#else
+            (void)plast; (void)klo;
+            // Portable SG16 non-XMX fallback (e.g. acm_g10 or non-XMX build): 1 SG per row of [0..ROWS)
+            for (int r = sgid; r < ROWS; r += RPG) {
+                const int j = r / QB, u = r % QB;
+                if (u >= nu) continue;
+                const int head = h0 + j, m = tq0 + u, p = pos0 + m;
+                float qv[8], o_acc[8];
+                const float* qp = q_buf + ((size_t)m * INK_NH + head) * HD + lane * 8;
+                for (int d = 0; d < 8; ++d) { qv[d] = qp[d] * scale; o_acc[d] = 0.0f; }
+                const int ks = is_swa ? sycl::max(0, p - swa_win + 1) : 0;
+                float mm = sinks_buf[(size_t)m * INK_NH + head];
+                float ll = 1.0f;
+                for (int k = ks; k <= p; ++k) {
+                    Half8 kh8 = load8(false, k, lane * 8);
+                    Half8 vh8 = load8(true, k, lane * 8);
+                    float dt = 0.0f;
+                    for (int d = 0; d < 8; ++d) dt = sycl::fma(qv[d], (float)kh8[d], dt);
+                    float sc = sycl::reduce_over_group(sg, dt, sycl::plus<float>());
+                    const int dist = sycl::min(p - k, rel_extent);
+                    sc += sycl::reduce_over_group(sg, sR[r * 16 + lane] * rel_proj_pad[(size_t)lane * 1025 + dist], sycl::plus<float>());
+                    const float mn = sycl::fmax(mm, sc);
+                    const float corr = sycl::exp(mm - mn);
+                    const float pr = sycl::exp(sc - mn);
+                    ll = ll * corr + pr;
+                    mm = mn;
+                    for (int d = 0; d < 8; ++d) o_acc[d] = sycl::fma(o_acc[d], corr, pr * (float)vh8[d]);
+                }
+                const float il = 1.0f / ll;
+                const float* gp = gate_buf + ((size_t)m * INK_NH + head) * HD + lane * 8;
+                float* op = attn_out + ((size_t)m * INK_NH + head) * HD + lane * 8;
+                for (int d = 0; d < 8; ++d) op[d] = (o_acc[d] * il) / (1.0f + sycl::exp(-gp[d]));
+            }
+#endif
+        });
+    });
+#else
+    (void)q_buf; (void)r_buf; (void)rel_proj_pad; (void)sinks_buf; (void)gate_buf;
+    (void)k_cache_f16; (void)v_cache_f16; (void)k_cache_fp8; (void)v_cache_fp8;
+    (void)k_scale_fp8; (void)v_scale_fp8; (void)k_chunk_f16; (void)v_chunk_f16;
+    (void)chunk_pos0; (void)slot_ids; (void)pos_buf; (void)attn_out;
+    (void)M; (void)is_swa; (void)swa_win; (void)rel_extent; (void)kv_stride; (void)use_fp8;
+#endif
+}
+
 // Unified Flash RelPos + Sink GQA Attention supporting:
 //  - FP16 KV and FP8_E4M3 KV (with per-head scales)
 //  - Intra-chunk SWA safety when M > 1024 (reads k >= chunk_pos0 directly from k_chunk_f16 / v_chunk_f16!)
@@ -1401,6 +1762,15 @@ inline void k_flash_relpos_gqa_sg16(
     const half* k_chunk_f16, const half* v_chunk_f16, int chunk_pos0,
     const int* slot_ids, const int* pos_buf, float* attn_out,
     int M, int is_swa, int swa_win, int rel_extent, int kv_stride, int use_fp8) {
+    if (M <= 0) return;
+    const bool has_chunk_top = (k_chunk_f16 != nullptr && v_chunk_f16 != nullptr && chunk_pos0 >= 0);
+    if (M == 1 && !has_chunk_top && ink_sycl_splitk_v2_enabled()) {
+        k_relpos_sink_gqa_splitk_v2_sg16(
+            q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf,
+            k_cache_f16, v_cache_f16, k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8,
+            slot_ids, pos_buf, attn_out, is_swa, swa_win, rel_extent, kv_stride, use_fp8);
+        return;
+    }
     const float scale = 1.0f / std::sqrt((float)INK_HD);
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh_m(8, h);

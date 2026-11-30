@@ -195,6 +195,18 @@ public:
         const int D = mod_.man.c.hidden;
         const int V = mod_.man.c.vocab_unpadded;
         const int cap = runner_.max_batch;
+        static const bool df2_skip_old = []() {
+            const char* e = std::getenv("STRATA_INK_SYCL_DF2_SKIP_OLD");
+            return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+        }();
+        bool single_slot_prompt = df2_skip_old && taps_out == nullptr && batch.capture_taps &&
+                                  runner_.use_dflash2 && !runner_.use_dspark && M_tot > df2_cfg::kWindow;
+        if (single_slot_prompt) {
+            const int s0 = batch.slot_ids[0];
+            for (int m = 1; m < M_tot; ++m) {
+                if (batch.slot_ids[m] != s0) { single_slot_prompt = false; break; }
+            }
+        }
 
         if (taps_out != nullptr) {
             for (int t = 0; t < 4; ++t) taps_out->taps[t].assign((size_t)M_tot * D, 0.0f);
@@ -203,6 +215,8 @@ public:
         int dst_logit_row = 0;
         for (int off = 0; off < M_tot; off += cap) {
             const int M = std::min(cap, M_tot - off);
+            const bool chunk_capture = batch.capture_taps &&
+                                       (!single_slot_prompt || (off + M > M_tot - df2_cfg::kWindow));
             if (taps_out != nullptr) chunk_taps.resize((size_t)4 * M * D);
             std::vector<uint8_t> is_img;
             std::vector<float> img_emb;
@@ -234,7 +248,7 @@ public:
 
             if (!runner_.forward_batch(batch.token_ids.data() + off, batch.slot_ids.data() + off, batch.pos.data() + off, M,
                                        any_img ? is_img.data() : nullptr, any_img ? img_emb.data() : nullptr,
-                                       mode, chunk_lg, nullptr, batch.capture_taps,
+                                       mode, chunk_lg, nullptr, chunk_capture,
                                        (mode == 2) ? want_idx.data() : nullptr, n_want,
                                        nullptr, nullptr, nullptr,
                                        taps_out ? chunk_taps.data() : nullptr)) {
@@ -265,9 +279,24 @@ public:
         out.idx.assign((size_t)n_tot_want * kInkCandidates, 0);
         out.finite.assign((size_t)n_tot_want, 1);
 
+        static const bool df2_skip_old = []() {
+            const char* e = std::getenv("STRATA_INK_SYCL_DF2_SKIP_OLD");
+            return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+        }();
+        bool single_slot_prompt = df2_skip_old && batch.capture_taps &&
+                                  runner_.use_dflash2 && !runner_.use_dspark && M_tot > df2_cfg::kWindow;
+        if (single_slot_prompt) {
+            const int s0 = batch.slot_ids[0];
+            for (int m = 1; m < M_tot; ++m) {
+                if (batch.slot_ids[m] != s0) { single_slot_prompt = false; break; }
+            }
+        }
+
         int dst_row = 0;
         for (int off = 0; off < M_tot; off += cap) {
             const int M = std::min(cap, M_tot - off);
+            const bool chunk_capture = batch.capture_taps &&
+                                       (!single_slot_prompt || (off + M > M_tot - df2_cfg::kWindow));
             std::vector<uint8_t> is_img;
             std::vector<float> img_emb;
             bool any_img = false;
@@ -291,7 +320,7 @@ public:
             const int mode = (n_want > 0) ? 2 : 0;
             if (!runner_.forward_batch(batch.token_ids.data() + off, batch.slot_ids.data() + off, batch.pos.data() + off, M,
                                        any_img ? is_img.data() : nullptr, any_img ? img_emb.data() : nullptr,
-                                       mode, nullptr, nullptr, batch.capture_taps,
+                                       mode, nullptr, nullptr, chunk_capture,
                                        (mode == 2) ? want_idx.data() : nullptr, n_want,
                                        (mode == 2) ? (out.val.data() + (size_t)dst_row * kInkCandidates) : nullptr,
                                        (mode == 2) ? (out.idx.data() + (size_t)dst_row * kInkCandidates) : nullptr,

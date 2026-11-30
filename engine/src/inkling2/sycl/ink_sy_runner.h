@@ -576,13 +576,19 @@ struct InkSyRunner {
         }();
         if (!hs_on) return false;
         const auto& unemb = mod->man.get("model.llm.unembed.weight");
-        if (unemb.fmt != FMT_BF16) return false;
         const int V_un = mod->man.c.vocab_unpadded;
-        const uint16_t* W = reinterpret_cast<const uint16_t*>(unemb.dev_ptr);
-        return hs.screen_top128(W, d_h_src, mod->man.c.logit_softcap, V_un, out_val, out_idx, out_fin, out_argmax);
+        if (unemb.fmt == FMT_BF16) {
+            const uint16_t* W = reinterpret_cast<const uint16_t*>(unemb.dev_ptr);
+            return hs.screen_top128(W, d_h_src, mod->man.c.logit_softcap, V_un, out_val, out_idx, out_fin, out_argmax);
+        }
+        if (unemb.fmt == FMT_MX8) {
+            return hs.screen_top128_mx8(unemb.dev_ptr, (int)unemb.rows(), d_h_src, mod->man.c.logit_softcap, V_un,
+                                        out_val, out_idx, out_fin, out_argmax);
+        }
+        return false;
     }
 
-    void dispatch_linear(const InkTensorInfo& ti, const float* X, float* Y, int M, int N_override = -1) {
+    void dispatch_linear(const InkTensorInfo& ti, const float* X, float* Y, int M, int N_override = -1, bool preq8 = false) {
         const int N = (N_override > 0) ? N_override : (int)ti.rows();
         const int K = (int)ti.cols();
         const auto& acfg = arc_cfg();
@@ -600,12 +606,12 @@ struct InkSyRunner {
                 break;
             case FMT_Q8ROW:
                 if (ink_sycl_esimd_gemm_enabled() && M >= 16 && (K & 31) == 0) {
-                    k_quantize_x_q8_sg16(X, M, K, xq_s8_dev, xsc_dev);
+                    if (!preq8) k_quantize_x_q8_sg16(X, M, K, xq_s8_dev, xsc_dev);
                     if (k_esimd_gemm_q8row_s8(Q(), ti.dev_ptr, N, K, (int)ti.rows(), xq_s8_dev, xsc_dev, Y, M)) break;
                 }
 #if INK_SY_HAS_JOINT_MATRIX
                 if (acfg.use_joint_matrix_xmx && M >= 16 && (K & 31) == 0) {
-                    k_quantize_x_q8_sg16(X, M, K, xq_s8_dev, xsc_dev);
+                    if (!preq8) k_quantize_x_q8_sg16(X, M, K, xq_s8_dev, xsc_dev);
                     k_jm_gemm_q8row_s8_sg16(Q(), ti.dev_ptr, N, K, (int)ti.rows(), xq_s8_dev, xsc_dev, Y, M);
                     break;
                 }
@@ -614,7 +620,7 @@ struct InkSyRunner {
                 if (M >= 16) {
                     k_gemm_q8row_sg16(ti.dev_ptr, N, K, X, Y, M, (int)ti.rows());
                 } else {
-                    k_quantize_x_q8_sg16(X, M, K, xq_s8_dev, xsc_dev);
+                    if (!preq8) k_quantize_x_q8_sg16(X, M, K, xq_s8_dev, xsc_dev);
                     if (acfg.use_vec_lsc_decode && (K & 15) == 0 && (((int)ti.rows()) & 3) == 0) {
                         k_linear_q8row_vec_dp4a_sg16(ti.dev_ptr, N, K, xq_s8_dev, xsc_dev, Y, M, (int)ti.rows());
                     } else {
@@ -790,15 +796,19 @@ struct InkSyRunner {
             last_ver_m = M;
         }
         // Check if this batch is a single-slot contiguous chunk (enables intra-chunk SWA safety
-        // for BOTH M > swa_win and 2 <= M <= swa_win when pos0 + M > swa_win!)
-        bool single_contig = (n_active_slots == 1 && M >= 2 && b_k_chunk != nullptr);
-        if (single_contig) {
+        // for BOTH M > swa_win and 2 <= M <= swa_win when pos0 + M > swa_win, and XMX FlashAttention!)
+        bool single_contig_pos = (n_active_slots == 1 && M >= 2);
+        if (single_contig_pos) {
             for (int m = 1; m < M; ++m) {
-                if (positions[m] != positions[0] + m) { single_contig = false; break; }
+                if (positions[m] != positions[0] + m) { single_contig_pos = false; break; }
             }
         }
+        const bool single_contig = single_contig_pos && (b_k_chunk != nullptr);
         const int swa_chunk_pos0 = single_contig ? positions[0] : -1;
         const bool swa_ring_wraps = single_contig && (positions[0] + M > c.swa_win);
+        const bool use_xmx_attn = single_contig_pos && M >= 16 && ink_sycl_xmx_attn_enabled() &&
+                                  Q().get_device().has(sycl::aspect::ext_intel_matrix);
+        const bool fused_visit = ink_sycl_fused_visit_enabled();
 
         // Async H2D on in-order Q() from persistent scratch_* members (eliminates 4x h2d_sync roundtrips/token)
         h2d(b_tok_ids, tok_ids, (size_t)M * 4);
@@ -878,14 +888,24 @@ struct InkSyRunner {
             if (ip == 0) d2d(b_res, b_cur, (size_t)M_stride * 4);   // for ip > 0 the mix kernel below writes the copy
             sy_prof_fmark(FX_RES);
 
-            // Attention-Residual mix before attention (ip > 0)
+            // Attention-Residual mix before attention (ip > 0) + optional fused RMSNorm when !has_msgs
+            bool pre_attn_norm_done = false;
             if (ip > 0) {
                 const int nq = is_swa ? 1 : 3;
-                k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
-                                    b_in3, n_blocks, block_stride, M, nq, b_res);
-                if (is_swa && has_msgs) {
-                    d2d(b_in3 + M_stride, b_in3, (size_t)M_stride * 4);
-                    d2d(b_in3 + 2 * M_stride, b_in3, (size_t)M_stride * 4);
+                if (fused_visit && !has_msgs) {
+                    const float* nw0 = is_swa ? tf32(p + ".attn_norm.weight") : tf32(p + ".q_input_norm.weight");
+                    const float* nw1 = is_swa ? nw0 : tf32(p + ".k_input_norm.weight");
+                    const float* nw2 = is_swa ? nw0 : tf32(p + ".v_input_norm.weight");
+                    k_attn_res_mix_norm_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
+                                             nw0, nw1, nw2, b_in3, n_blocks, block_stride, M, nq, b_res);
+                    pre_attn_norm_done = true;
+                } else {
+                    k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
+                                        b_in3, n_blocks, block_stride, M, nq, b_res);
+                    if (is_swa && has_msgs) {
+                        d2d(b_in3 + M_stride, b_in3, (size_t)M_stride * 4);
+                        d2d(b_in3 + 2 * M_stride, b_in3, (size_t)M_stride * 4);
+                    }
                 }
             } else {
                 d2d(b_in3, b_cur, (size_t)M_stride * 4);
@@ -924,13 +944,20 @@ struct InkSyRunner {
                     }
                     const float* gate_j = fuse3 ? (b_ctrl_gate + j * gate_stride) : b_ctrl_gate;
                     const std::string nkey = is_swa ? (p + ".attn_norm.weight") : (p + "." + nnames[j]);
-                    k_ctrl_apply_norm_sg16(inp, mp, gate_j,
-                                           tf32(p + ".controllers." + cnames[j] + ".gain_weight"),
-                                           tf32(p + ".controllers." + cnames[j] + ".forget_weight"),
-                                           tf32(nkey), inp, M, 1);
+                    if (fused_visit) {
+                        k_ctrl_apply_norm_vec4_sg16(inp, mp, gate_j,
+                                                    tf32(p + ".controllers." + cnames[j] + ".gain_weight"),
+                                                    tf32(p + ".controllers." + cnames[j] + ".forget_weight"),
+                                                    tf32(nkey), inp, M, 1);
+                    } else {
+                        k_ctrl_apply_norm_sg16(inp, mp, gate_j,
+                                               tf32(p + ".controllers." + cnames[j] + ".gain_weight"),
+                                               tf32(p + ".controllers." + cnames[j] + ".forget_weight"),
+                                               tf32(nkey), inp, M, 1);
+                    }
                     sy_prof_fmark(FX_CAPP);
                 }
-            } else {
+            } else if (!pre_attn_norm_done) {
                 if (is_swa) {
                     k_rms_norm_sg16(b_in3, tf32(p + ".attn_norm.weight"), b_in3, D, M);
                 } else {
@@ -947,71 +974,137 @@ struct InkSyRunner {
             const float* in_v = (is_swa && !has_msgs) ? b_in3 : (b_in3 + 2 * M_stride);
             sy_prof_mark(PF_MIX);
 
-            // Q, K, V, R, Sinks, GateAttn
-            dispatch_linear(man.get(p + ".attn.wq_du.weight"), in_q, b_q, M);
-            dispatch_linear(man.get(p + ".attn.wk_dv.weight"), in_k, b_k_raw, M);
-            dispatch_linear(man.get(p + ".attn.wv_dv.weight"), in_v, b_v_raw, M);
-            dispatch_linear(man.get(p + ".attn.wr_du.weight"), in_q, b_r, M);
-            dispatch_linear(man.get(p + ".attn.attn_sink_proj.weight"), in_q, b_sinks, M);
-            dispatch_linear(man.get(p + ".attn.gate_attn.weight"), in_q, b_gate_attn, M);
-            if (!is_swa) {
-                dispatch_linear(man.get(p + ".attn.k_sconv.weight_proj"), in_k, b_kd_taps, M);
-                dispatch_linear(man.get(p + ".attn.v_sconv.weight_proj"), in_v, b_vd_taps, M);
+            // Q, K, V, R, Sinks, GateAttn (when fused_visit, deduplicate Q8 activation quantization per unique input!)
+            if (fused_visit) {
+                const float* q8_cached_x = nullptr;
+                int q8_cached_k = 0;
+                auto dispatch_cached = [&](const InkTensorInfo& ti, const float* X, float* Y) {
+                    if (ti.fmt == FMT_Q8ROW) {
+                        const int K = (int)ti.cols();
+                        const bool hit = (q8_cached_x == X && q8_cached_k == K);
+                        if (!hit) {
+                            k_quantize_x_q8_sg16(X, M, K, xq_s8_dev, xsc_dev);
+                            q8_cached_x = X;
+                            q8_cached_k = K;
+                        }
+                        dispatch_linear(ti, X, Y, M, -1, true);
+                    } else {
+                        dispatch_linear(ti, X, Y, M);
+                    }
+                };
+                // Group by input pointer so in_q projections share 1 quantization, in_k shares 1, in_v shares 1!
+                dispatch_cached(man.get(p + ".attn.wq_du.weight"), in_q, b_q);
+                dispatch_cached(man.get(p + ".attn.wr_du.weight"), in_q, b_r);
+                dispatch_cached(man.get(p + ".attn.attn_sink_proj.weight"), in_q, b_sinks);
+                dispatch_cached(man.get(p + ".attn.gate_attn.weight"), in_q, b_gate_attn);
+                dispatch_cached(man.get(p + ".attn.wk_dv.weight"), in_k, b_k_raw);
+                if (!is_swa) dispatch_cached(man.get(p + ".attn.k_sconv.weight_proj"), in_k, b_kd_taps);
+                dispatch_cached(man.get(p + ".attn.wv_dv.weight"), in_v, b_v_raw);
+                if (!is_swa) dispatch_cached(man.get(p + ".attn.v_sconv.weight_proj"), in_v, b_vd_taps);
+            } else {
+                dispatch_linear(man.get(p + ".attn.wq_du.weight"), in_q, b_q, M);
+                dispatch_linear(man.get(p + ".attn.wk_dv.weight"), in_k, b_k_raw, M);
+                dispatch_linear(man.get(p + ".attn.wv_dv.weight"), in_v, b_v_raw, M);
+                dispatch_linear(man.get(p + ".attn.wr_du.weight"), in_q, b_r, M);
+                dispatch_linear(man.get(p + ".attn.attn_sink_proj.weight"), in_q, b_sinks, M);
+                dispatch_linear(man.get(p + ".attn.gate_attn.weight"), in_q, b_gate_attn, M);
+                if (!is_swa) {
+                    dispatch_linear(man.get(p + ".attn.k_sconv.weight_proj"), in_k, b_kd_taps, M);
+                    dispatch_linear(man.get(p + ".attn.v_sconv.weight_proj"), in_v, b_vd_taps, M);
+                }
             }
             sy_prof_mark(PF_QKV);
 
-            // 4-tap ShortConv on K & V
+            // 4-tap ShortConv on K & V + Q/R L2 clip & tau + K/V norm & store + Attention
             const float* sc_layer = mod->static_sconv_dev + (size_t)ip * InkSyModel::kSconvLayerFloats;
             const int has_dyn = is_swa ? 0 : 1;
-            if (!use_bf16_sc) {
-                k_sconv4_multi_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_k, n_active_slots, 1024, has_dyn, sc_ring_k[visit], save_ring);
-                k_sconv4_multi_sg16(b_v_raw, sc_layer + InkSyModel::kSconvVOff, b_vd_taps, sc_hist_v[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_v, n_active_slots, 1024, has_dyn, sc_ring_v[visit], save_ring);
-            } else {
-                k_sconv4_multi_bf16_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_k, n_active_slots, 1024, has_dyn, sc_ring_k16[visit], save_ring, 8);
-                k_sconv4_multi_bf16_sg16(b_v_raw, sc_layer + InkSyModel::kSconvVOff, b_vd_taps, sc_hist_v16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_v, n_active_slots, 1024, has_dyn, sc_ring_v16[visit], save_ring, 8);
-            }
-
-            // Q/R L2 clip + tau, K L2 clip + V RMSNorm + KV store
-            k_qr_clip_tau_sg16(b_q, tf32(p + ".attn.q_l2_clip.scale"),
-                               b_r, tf32(p + ".attn.rel_l2_clip.scale"),
-                               b_pos, M, is_swa ? 1 : 0);
             const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0 && b_k_chunk != nullptr &&
                                        (M > c.swa_win || swa_ring_wraps || acfg.fast || acfg.effective_chunk > 0);
             const bool use_ex_attn = use_fp8_kv || swa_use_chunk;
-            if (!use_ex_attn) {
-                k_kv_norm_store_f16_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
-                                         b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit], c.swa_win);
+            if (fused_visit && M == 1 && !use_ex_attn && !save_ring) {
+                k_qkv_post_m1_sg16(
+                    b_q, tf32(p + ".attn.q_l2_clip.scale"),
+                    b_r, tf32(p + ".attn.rel_l2_clip.scale"),
+                    b_k_raw, b_v_raw,
+                    sc_layer + InkSyModel::kSconvKOff, sc_layer + InkSyModel::kSconvVOff,
+                    b_kd_taps, b_vd_taps,
+                    use_bf16_sc ? nullptr : sc_hist_k[visit],
+                    use_bf16_sc ? nullptr : sc_hist_v[visit],
+                    use_bf16_sc ? sc_hist_k16[visit] : nullptr,
+                    use_bf16_sc ? sc_hist_v16[visit] : nullptr,
+                    kv_k[visit], kv_v[visit], b_slot_ids, b_pos,
+                    is_swa ? 1 : 0, visit_kv_stride[visit], c.swa_win);
                 sy_prof_mark(PF_SCONV);
                 k_relpos_sink_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
                                        b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
                                        b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
                                        c.swa_win, c.rel_extent, visit_kv_stride[visit]);
             } else {
-                half* kc = swa_use_chunk ? b_k_chunk : nullptr;
-                half* vc = swa_use_chunk ? b_v_chunk : nullptr;
-                k_kv_norm_store_ex_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
-                                        kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
-                                        kc, vc, b_slot_ids, b_pos, M, is_swa ? 1 : 0, c.swa_win,
-                                        visit_kv_stride[visit], use_fp8_kv ? 1 : 0, swa_use_chunk ? 1 : 0);
-                sy_prof_mark(PF_SCONV);
-                k_flash_relpos_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
-                                        b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
-                                        kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
-                                        kc, vc, (swa_use_chunk ? swa_chunk_pos0 : -1),
-                                        b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
-                                        c.swa_win, c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
-                if (swa_use_chunk) {
-                    k_kv_commit_swa_ring_sg16(kc, vc, kv_k[visit], kv_v[visit],
-                                              kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
-                                              b_slot_ids, b_pos, M, c.swa_win, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                if (!use_bf16_sc) {
+                    k_sconv4_multi_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k[visit],
+                                        b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                        b_k, n_active_slots, 1024, has_dyn, sc_ring_k[visit], save_ring);
+                    k_sconv4_multi_sg16(b_v_raw, sc_layer + InkSyModel::kSconvVOff, b_vd_taps, sc_hist_v[visit],
+                                        b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                        b_v, n_active_slots, 1024, has_dyn, sc_ring_v[visit], save_ring);
+                } else {
+                    k_sconv4_multi_bf16_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k16[visit],
+                                             b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                             b_k, n_active_slots, 1024, has_dyn, sc_ring_k16[visit], save_ring, 8);
+                    k_sconv4_multi_bf16_sg16(b_v_raw, sc_layer + InkSyModel::kSconvVOff, b_vd_taps, sc_hist_v16[visit],
+                                             b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                             b_v, n_active_slots, 1024, has_dyn, sc_ring_v16[visit], save_ring, 8);
+                }
+
+                // Q/R L2 clip + tau, K L2 clip + V RMSNorm + KV store
+                k_qr_clip_tau_sg16(b_q, tf32(p + ".attn.q_l2_clip.scale"),
+                                   b_r, tf32(p + ".attn.rel_l2_clip.scale"),
+                                   b_pos, M, is_swa ? 1 : 0);
+                if (!use_ex_attn) {
+                    k_kv_norm_store_f16_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
+                                             b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit], c.swa_win);
+                    sy_prof_mark(PF_SCONV);
+                    if (use_xmx_attn) {
+                        k_xmx_flash_relpos_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                                    b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                                                    nullptr, nullptr, nullptr, nullptr,
+                                                    nullptr, nullptr, -1,
+                                                    b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
+                                                    c.swa_win, c.rel_extent, visit_kv_stride[visit], 0);
+                    } else {
+                        k_relpos_sink_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                               b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                                               b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
+                                               c.swa_win, c.rel_extent, visit_kv_stride[visit]);
+                    }
+                } else {
+                    half* kc = swa_use_chunk ? b_k_chunk : nullptr;
+                    half* vc = swa_use_chunk ? b_v_chunk : nullptr;
+                    k_kv_norm_store_ex_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
+                                            kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                            kc, vc, b_slot_ids, b_pos, M, is_swa ? 1 : 0, c.swa_win,
+                                            visit_kv_stride[visit], use_fp8_kv ? 1 : 0, swa_use_chunk ? 1 : 0);
+                    sy_prof_mark(PF_SCONV);
+                    if (use_xmx_attn) {
+                        k_xmx_flash_relpos_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                                    b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                                                    kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                                    kc, vc, (swa_use_chunk ? swa_chunk_pos0 : -1),
+                                                    b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
+                                                    c.swa_win, c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                    } else {
+                        k_flash_relpos_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                                b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                                                kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                                kc, vc, (swa_use_chunk ? swa_chunk_pos0 : -1),
+                                                b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
+                                                c.swa_win, c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                    }
+                    if (swa_use_chunk) {
+                        k_kv_commit_swa_ring_sg16(kc, vc, kv_k[visit], kv_v[visit],
+                                                  kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                                  b_slot_ids, b_pos, M, c.swa_win, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                    }
                 }
             }
             sy_prof_mark(PF_ATTN);
@@ -1020,48 +1113,72 @@ struct InkSyRunner {
                 dbg_buf("v0_sinks", b_sinks, 24); dbg_buf("v0_attn", b_attn_out, 3072);
             }
 
-            // Output projection + attn_sconv
+            // Output projection + attn_sconv + Attention-Residual block boundary rule
             dispatch_linear(man.get(p + ".attn.wo_ud.weight"), b_attn_out, b_wo_raw, M);
-            if (!use_bf16_sc) {
-                k_sconv4_multi_sg16(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_wo, n_active_slots, D, 0, sc_ring_attn[visit], save_ring);
+            if (fused_visit && M == 1 && !save_ring && !dbg) {
+                float* blk_dst = (ip % c.block_size == 0) ? (b_blocks + (size_t)n_blocks * block_stride) : nullptr;
+                k_sconv4_add_m1_sg16(
+                    b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff,
+                    use_bf16_sc ? nullptr : sc_hist_attn[visit],
+                    use_bf16_sc ? sc_hist_attn16[visit] : nullptr,
+                    b_slot_ids, b_res, b_cur, blk_dst);
+                if (ip % c.block_size == 0) ++n_blocks;
             } else {
-                k_sconv4_multi_bf16_sg16(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_wo, n_active_slots, D, 0, sc_ring_attn16[visit], save_ring, 8);
-            }
-            if (visit == 0) { dbg_buf("v0_wo_raw", b_wo_raw, D); dbg_buf("v0_wo", b_wo, D); }
+                if (!use_bf16_sc) {
+                    k_sconv4_multi_sg16(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn[visit],
+                                        b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                        b_wo, n_active_slots, D, 0, sc_ring_attn[visit], save_ring);
+                } else {
+                    k_sconv4_multi_bf16_sg16(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn16[visit],
+                                             b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                             b_wo, n_active_slots, D, 0, sc_ring_attn16[visit], save_ring, 8);
+                }
+                if (visit == 0) { dbg_buf("v0_wo_raw", b_wo_raw, D); dbg_buf("v0_wo", b_wo, D); }
 
-            // Attention-Residual block boundary rule (matches inkling2_loop.py:418!)
-            if (ip % c.block_size == 0) {
-                d2d(b_blocks + (size_t)n_blocks * block_stride, b_res, (size_t)M_stride * 4);
-                ++n_blocks;
-                d2d(b_cur, b_wo, (size_t)M_stride * 4);
-            } else {
-                k_add_sg16(b_res, b_wo, b_cur, M_stride);
+                // Attention-Residual block boundary rule (matches inkling2_loop.py:418!)
+                if (ip % c.block_size == 0) {
+                    d2d(b_blocks + (size_t)n_blocks * block_stride, b_res, (size_t)M_stride * 4);
+                    ++n_blocks;
+                    d2d(b_cur, b_wo, (size_t)M_stride * 4);
+                } else {
+                    k_add_sg16(b_res, b_wo, b_cur, M_stride);
+                }
             }
             sy_prof_mark(PF_WO);
 
             // ---- MoE Sublayer ----
             sy_prof_fmark(FX_RES);
-            k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
-                                b_mlp_in, n_blocks, block_stride, M, 1, b_res);   // also copies b_cur to b_res (the residual of this sublayer)
-            sy_prof_fmark(FX_MARM);
-            if (has_msgs) {
-                const float* mp = b_msgs + 3 * M_stride;
-                k_ctrl_cat_rms_sg16(b_mlp_in, mp, b_cat, M);
-                sy_prof_fmark(FX_MCCAT);
-                dispatch_linear(man.get(p + ".controllers.mlp.down_weight"), b_cat, b_ctrl_gate, M);
-                sy_prof_fmark(FX_MCLIN);
-                k_ctrl_apply_norm_sg16(b_mlp_in, mp, b_ctrl_gate,
-                                       tf32(p + ".controllers.mlp.gain_weight"),
-                                       tf32(p + ".controllers.mlp.forget_weight"),
-                                       tf32(p + ".mlp_norm.weight"), b_mlp_in, M, 1);
-                sy_prof_fmark(FX_MCAPP);
+            if (fused_visit && !has_msgs) {
+                const float* mnw = tf32(p + ".mlp_norm.weight");
+                k_attn_res_mix_norm_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                                         mnw, mnw, mnw, b_mlp_in, n_blocks, block_stride, M, 1, b_res);
+                sy_prof_fmark(FX_MARM);
             } else {
-                k_rms_norm_sg16(b_mlp_in, tf32(p + ".mlp_norm.weight"), b_mlp_in, D, M);
-                sy_prof_fmark(FX_MNORM);
+                k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                                    b_mlp_in, n_blocks, block_stride, M, 1, b_res);   // also copies b_cur to b_res (the residual of this sublayer)
+                sy_prof_fmark(FX_MARM);
+                if (has_msgs) {
+                    const float* mp = b_msgs + 3 * M_stride;
+                    k_ctrl_cat_rms_sg16(b_mlp_in, mp, b_cat, M);
+                    sy_prof_fmark(FX_MCCAT);
+                    dispatch_linear(man.get(p + ".controllers.mlp.down_weight"), b_cat, b_ctrl_gate, M);
+                    sy_prof_fmark(FX_MCLIN);
+                    if (fused_visit) {
+                        k_ctrl_apply_norm_vec4_sg16(b_mlp_in, mp, b_ctrl_gate,
+                                                    tf32(p + ".controllers.mlp.gain_weight"),
+                                                    tf32(p + ".controllers.mlp.forget_weight"),
+                                                    tf32(p + ".mlp_norm.weight"), b_mlp_in, M, 1);
+                    } else {
+                        k_ctrl_apply_norm_sg16(b_mlp_in, mp, b_ctrl_gate,
+                                               tf32(p + ".controllers.mlp.gain_weight"),
+                                               tf32(p + ".controllers.mlp.forget_weight"),
+                                               tf32(p + ".mlp_norm.weight"), b_mlp_in, M, 1);
+                    }
+                    sy_prof_fmark(FX_MCAPP);
+                } else {
+                    k_rms_norm_sg16(b_mlp_in, tf32(p + ".mlp_norm.weight"), b_mlp_in, D, M);
+                    sy_prof_fmark(FX_MNORM);
+                }
             }
 
             dispatch_linear(man.get(p + ".mlp.gate.weight"), b_mlp_in, b_r_logits, M);
@@ -1071,6 +1188,7 @@ struct InkSyRunner {
             k_router_topk8_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"), b_topk_idx, b_topk_w, c.route_scale, M, ta);
             sy_prof_mark(PF_ROUTER);
 
+            bool moe_tail_fused = false;
             if (mod->ep2_active && mod->q_peer) {
                 // Dual-GPU Expert Parallelism: run GPU 1 routed experts concurrently on q_peer while GPU 0 runs its share!
                 sycl::queue& q1 = *mod->q_peer;
@@ -1258,28 +1376,59 @@ struct InkSyRunner {
             } else {
                 const int P = M * 8;
                 const int max_uniq = std::min(128, P);
-                k_moe_plan_sg16(b_topk_idx, P, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq);
                 const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * c.n_experts;
-                const int gu_fmt_hint = ink_sycl_moe_spec_enabled()
+                const int gu_fmt_uni = (ink_sycl_moe_spec_enabled() || (M == 1 && ink_sycl_moe_dp4a_enabled()))
                     ? ink_layer_uniform_gu_fmt(mod->h_ed.data() + (size_t)ip * c.n_experts, c.n_experts) : -1;
-                const int dn_fmt_hint = ink_sycl_moe_spec_enabled()
+                const int dn_fmt_uni = (ink_sycl_moe_spec_enabled() || (M == 1 && ink_sycl_moe_dp4a_enabled()))
                     ? ink_layer_uniform_dn_fmt(mod->h_ed.data() + (size_t)ip * c.n_experts, c.n_experts) : -1;
-                k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, gu_fmt_hint);
-                k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_moe_yp, dn_fmt_hint);
-                k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M, b_topk_idx);
+                if (M == 1 && ink_sycl_moe_dp4a_enabled() && gu_fmt_uni == FMT_SF4 && dn_fmt_uni == FMT_SF4) {
+                    auto& dp4a_sc = moe_dp4a_scratch();
+                    k_quant_x_q8_1_eo_sg16_q(Q(), b_mlp_in, D, dp4a_sc.xq, dp4a_sc.xd);
+                    k_moe_gu_situ_sf4_dp4a_sg16_q(Q(), ex_layer, b_topk_idx, dp4a_sc.xq, dp4a_sc.xd, b_moe_h);
+                    k_quant_x_q8_1_eo_sg16_q(Q(), b_moe_h, 8 * c.inter, dp4a_sc.hq, dp4a_sc.hd);
+                    if (!save_ring) {
+                        k_moe_dn_sf4_dp4a_fused_sg16_q(
+                            Q(), ex_layer, b_topk_idx, b_topk_w, dp4a_sc.hq, dp4a_sc.hd, b_cur,
+                            sc_layer + InkSyModel::kSconvMlpOff,
+                            use_bf16_sc ? nullptr : sc_hist_mlp[visit],
+                            use_bf16_sc ? sc_hist_mlp16[visit] : nullptr,
+                            b_slot_ids, b_res);
+                        moe_tail_fused = true;
+                    } else {
+                        k_moe_dn_sf4_dp4a_fused_sg16_q(
+                            Q(), ex_layer, b_topk_idx, b_topk_w, dp4a_sc.hq, dp4a_sc.hd, b_moe_raw);
+                    }
+                } else {
+                    k_moe_plan_sg16(b_topk_idx, P, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq);
+                    const int gu_fmt_hint = ink_sycl_moe_spec_enabled() ? gu_fmt_uni : -1;
+                    const int dn_fmt_hint = ink_sycl_moe_spec_enabled() ? dn_fmt_uni : -1;
+                    k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, gu_fmt_hint);
+                    k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_moe_yp, dn_fmt_hint);
+                    k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M, b_topk_idx);
+                }
             }
             sy_prof_mark(PF_MOE);
 
-            if (!use_bf16_sc) {
-                k_sconv4_multi_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_moe_out, n_active_slots, D, 0, sc_ring_mlp[visit], save_ring);
-            } else {
-                k_sconv4_multi_bf16_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_moe_out, n_active_slots, D, 0, sc_ring_mlp16[visit], save_ring, 8);
+            if (!moe_tail_fused) {
+                if (fused_visit && M == 1 && !save_ring) {
+                    k_sconv4_add_m1_sg16(
+                        b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff,
+                        use_bf16_sc ? nullptr : sc_hist_mlp[visit],
+                        use_bf16_sc ? sc_hist_mlp16[visit] : nullptr,
+                        b_slot_ids, b_res, b_cur, nullptr);
+                } else {
+                    if (!use_bf16_sc) {
+                        k_sconv4_multi_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp[visit],
+                                            b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                            b_moe_out, n_active_slots, D, 0, sc_ring_mlp[visit], save_ring);
+                    } else {
+                        k_sconv4_multi_bf16_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp16[visit],
+                                                 b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                                 b_moe_out, n_active_slots, D, 0, sc_ring_mlp16[visit], save_ring, 8);
+                    }
+                    k_add_sg16(b_res, b_moe_out, b_cur, M_stride);
+                }
             }
-            k_add_sg16(b_res, b_moe_out, b_cur, M_stride);
             sy_prof_mark(PF_TAILV);
             if (dbg) {
                 char tb[64];
@@ -1322,8 +1471,14 @@ struct InkSyRunner {
         sy_prof_set_visit(-1);
 
         // 5. Final Output Attention-Residual + model.llm.norm
-        k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.output_query"), b_h_out, n_blocks, block_stride, M, 1);
-        k_rms_norm_sg16(b_h_out, tf32("model.llm.norm.weight"), b_h_norm, D, M);
+        if (fused_visit) {
+            const float* fnw = tf32("model.llm.norm.weight");
+            k_attn_res_mix_norm_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.output_query"),
+                                     fnw, fnw, fnw, b_h_norm, n_blocks, block_stride, M, 1);
+        } else {
+            k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.output_query"), b_h_out, n_blocks, block_stride, M, 1);
+            k_rms_norm_sg16(b_h_out, tf32("model.llm.norm.weight"), b_h_norm, D, M);
+        }
 
         // 6. Optional DFlash 2 or dormant DSpark 4-tap ingest into context KV ring
         if (out_taps4_host != nullptr) {
@@ -1357,8 +1512,8 @@ struct InkSyRunner {
             const int V_un = c.vocab_unpadded;
             if (logits_mode == 1 && !out_cand_val) {
                 const float* x_un = b_h_norm + (size_t)(M - 1) * D;
-                if (!out_logits_host && M == 1 && head_screen_top128(x_un, b_cand_val, b_cand_idx, b_cand_fin, b_argmax)) {
-                    if (out_argmax_host && !capturing) d2h(out_argmax_host, b_argmax, 4);
+                if (!capturing && !out_logits_host && M == 1 && head_screen_top128(x_un, b_cand_val, b_cand_idx, b_cand_fin, b_argmax)) {
+                    if (out_argmax_host) d2h(out_argmax_host, b_argmax, 4);
                 } else {
                     dispatch_linear(man.get("model.llm.unembed.weight"), x_un, b_logits, 1, V_un);
                     k_softcap_sg16(b_logits, V_un, c.logit_softcap);
@@ -1384,7 +1539,7 @@ struct InkSyRunner {
                         }
                         x_src = b_h_out;
                     }
-                    if (rc == 1 && !out_logits_host && (out_cand_val && out_cand_idx && out_cand_fin) &&
+                    if (!capturing && rc == 1 && !out_logits_host && (out_cand_val && out_cand_idx && out_cand_fin) &&
                         head_screen_top128(x_src, b_cand_val, b_cand_idx, b_cand_fin, b_argmax)) {
                         d2h(out_cand_val + (size_t)r0 * 128, b_cand_val, 128 * sizeof(float));
                         d2h(out_cand_idx + (size_t)r0 * 128, b_cand_idx, 128 * sizeof(int32_t));

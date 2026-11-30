@@ -1399,6 +1399,731 @@ bool test_head_screen_parity(std::mt19937& rng) {
     return ok;
 }
 
+// ----------------------------------------------------------------------------
+// ArcAngel-ported Optimizations Parity Tests:
+//   1. Packed-XMX FlashAttention Prefill (FP16/FP8, SWA/Full, tail M=20 & M=64, intra-chunk SWA)
+//   2. Split-K V2 Decode Attention (adaptive SWA/Full, share_v, CG=8 combine, FP16 & FP8)
+//   3. SWAR fp4x4 + dp4a Multi-Row SF4 MoE + Fused ShortConv+Residual Tail
+//   4. Per-Visit Fused Ops (mix+norm, ctrl_apply vec4, qkv_post_m1, sconv4_add_m1)
+//   5. HeadScreenSycl MX8 Exact Bit-Identical Top-128 Parity
+// ----------------------------------------------------------------------------
+bool test_xmx_flash_attn_and_splitk_v2(std::mt19937& rng) {
+    bool all_ok = true;
+    std::printf("\n--- Test Packed-XMX FlashAttention & Split-K V2 Attention ---\n");
+    std::uniform_real_distribution<float> x_dist(-0.6f, 0.6f);
+
+    const int kv_stride = 2048;
+    const int swa_win = 1024;
+    const int rel_extent = 1024;
+
+    std::vector<float> h_rel(16 * 1025, 0.0f);
+    for (int r = 0; r < 16; ++r)
+        for (int d = 0; d < 1024; ++d)
+            h_rel[(size_t)r * 1025 + d] = x_dist(rng) * 0.2f;
+
+    std::vector<half> h_kc((size_t)kv_stride * INK_NKV * INK_HD);
+    std::vector<half> h_vc((size_t)kv_stride * INK_NKV * INK_HD);
+    for (auto& v : h_kc) v = (half)(x_dist(rng) * 0.5f);
+    for (auto& v : h_vc) v = (half)(x_dist(rng) * 0.5f);
+
+    // Build FP8_E4M3 KV + per-head scales from h_kc/h_vc
+    std::vector<uint8_t> h_kc_fp8(h_kc.size()), h_vc_fp8(h_vc.size());
+    std::vector<half> h_ksc((size_t)kv_stride * INK_NKV), h_vsc((size_t)kv_stride * INK_NKV);
+    for (int t = 0; t < kv_stride; ++t) {
+        for (int kh = 0; kh < INK_NKV; ++kh) {
+            float km = 1e-6f, vm = 1e-6f;
+            const size_t base = ((size_t)t * INK_NKV + kh) * INK_HD;
+            for (int d = 0; d < INK_HD; ++d) {
+                km = std::max(km, std::fabs((float)h_kc[base + d]));
+                vm = std::max(vm, std::fabs((float)h_vc[base + d]));
+            }
+            const float ks = km / 240.0f, vs = vm / 240.0f;
+            h_ksc[(size_t)t * INK_NKV + kh] = (half)ks;
+            h_vsc[(size_t)t * INK_NKV + kh] = (half)vs;
+            const float iks = 1.0f / (float)h_ksc[(size_t)t * INK_NKV + kh];
+            const float ivs = 1.0f / (float)h_vsc[(size_t)t * INK_NKV + kh];
+            for (int d = 0; d < INK_HD; ++d) {
+                h_kc_fp8[base + d] = f32_to_e4m3((float)h_kc[base + d] * iks);
+                h_vc_fp8[base + d] = f32_to_e4m3((float)h_vc[base + d] * ivs);
+            }
+        }
+    }
+
+    float* d_rel = sycl::malloc_device<float>(h_rel.size(), Q());
+    half* d_kc = sycl::malloc_device<half>(h_kc.size(), Q());
+    half* d_vc = sycl::malloc_device<half>(h_vc.size(), Q());
+    uint8_t* d_kc_fp8 = sycl::malloc_device<uint8_t>(h_kc_fp8.size(), Q());
+    uint8_t* d_vc_fp8 = sycl::malloc_device<uint8_t>(h_vc_fp8.size(), Q());
+    half* d_ksc = sycl::malloc_device<half>(h_ksc.size(), Q());
+    half* d_vsc = sycl::malloc_device<half>(h_vsc.size(), Q());
+    Q().memcpy(d_rel, h_rel.data(), h_rel.size() * sizeof(float));
+    Q().memcpy(d_kc, h_kc.data(), h_kc.size() * sizeof(half));
+    Q().memcpy(d_vc, h_vc.data(), h_vc.size() * sizeof(half));
+    Q().memcpy(d_kc_fp8, h_kc_fp8.data(), h_kc_fp8.size());
+    Q().memcpy(d_vc_fp8, h_vc_fp8.data(), h_vc_fp8.size());
+    Q().memcpy(d_ksc, h_ksc.data(), h_ksc.size() * sizeof(half));
+    Q().memcpy(d_vsc, h_vsc.data(), h_vsc.size() * sizeof(half));
+    Q().wait();
+
+    // 1. Split-K V2 Decode (M=1): SWA FP16, Full FP16 short/long, Full FP8
+    {
+        const int M = 1;
+        std::vector<float> h_q(INK_NH * INK_HD), h_r(INK_NH * INK_DREL), h_sinks(INK_NH), h_gate(INK_NH * INK_HD);
+        for (auto& v : h_q) v = x_dist(rng);
+        for (auto& v : h_r) v = x_dist(rng) * 0.25f;
+        for (auto& v : h_sinks) v = x_dist(rng);
+        for (auto& v : h_gate) v = x_dist(rng);
+
+        float* d_q = sycl::malloc_device<float>(h_q.size(), Q());
+        float* d_r = sycl::malloc_device<float>(h_r.size(), Q());
+        float* d_sinks = sycl::malloc_device<float>(h_sinks.size(), Q());
+        float* d_gate = sycl::malloc_device<float>(h_gate.size(), Q());
+        int* d_slots = sycl::malloc_device<int>(1, Q());
+        int* d_pos = sycl::malloc_device<int>(1, Q());
+        float* d_ob = sycl::malloc_device<float>(h_q.size(), Q());
+        float* d_ov2 = sycl::malloc_device<float>(h_q.size(), Q());
+        int slot0 = 0;
+        Q().memcpy(d_q, h_q.data(), h_q.size() * sizeof(float));
+        Q().memcpy(d_r, h_r.data(), h_r.size() * sizeof(float));
+        Q().memcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(float));
+        Q().memcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float));
+        Q().memcpy(d_slots, &slot0, sizeof(int));
+        Q().wait();
+
+        struct Case { const char* name; int pos; int is_swa; int use_fp8; };
+        Case cases[] = {
+            {"Split-K V2 SWA  FP16 pos=1023", 1023, 1, 0},
+            {"Split-K V2 Full FP16 pos=64  ",   64, 0, 0},
+            {"Split-K V2 Full FP16 pos=2047", 2047, 0, 0},
+            {"Split-K V2 Full FP8  pos=1535", 1535, 0, 1},
+            {"Split-K V2 SWA  FP8  pos=1200", 1200, 1, 1},
+        };
+        std::vector<float> h_ob(h_q.size()), h_ov2(h_q.size());
+        for (const auto& cs : cases) {
+            Q().memcpy(d_pos, &cs.pos, sizeof(int)).wait();
+            if (!cs.use_fp8) {
+                k_relpos_sink_gqa_sg16(d_q, d_r, d_rel, d_sinks, d_gate, d_kc, d_vc,
+                                       d_slots, d_pos, d_ob, M, cs.is_swa, swa_win, rel_extent, kv_stride);
+            } else {
+                k_flash_relpos_gqa_sg16(d_q, d_r, d_rel, d_sinks, d_gate, d_kc, d_vc,
+                                        d_kc_fp8, d_vc_fp8, d_ksc, d_vsc, nullptr, nullptr, -1,
+                                        d_slots, d_pos, d_ob, M, cs.is_swa, swa_win, rel_extent, kv_stride, 1);
+            }
+            k_relpos_sink_gqa_splitk_v2_sg16(d_q, d_r, d_rel, d_sinks, d_gate, d_kc, d_vc,
+                                             d_kc_fp8, d_vc_fp8, d_ksc, d_vsc,
+                                             d_slots, d_pos, d_ov2, cs.is_swa, swa_win, rel_extent, kv_stride, cs.use_fp8,
+                                             cs.pos + 1);
+            Q().wait_and_throw();
+            Q().memcpy(h_ob.data(), d_ob, h_ob.size() * sizeof(float));
+            Q().memcpy(h_ov2.data(), d_ov2, h_ov2.size() * sizeof(float));
+            Q().wait();
+            all_ok &= check_stats(cs.name, compare_arrays(h_ov2.data(), h_ob.data(), h_ob.size()), 1e-5f, 1e-5f);
+        }
+        sycl::free(d_q, Q()); sycl::free(d_r, Q()); sycl::free(d_sinks, Q()); sycl::free(d_gate, Q());
+        sycl::free(d_slots, Q()); sycl::free(d_pos, Q()); sycl::free(d_ob, Q()); sycl::free(d_ov2, Q());
+    }
+
+    // 2. Packed-XMX FlashAttention Prefill (M=20 tail & M=64, Full/SWA, FP16/FP8, unmasked interior tiles & SWA chunk)
+#if INK_SY_HAS_JOINT_MATRIX
+    if (Q().get_device().has(sycl::aspect::ext_intel_matrix)) {
+        struct PfCase { const char* name; int M; int pos0; int is_swa; int use_fp8; bool use_chunk; };
+        PfCase pcases[] = {
+            {"XMX FlashAttn Full FP16 M=20 pos0=0   ", 20,    0, 0, 0, false},
+            {"XMX FlashAttn Full FP16 M=64 pos0=1100", 64, 1100, 0, 0, false},
+            {"XMX FlashAttn SWA  FP16 M=64 pos0=500 ", 64,  500, 1, 0, false},
+            {"XMX FlashAttn Full FP8  M=64 pos0=256 ", 64,  256, 0, 1, false},
+            {"XMX FlashAttn SWA Chunk M=64 pos0=1000", 64, 1000, 1, 0, true},
+        };
+        for (const auto& pc : pcases) {
+            const int M = pc.M;
+            std::vector<float> h_q((size_t)M * INK_NH * INK_HD), h_r((size_t)M * INK_NH * INK_DREL);
+            std::vector<float> h_sinks((size_t)M * INK_NH), h_gate((size_t)M * INK_NH * INK_HD);
+            std::vector<int> h_slots(M, 0), h_pos(M);
+            for (int m = 0; m < M; ++m) h_pos[m] = pc.pos0 + m;
+            for (auto& v : h_q) v = x_dist(rng);
+            for (auto& v : h_r) v = x_dist(rng) * 0.25f;
+            for (auto& v : h_sinks) v = x_dist(rng);
+            for (auto& v : h_gate) v = x_dist(rng);
+
+            float* d_q = sycl::malloc_device<float>(h_q.size(), Q());
+            float* d_r = sycl::malloc_device<float>(h_r.size(), Q());
+            float* d_sinks = sycl::malloc_device<float>(h_sinks.size(), Q());
+            float* d_gate = sycl::malloc_device<float>(h_gate.size(), Q());
+            int* d_slots = sycl::malloc_device<int>(M, Q());
+            int* d_pos = sycl::malloc_device<int>(M, Q());
+            float* d_ob = sycl::malloc_device<float>(h_q.size(), Q());
+            float* d_ox = sycl::malloc_device<float>(h_q.size(), Q());
+            half* d_kch = nullptr;
+            half* d_vch = nullptr;
+            if (pc.use_chunk) {
+                std::vector<half> h_kch((size_t)M * INK_NKV * INK_HD), h_vch((size_t)M * INK_NKV * INK_HD);
+                for (auto& v : h_kch) v = (half)(x_dist(rng) * 0.5f);
+                for (auto& v : h_vch) v = (half)(x_dist(rng) * 0.5f);
+                d_kch = sycl::malloc_device<half>(h_kch.size(), Q());
+                d_vch = sycl::malloc_device<half>(h_vch.size(), Q());
+                Q().memcpy(d_kch, h_kch.data(), h_kch.size() * sizeof(half));
+                Q().memcpy(d_vch, h_vch.data(), h_vch.size() * sizeof(half));
+                Q().wait();
+            }
+            Q().memcpy(d_q, h_q.data(), h_q.size() * sizeof(float));
+            Q().memcpy(d_r, h_r.data(), h_r.size() * sizeof(float));
+            Q().memcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(float));
+            Q().memcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float));
+            Q().memcpy(d_slots, h_slots.data(), M * sizeof(int));
+            Q().memcpy(d_pos, h_pos.data(), M * sizeof(int));
+            Q().wait();
+
+            k_flash_relpos_gqa_sg16(d_q, d_r, d_rel, d_sinks, d_gate, d_kc, d_vc,
+                                    d_kc_fp8, d_vc_fp8, d_ksc, d_vsc,
+                                    d_kch, d_vch, pc.use_chunk ? pc.pos0 : -1,
+                                    d_slots, d_pos, d_ob, M, pc.is_swa, swa_win, rel_extent, kv_stride, pc.use_fp8);
+            k_xmx_flash_relpos_gqa_sg16(d_q, d_r, d_rel, d_sinks, d_gate, d_kc, d_vc,
+                                        d_kc_fp8, d_vc_fp8, d_ksc, d_vsc,
+                                        d_kch, d_vch, pc.use_chunk ? pc.pos0 : -1,
+                                        d_slots, d_pos, d_ox, M, pc.is_swa, swa_win, rel_extent, kv_stride, pc.use_fp8);
+            Q().wait_and_throw();
+
+            std::vector<float> h_ob(h_q.size()), h_ox(h_q.size());
+            Q().memcpy(h_ob.data(), d_ob, h_ob.size() * sizeof(float));
+            Q().memcpy(h_ox.data(), d_ox, h_ox.size() * sizeof(float));
+            Q().wait();
+            // FP16 DPAS Q/P conversion tolerance: ~1e-3 max_abs, ~2e-3 rel_l2
+            all_ok &= check_stats(pc.name, compare_arrays(h_ox.data(), h_ob.data(), h_ob.size()), 1e-3f, 2e-3f);
+
+            sycl::free(d_q, Q()); sycl::free(d_r, Q()); sycl::free(d_sinks, Q()); sycl::free(d_gate, Q());
+            sycl::free(d_slots, Q()); sycl::free(d_pos, Q()); sycl::free(d_ob, Q()); sycl::free(d_ox, Q());
+            if (d_kch) sycl::free(d_kch, Q());
+            if (d_vch) sycl::free(d_vch, Q());
+        }
+    }
+#endif
+
+    sycl::free(d_rel, Q()); sycl::free(d_kc, Q()); sycl::free(d_vc, Q());
+    sycl::free(d_kc_fp8, Q()); sycl::free(d_vc_fp8, Q());
+    sycl::free(d_ksc, Q()); sycl::free(d_vsc, Q());
+    return all_ok;
+}
+
+bool test_moe_sf4_dp4a_and_fused_tail(std::mt19937& rng) {
+    bool all_ok = true;
+    std::printf("\n--- Test SWAR fp4x4 + DP4A Multi-Row SF4 MoE & Fused Tail ---\n");
+
+    // 1. Exhaustive SWAR ink_fp4x4_s8 verification across all 16 nibble values in all 4 byte lanes
+    bool swar_ok = true;
+    for (uint32_t a = 0; a < 16; ++a) {
+        const uint32_t b = (a + 3) & 15, c = (a + 7) & 15, d = (a + 11) & 15;
+        const uint32_t packed = a | (b << 8) | (c << 16) | (d << 24);
+        const uint32_t got = (uint32_t)ink_fp4x4_s8(packed);
+        const int8_t g[4] = {
+            (int8_t)((got >> 0) & 0xFF), (int8_t)((got >> 8) & 0xFF),
+            (int8_t)((got >> 16) & 0xFF), (int8_t)((got >> 24) & 0xFF)
+        };
+        const uint32_t nibs[4] = {a, b, c, d};
+        for (int i = 0; i < 4; ++i) {
+            const int exp_v = (int)std::lrint(2.0f * e2m1_lut(nibs[i]));
+            if ((int)g[i] != exp_v) swar_ok = false;
+        }
+    }
+    std::printf("[%s] SWAR ink_fp4x4_s8 exact 2*E2M1 match across all 16 nibbles x 4 lanes\n", swar_ok ? "PASS" : "FAIL");
+    all_ok &= swar_ok;
+
+    // 2. End-to-end SF4 MoE w13 + w2 + reduce8 + ShortConv + Residual (including a -1 tail-skipped slot!)
+    constexpr int kPool = 4;
+    const uint32_t dn_off = 16u + 2654208u + 331776u;
+    const size_t body_bytes = dn_off + 1327104u + 165888u;
+    std::vector<std::vector<uint8_t>> h_pool(kPool, std::vector<uint8_t>(body_bytes));
+    std::vector<uint8_t*> d_pool(kPool, nullptr);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    for (int i = 0; i < kPool; ++i) {
+        auto& buf = h_pool[i];
+        float* hdr = reinterpret_cast<float*>(buf.data());
+        hdr[0] = 0.25f; hdr[1] = 1.0f;
+        hdr[2] = 0.20f; hdr[3] = 1.0f;
+        for (size_t b = 16; b < 16 + 2654208; ++b) buf[b] = (uint8_t)byte_dist(rng);
+        fill_e4m3_scales(buf, 16 + 2654208, 331776, rng);
+        for (size_t b = dn_off; b < dn_off + 1327104; ++b) buf[b] = (uint8_t)byte_dist(rng);
+        fill_e4m3_scales(buf, dn_off + 1327104, 165888, rng);
+        d_pool[i] = sycl::malloc_device<uint8_t>(body_bytes, Q());
+        Q().memcpy(d_pool[i], buf.data(), body_bytes).wait();
+    }
+    std::vector<InkSyExpertDev> h_ex(kExperts);
+    for (int e = 0; e < kExperts; ++e) {
+        h_ex[e].body_ptr = d_pool[e % kPool];
+        h_ex[e].dn_off = dn_off;
+        h_ex[e].gu_code = FMT_SF4;
+        h_ex[e].dn_code = FMT_SF4;
+        h_ex[e].in_vram = 1;
+    }
+    InkSyExpertDev* d_ex = sycl::malloc_device<InkSyExpertDev>(kExperts, Q());
+    Q().memcpy(d_ex, h_ex.data(), kExperts * sizeof(InkSyExpertDev)).wait();
+
+    std::uniform_real_distribution<float> x_dist(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> w_dist(0.05f, 0.25f);
+    std::vector<float> h_X(kD), h_res(kD), h_sw(kD * 4), h_hist(3 * kD), h_topk_w(8);
+    for (auto& v : h_X) v = x_dist(rng);
+    for (auto& v : h_res) v = x_dist(rng);
+    for (auto& v : h_sw) v = x_dist(rng) * 0.25f;
+    for (auto& v : h_hist) v = x_dist(rng) * 0.5f;
+    int h_topk_idx[8] = {0, 5, 11, 23, 42, 77, 103, -1};  // slot 7 tail-skipped (-1)
+    for (int k = 0; k < 7; ++k) h_topk_w[k] = w_dist(rng);
+    h_topk_w[7] = 0.0f;
+
+    float* d_X = sycl::malloc_device<float>(kD, Q());
+    float* d_res = sycl::malloc_device<float>(kD, Q());
+    float* d_sw = sycl::malloc_device<float>(kD * 4, Q());
+    float* d_hist_ref = sycl::malloc_device<float>(3 * kD, Q());
+    float* d_hist_dp4a = sycl::malloc_device<float>(3 * kD, Q());
+    int* d_idx = sycl::malloc_device<int>(8, Q());
+    float* d_w = sycl::malloc_device<float>(8, Q());
+    int* d_uexp = sycl::malloc_device<int>(kExperts, Q());
+    int* d_uoff = sycl::malloc_device<int>(kExperts, Q());
+    int* d_ucnt = sycl::malloc_device<int>(kExperts, Q());
+    int* d_plist = sycl::malloc_device<int>(8, Q());
+    int* d_nuniq = sycl::malloc_device<int>(1, Q());
+    float* d_h_ref = sycl::malloc_device<float>(8 * kInter, Q());
+    float* d_h_dp4a = sycl::malloc_device<float>(8 * kInter, Q());
+    float* d_yp_ref = sycl::malloc_device<float>(8 * kD, Q());
+    float* d_raw_ref = sycl::malloc_device<float>(kD, Q());
+    float* d_raw_dp4a = sycl::malloc_device<float>(kD, Q());
+    float* d_sc_ref = sycl::malloc_device<float>(kD, Q());
+    float* d_out_ref = sycl::malloc_device<float>(kD, Q());
+    float* d_out_dp4a = sycl::malloc_device<float>(kD, Q());
+    int* d_slot = sycl::malloc_device<int>(1, Q());
+    int* d_off = sycl::malloc_device<int>(1, Q());
+    int* d_cnt = sycl::malloc_device<int>(1, Q());
+    int* d_tidx = sycl::malloc_device<int>(1, Q());
+    int zero = 0, one = 1;
+
+    Q().memcpy(d_X, h_X.data(), kD * sizeof(float));
+    Q().memcpy(d_res, h_res.data(), kD * sizeof(float));
+    Q().memcpy(d_sw, h_sw.data(), kD * 4 * sizeof(float));
+    Q().memcpy(d_hist_ref, h_hist.data(), 3 * kD * sizeof(float));
+    Q().memcpy(d_hist_dp4a, h_hist.data(), 3 * kD * sizeof(float));
+    Q().memcpy(d_idx, h_topk_idx, 8 * sizeof(int));
+    Q().memcpy(d_w, h_topk_w.data(), 8 * sizeof(float));
+    Q().memcpy(d_slot, &zero, sizeof(int));
+    Q().memcpy(d_off, &zero, sizeof(int));
+    Q().memcpy(d_cnt, &one, sizeof(int));
+    Q().memcpy(d_tidx, &zero, sizeof(int));
+    Q().memset(d_h_ref, 0, 8 * kInter * sizeof(float));
+    Q().memset(d_h_dp4a, 0, 8 * kInter * sizeof(float));
+    Q().memset(d_yp_ref, 0, 8 * kD * sizeof(float));
+    Q().wait();
+
+    // Baseline FP32-activation SF4 path
+    k_moe_plan_sg16(d_idx, 8, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq);
+    k_moe_gu_situ_sf4_sg16_q(Q(), d_ex, d_X, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, 8, d_h_ref, -1);
+    k_moe_dn_sf4_sg16_q(Q(), d_ex, d_w, d_uexp, d_uoff, d_ucnt, d_plist, d_nuniq, 8, d_h_ref, d_yp_ref, -1);
+    k_moe_reduce8_sg16(d_yp_ref, d_raw_ref, 1, d_idx);
+    k_sconv4_multi_sg16(d_raw_ref, d_sw, nullptr, d_hist_ref, d_slot, d_off, d_cnt, d_tidx, d_sc_ref, 1, kD, 0);
+    k_add_sg16(d_res, d_sc_ref, d_out_ref, kD);
+
+    // DP4A multi-row SF4 path (both unfused reduce8 and fused ShortConv+Residual)
+    auto& sc = moe_dp4a_scratch();
+    k_quant_x_q8_1_eo_sg16_q(Q(), d_X, kD, sc.xq, sc.xd);
+    k_moe_gu_situ_sf4_dp4a_sg16_q(Q(), d_ex, d_idx, sc.xq, sc.xd, d_h_dp4a);
+    k_quant_x_q8_1_eo_sg16_q(Q(), d_h_dp4a, 8 * kInter, sc.hq, sc.hd);
+    k_moe_dn_sf4_dp4a_fused_sg16_q(Q(), d_ex, d_idx, d_w, sc.hq, sc.hd, d_raw_dp4a);
+    k_moe_dn_sf4_dp4a_fused_sg16_q(Q(), d_ex, d_idx, d_w, sc.hq, sc.hd, d_out_dp4a,
+                                   d_sw, d_hist_dp4a, nullptr, d_slot, d_res);
+    Q().wait_and_throw();
+
+    std::vector<float> h_hr(8 * kInter), h_hd(8 * kInter), h_rr(kD), h_rd(kD), h_or(kD), h_od(kD);
+    std::vector<float> h_histr(3 * kD), h_histd(3 * kD);
+    Q().memcpy(h_hr.data(), d_h_ref, h_hr.size() * sizeof(float));
+    Q().memcpy(h_hd.data(), d_h_dp4a, h_hd.size() * sizeof(float));
+    Q().memcpy(h_rr.data(), d_raw_ref, kD * sizeof(float));
+    Q().memcpy(h_rd.data(), d_raw_dp4a, kD * sizeof(float));
+    Q().memcpy(h_or.data(), d_out_ref, kD * sizeof(float));
+    Q().memcpy(h_od.data(), d_out_dp4a, kD * sizeof(float));
+    Q().memcpy(h_histr.data(), d_hist_ref, 3 * kD * sizeof(float));
+    Q().memcpy(h_histd.data(), d_hist_dp4a, 3 * kD * sizeof(float));
+    Q().wait();
+
+    // Q8_1 block-32 activation quantization induces ~0.3% rel_l2 error (standard Q8_1 accuracy)
+    all_ok &= check_stats("MoE SF4 DP4A GR=4 w13+SITU vs FP32 SF4", compare_arrays(h_hd.data(), h_hr.data(), h_hr.size()), 0.15f, 1.5e-2f);
+    all_ok &= check_stats("MoE SF4 DP4A DR=2 w2+red8  vs FP32 SF4", compare_arrays(h_rd.data(), h_rr.data(), kD), 0.15f, 1.5e-2f);
+    all_ok &= check_stats("MoE SF4 DP4A Fused Tail    vs FP32 SF4", compare_arrays(h_od.data(), h_or.data(), kD), 0.15f, 1.5e-2f);
+    all_ok &= check_stats("MoE SF4 DP4A ShortConv Hist update    ", compare_arrays(h_histd.data(), h_histr.data(), 3 * kD), 0.15f, 1.5e-2f);
+
+    sycl::free(d_X, Q()); sycl::free(d_res, Q()); sycl::free(d_sw, Q());
+    sycl::free(d_hist_ref, Q()); sycl::free(d_hist_dp4a, Q());
+    sycl::free(d_idx, Q()); sycl::free(d_w, Q());
+    sycl::free(d_uexp, Q()); sycl::free(d_uoff, Q()); sycl::free(d_ucnt, Q());
+    sycl::free(d_plist, Q()); sycl::free(d_nuniq, Q());
+    sycl::free(d_h_ref, Q()); sycl::free(d_h_dp4a, Q()); sycl::free(d_yp_ref, Q());
+    sycl::free(d_raw_ref, Q()); sycl::free(d_raw_dp4a, Q()); sycl::free(d_sc_ref, Q());
+    sycl::free(d_out_ref, Q()); sycl::free(d_out_dp4a, Q());
+    sycl::free(d_slot, Q()); sycl::free(d_off, Q()); sycl::free(d_cnt, Q()); sycl::free(d_tidx, Q());
+    sycl::free(d_ex, Q());
+    for (auto* p : d_pool) sycl::free(p, Q());
+    return all_ok;
+}
+
+bool test_fused_visit_ops(std::mt19937& rng) {
+    bool all_ok = true;
+    std::printf("\n--- Test Per-Visit Fused Decode Kernels (STRATA_INK_SYCL_FUSED_VISIT=1) ---\n");
+    std::uniform_real_distribution<float> x_dist(-0.7f, 0.7f);
+
+    // 1. k_attn_res_mix_norm_sg16 vs k_attn_res_mix_sg16 + k_rms_norm_sg16 (nq=3, M=2)
+    {
+        const int M = 2, n_blocks = 3, block_stride = M * kD, nq = 3;
+        std::vector<float> h_blks((size_t)n_blocks * block_stride), h_cur((size_t)M * kD);
+        std::vector<float> h_q((size_t)nq * kD), h_nw0(kD), h_nw1(kD), h_nw2(kD);
+        for (auto& v : h_blks) v = x_dist(rng);
+        for (auto& v : h_cur) v = x_dist(rng);
+        for (auto& v : h_q) v = x_dist(rng);
+        for (auto& v : h_nw0) v = 0.5f + x_dist(rng);
+        for (auto& v : h_nw1) v = 0.5f + x_dist(rng);
+        for (auto& v : h_nw2) v = 0.5f + x_dist(rng);
+
+        float* d_blks = sycl::malloc_device<float>(h_blks.size(), Q());
+        float* d_cur = sycl::malloc_device<float>(h_cur.size(), Q());
+        float* d_q = sycl::malloc_device<float>(h_q.size(), Q());
+        float* d_nw0 = sycl::malloc_device<float>(kD, Q());
+        float* d_nw1 = sycl::malloc_device<float>(kD, Q());
+        float* d_nw2 = sycl::malloc_device<float>(kD, Q());
+        float* d_ob = sycl::malloc_device<float>((size_t)nq * M * kD, Q());
+        float* d_of = sycl::malloc_device<float>((size_t)nq * M * kD, Q());
+        float* d_rb = sycl::malloc_device<float>((size_t)M * kD, Q());
+        float* d_rf = sycl::malloc_device<float>((size_t)M * kD, Q());
+        Q().memcpy(d_blks, h_blks.data(), h_blks.size() * sizeof(float));
+        Q().memcpy(d_cur, h_cur.data(), h_cur.size() * sizeof(float));
+        Q().memcpy(d_q, h_q.data(), h_q.size() * sizeof(float));
+        Q().memcpy(d_nw0, h_nw0.data(), kD * sizeof(float));
+        Q().memcpy(d_nw1, h_nw1.data(), kD * sizeof(float));
+        Q().memcpy(d_nw2, h_nw2.data(), kD * sizeof(float));
+        Q().wait();
+
+        k_attn_res_mix_sg16(d_blks, d_cur, d_q, d_ob, n_blocks, block_stride, M, nq, d_rb);
+        k_rms_norm_sg16(d_ob + 0 * M * kD, d_nw0, d_ob + 0 * M * kD, kD, M);
+        k_rms_norm_sg16(d_ob + 1 * M * kD, d_nw1, d_ob + 1 * M * kD, kD, M);
+        k_rms_norm_sg16(d_ob + 2 * M * kD, d_nw2, d_ob + 2 * M * kD, kD, M);
+        k_attn_res_mix_norm_sg16(d_blks, d_cur, d_q, d_nw0, d_nw1, d_nw2, d_of, n_blocks, block_stride, M, nq, d_rf);
+        Q().wait_and_throw();
+
+        std::vector<float> h_ob((size_t)nq * M * kD), h_of((size_t)nq * M * kD), h_rb((size_t)M * kD), h_rf((size_t)M * kD);
+        Q().memcpy(h_ob.data(), d_ob, h_ob.size() * sizeof(float));
+        Q().memcpy(h_of.data(), d_of, h_of.size() * sizeof(float));
+        Q().memcpy(h_rb.data(), d_rb, h_rb.size() * sizeof(float));
+        Q().memcpy(h_rf.data(), d_rf, h_rf.size() * sizeof(float));
+        Q().wait();
+        all_ok &= check_stats("Fused k_attn_res_mix_norm (nq=3, M=2)", compare_arrays(h_of.data(), h_ob.data(), h_ob.size()), 1e-5f, 1e-5f);
+        all_ok &= check_stats("Fused k_attn_res_mix_norm copy_cur   ", compare_arrays(h_rf.data(), h_rb.data(), h_rb.size()), 1e-6f, 1e-6f);
+
+        sycl::free(d_blks, Q()); sycl::free(d_cur, Q()); sycl::free(d_q, Q());
+        sycl::free(d_nw0, Q()); sycl::free(d_nw1, Q()); sycl::free(d_nw2, Q());
+        sycl::free(d_ob, Q()); sycl::free(d_of, Q()); sycl::free(d_rb, Q()); sycl::free(d_rf, Q());
+    }
+
+    // 2. k_ctrl_apply_norm_vec4_sg16 vs k_ctrl_apply_norm_sg16
+    {
+        const int M = 4;
+        std::vector<float> h_cur(M * kD), h_msg(M * kD), h_gate(M * 64), h_wg(kD * 64), h_wf(kD * 64), h_nw(kD);
+        for (auto& v : h_cur) v = x_dist(rng);
+        for (auto& v : h_msg) v = x_dist(rng);
+        for (auto& v : h_gate) v = x_dist(rng);
+        for (auto& v : h_wg) v = x_dist(rng) * 0.25f;
+        for (auto& v : h_wf) v = x_dist(rng) * 0.25f;
+        for (auto& v : h_nw) v = 0.5f + x_dist(rng);
+
+        float* d_cur = sycl::malloc_device<float>(h_cur.size(), Q());
+        float* d_msg = sycl::malloc_device<float>(h_msg.size(), Q());
+        float* d_gate = sycl::malloc_device<float>(h_gate.size(), Q());
+        float* d_wg = sycl::malloc_device<float>(h_wg.size(), Q());
+        float* d_wf = sycl::malloc_device<float>(h_wf.size(), Q());
+        float* d_nw = sycl::malloc_device<float>(kD, Q());
+        float* d_ob = sycl::malloc_device<float>(h_cur.size(), Q());
+        float* d_ov = sycl::malloc_device<float>(h_cur.size(), Q());
+        Q().memcpy(d_cur, h_cur.data(), h_cur.size() * sizeof(float));
+        Q().memcpy(d_msg, h_msg.data(), h_msg.size() * sizeof(float));
+        Q().memcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float));
+        Q().memcpy(d_wg, h_wg.data(), h_wg.size() * sizeof(float));
+        Q().memcpy(d_wf, h_wf.data(), h_wf.size() * sizeof(float));
+        Q().memcpy(d_nw, h_nw.data(), kD * sizeof(float));
+        Q().wait();
+
+        k_ctrl_apply_norm_sg16(d_cur, d_msg, d_gate, d_wg, d_wf, d_nw, d_ob, M, 1);
+        k_ctrl_apply_norm_vec4_sg16(d_cur, d_msg, d_gate, d_wg, d_wf, d_nw, d_ov, M, 1);
+        Q().wait_and_throw();
+
+        std::vector<float> h_ob(h_cur.size()), h_ov(h_cur.size());
+        Q().memcpy(h_ob.data(), d_ob, h_ob.size() * sizeof(float));
+        Q().memcpy(h_ov.data(), d_ov, h_ov.size() * sizeof(float));
+        Q().wait();
+        all_ok &= check_stats("Vectorized k_ctrl_apply_norm_vec4 M=4", compare_arrays(h_ov.data(), h_ob.data(), h_ob.size()), 1e-5f, 1e-5f);
+
+        sycl::free(d_cur, Q()); sycl::free(d_msg, Q()); sycl::free(d_gate, Q());
+        sycl::free(d_wg, Q()); sycl::free(d_wf, Q()); sycl::free(d_nw, Q());
+        sycl::free(d_ob, Q()); sycl::free(d_ov, Q());
+    }
+
+    // 3. k_qkv_post_m1_sg16 vs 4-kernel baseline (both Full has_dyn=1 and SWA has_dyn=0)
+    for (int is_swa : {0, 1}) {
+        const int kv_stride = 1024;
+        std::vector<float> h_q(INK_NH * INK_HD), h_qs(INK_NH * INK_HD), h_r(INK_NH * INK_DREL), h_rs(INK_NH * INK_DREL);
+        std::vector<float> h_kr(1024), h_vr(1024), h_swk(1024 * 4), h_swv(1024 * 4), h_kdt(32), h_vdt(32);
+        std::vector<float> h_hk(3 * 1024), h_hv(3 * 1024);
+        for (auto& v : h_q) v = x_dist(rng) * 3.0f;
+        for (auto& v : h_qs) v = 0.5f + std::fabs(x_dist(rng));
+        for (auto& v : h_r) v = x_dist(rng) * 3.0f;
+        for (auto& v : h_rs) v = 0.5f + std::fabs(x_dist(rng));
+        for (auto& v : h_kr) v = x_dist(rng) * 3.0f;
+        for (auto& v : h_vr) v = x_dist(rng) * 3.0f;
+        for (auto& v : h_swk) v = x_dist(rng) * 0.25f;
+        for (auto& v : h_swv) v = x_dist(rng) * 0.25f;
+        for (auto& v : h_kdt) v = x_dist(rng) * 0.25f;
+        for (auto& v : h_vdt) v = x_dist(rng) * 0.25f;
+        for (auto& v : h_hk) v = x_dist(rng);
+        for (auto& v : h_hv) v = x_dist(rng);
+
+        float* d_qb = sycl::malloc_device<float>(h_q.size(), Q());
+        float* d_qf = sycl::malloc_device<float>(h_q.size(), Q());
+        float* d_qs = sycl::malloc_device<float>(h_qs.size(), Q());
+        float* d_rb = sycl::malloc_device<float>(h_r.size(), Q());
+        float* d_rf = sycl::malloc_device<float>(h_r.size(), Q());
+        float* d_rs = sycl::malloc_device<float>(h_rs.size(), Q());
+        float* d_kr = sycl::malloc_device<float>(1024, Q());
+        float* d_vr = sycl::malloc_device<float>(1024, Q());
+        float* d_kb = sycl::malloc_device<float>(1024, Q());
+        float* d_vb = sycl::malloc_device<float>(1024, Q());
+        float* d_swk = sycl::malloc_device<float>(1024 * 4, Q());
+        float* d_swv = sycl::malloc_device<float>(1024 * 4, Q());
+        float* d_kdt = sycl::malloc_device<float>(32, Q());
+        float* d_vdt = sycl::malloc_device<float>(32, Q());
+        float* d_hkb = sycl::malloc_device<float>(3 * 1024, Q());
+        float* d_hvb = sycl::malloc_device<float>(3 * 1024, Q());
+        float* d_hkf = sycl::malloc_device<float>(3 * 1024, Q());
+        float* d_hvf = sycl::malloc_device<float>(3 * 1024, Q());
+        half* d_kcb = sycl::malloc_device<half>((size_t)kv_stride * 1024, Q());
+        half* d_vcb = sycl::malloc_device<half>((size_t)kv_stride * 1024, Q());
+        half* d_kcf = sycl::malloc_device<half>((size_t)kv_stride * 1024, Q());
+        half* d_vcf = sycl::malloc_device<half>((size_t)kv_stride * 1024, Q());
+        int* d_slot = sycl::malloc_device<int>(1, Q());
+        int* d_pos = sycl::malloc_device<int>(1, Q());
+        int* d_off = sycl::malloc_device<int>(1, Q());
+        int* d_cnt = sycl::malloc_device<int>(1, Q());
+        int* d_tidx = sycl::malloc_device<int>(1, Q());
+        int zero = 0, one = 1, pos = 42;
+        Q().memcpy(d_qb, h_q.data(), h_q.size() * sizeof(float));
+        Q().memcpy(d_qf, h_q.data(), h_q.size() * sizeof(float));
+        Q().memcpy(d_qs, h_qs.data(), h_qs.size() * sizeof(float));
+        Q().memcpy(d_rb, h_r.data(), h_r.size() * sizeof(float));
+        Q().memcpy(d_rf, h_r.data(), h_r.size() * sizeof(float));
+        Q().memcpy(d_rs, h_rs.data(), h_rs.size() * sizeof(float));
+        Q().memcpy(d_kr, h_kr.data(), 1024 * sizeof(float));
+        Q().memcpy(d_vr, h_vr.data(), 1024 * sizeof(float));
+        Q().memcpy(d_swk, h_swk.data(), 1024 * 4 * sizeof(float));
+        Q().memcpy(d_swv, h_swv.data(), 1024 * 4 * sizeof(float));
+        Q().memcpy(d_kdt, h_kdt.data(), 32 * sizeof(float));
+        Q().memcpy(d_vdt, h_vdt.data(), 32 * sizeof(float));
+        Q().memcpy(d_hkb, h_hk.data(), 3 * 1024 * sizeof(float));
+        Q().memcpy(d_hvb, h_hv.data(), 3 * 1024 * sizeof(float));
+        Q().memcpy(d_hkf, h_hk.data(), 3 * 1024 * sizeof(float));
+        Q().memcpy(d_hvf, h_hv.data(), 3 * 1024 * sizeof(float));
+        Q().memset(d_kcb, 0, (size_t)kv_stride * 1024 * sizeof(half));
+        Q().memset(d_vcb, 0, (size_t)kv_stride * 1024 * sizeof(half));
+        Q().memset(d_kcf, 0, (size_t)kv_stride * 1024 * sizeof(half));
+        Q().memset(d_vcf, 0, (size_t)kv_stride * 1024 * sizeof(half));
+        Q().memcpy(d_slot, &zero, 4); Q().memcpy(d_pos, &pos, 4);
+        Q().memcpy(d_off, &zero, 4); Q().memcpy(d_cnt, &one, 4); Q().memcpy(d_tidx, &zero, 4);
+        Q().wait();
+
+        const int has_dyn = is_swa ? 0 : 1;
+        k_sconv4_multi_sg16(d_kr, d_swk, d_kdt, d_hkb, d_slot, d_off, d_cnt, d_tidx, d_kb, 1, 1024, has_dyn);
+        k_sconv4_multi_sg16(d_vr, d_swv, d_vdt, d_hvb, d_slot, d_off, d_cnt, d_tidx, d_vb, 1, 1024, has_dyn);
+        k_qr_clip_tau_sg16(d_qb, d_qs, d_rb, d_rs, d_pos, 1, is_swa);
+        k_kv_norm_store_f16_sg16(d_kb, d_vb, d_kcb, d_vcb, d_slot, d_pos, 1, is_swa, kv_stride, 1024);
+
+        k_qkv_post_m1_sg16(d_qf, d_qs, d_rf, d_rs, d_kr, d_vr, d_swk, d_swv, d_kdt, d_vdt,
+                           d_hkf, d_hvf, nullptr, nullptr, d_kcf, d_vcf, d_slot, d_pos, is_swa, kv_stride, 1024);
+        Q().wait_and_throw();
+
+        std::vector<float> qb(h_q.size()), qf(h_q.size()), rb(h_r.size()), rf(h_r.size());
+        std::vector<half> kcb(1024), kcf(1024), vcb(1024), vcf(1024);
+        Q().memcpy(qb.data(), d_qb, qb.size() * 4); Q().memcpy(qf.data(), d_qf, qf.size() * 4);
+        Q().memcpy(rb.data(), d_rb, rb.size() * 4); Q().memcpy(rf.data(), d_rf, rf.size() * 4);
+        Q().memcpy(kcb.data(), d_kcb + pos * 1024, 1024 * 2); Q().memcpy(kcf.data(), d_kcf + pos * 1024, 1024 * 2);
+        Q().memcpy(vcb.data(), d_vcb + pos * 1024, 1024 * 2); Q().memcpy(vcf.data(), d_vcf + pos * 1024, 1024 * 2);
+        Q().wait();
+        std::vector<float> fkcb(1024), fkcf(1024), fvcb(1024), fvcf(1024);
+        for (int i = 0; i < 1024; ++i) {
+            fkcb[i] = (float)kcb[i]; fkcf[i] = (float)kcf[i];
+            fvcb[i] = (float)vcb[i]; fvcf[i] = (float)vcf[i];
+        }
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "Fused k_qkv_post_m1 Q/R (is_swa=%d)", is_swa);
+        all_ok &= check_stats(lbl, compare_arrays(qf.data(), qb.data(), qb.size()), 1e-6f, 1e-6f);
+        all_ok &= check_stats(lbl, compare_arrays(rf.data(), rb.data(), rb.size()), 1e-6f, 1e-6f);
+        std::snprintf(lbl, sizeof(lbl), "Fused k_qkv_post_m1 K/V (is_swa=%d)", is_swa);
+        all_ok &= check_stats(lbl, compare_arrays(fkcf.data(), fkcb.data(), 1024), 1e-5f, 1e-5f);
+        all_ok &= check_stats(lbl, compare_arrays(fvcf.data(), fvcb.data(), 1024), 1e-5f, 1e-5f);
+
+        sycl::free(d_qb, Q()); sycl::free(d_qf, Q()); sycl::free(d_qs, Q());
+        sycl::free(d_rb, Q()); sycl::free(d_rf, Q()); sycl::free(d_rs, Q());
+        sycl::free(d_kr, Q()); sycl::free(d_vr, Q()); sycl::free(d_kb, Q()); sycl::free(d_vb, Q());
+        sycl::free(d_swk, Q()); sycl::free(d_swv, Q()); sycl::free(d_kdt, Q()); sycl::free(d_vdt, Q());
+        sycl::free(d_hkb, Q()); sycl::free(d_hvb, Q()); sycl::free(d_hkf, Q()); sycl::free(d_hvf, Q());
+        sycl::free(d_kcb, Q()); sycl::free(d_vcb, Q()); sycl::free(d_kcf, Q()); sycl::free(d_vcf, Q());
+        sycl::free(d_slot, Q()); sycl::free(d_pos, Q()); sycl::free(d_off, Q()); sycl::free(d_cnt, Q()); sycl::free(d_tidx, Q());
+    }
+
+    // 4. k_sconv4_add_m1_sg16 (both residual-add mode and block-boundary push mode)
+    {
+        std::vector<float> h_x(kD), h_res(kD), h_sw(kD * 4), h_h(3 * kD);
+        for (auto& v : h_x) v = x_dist(rng);
+        for (auto& v : h_res) v = x_dist(rng);
+        for (auto& v : h_sw) v = x_dist(rng) * 0.25f;
+        for (auto& v : h_h) v = x_dist(rng);
+
+        float* d_x = sycl::malloc_device<float>(kD, Q());
+        float* d_res = sycl::malloc_device<float>(kD, Q());
+        float* d_sw = sycl::malloc_device<float>(kD * 4, Q());
+        float* d_hb = sycl::malloc_device<float>(3 * kD, Q());
+        float* d_hf = sycl::malloc_device<float>(3 * kD, Q());
+        float* d_yb = sycl::malloc_device<float>(kD, Q());
+        float* d_ob = sycl::malloc_device<float>(kD, Q());
+        float* d_of = sycl::malloc_device<float>(kD, Q());
+        float* d_blk = sycl::malloc_device<float>(kD, Q());
+        int* d_slot = sycl::malloc_device<int>(1, Q());
+        int* d_off = sycl::malloc_device<int>(1, Q());
+        int* d_cnt = sycl::malloc_device<int>(1, Q());
+        int* d_tidx = sycl::malloc_device<int>(1, Q());
+        int zero = 0, one = 1;
+        Q().memcpy(d_x, h_x.data(), kD * 4); Q().memcpy(d_res, h_res.data(), kD * 4);
+        Q().memcpy(d_sw, h_sw.data(), kD * 4 * 4);
+        Q().memcpy(d_hb, h_h.data(), 3 * kD * 4); Q().memcpy(d_hf, h_h.data(), 3 * kD * 4);
+        Q().memcpy(d_slot, &zero, 4); Q().memcpy(d_off, &zero, 4); Q().memcpy(d_cnt, &one, 4); Q().memcpy(d_tidx, &zero, 4);
+        Q().wait();
+
+        k_sconv4_multi_sg16(d_x, d_sw, nullptr, d_hb, d_slot, d_off, d_cnt, d_tidx, d_yb, 1, kD, 0);
+        k_add_sg16(d_res, d_yb, d_ob, kD);
+        k_sconv4_add_m1_sg16(d_x, d_sw, d_hf, nullptr, d_slot, d_res, d_of, nullptr);
+        Q().wait_and_throw();
+
+        std::vector<float> ob(kD), of(kD);
+        Q().memcpy(ob.data(), d_ob, kD * 4); Q().memcpy(of.data(), d_of, kD * 4);
+        Q().wait();
+        all_ok &= check_stats("Fused k_sconv4_add_m1 (residual add)", compare_arrays(of.data(), ob.data(), kD), 1e-6f, 1e-6f);
+
+        // Block-boundary push mode
+        Q().memcpy(d_hf, h_h.data(), 3 * kD * 4).wait();
+        k_sconv4_add_m1_sg16(d_x, d_sw, d_hf, nullptr, d_slot, d_res, d_of, d_blk);
+        Q().wait_and_throw();
+        std::vector<float> yb(kD), blk(kD);
+        Q().memcpy(yb.data(), d_yb, kD * 4); Q().memcpy(of.data(), d_of, kD * 4); Q().memcpy(blk.data(), d_blk, kD * 4);
+        Q().wait();
+        all_ok &= check_stats("Fused k_sconv4_add_m1 (push cur)    ", compare_arrays(of.data(), yb.data(), kD), 1e-6f, 1e-6f);
+        all_ok &= check_stats("Fused k_sconv4_add_m1 (push blk)    ", compare_arrays(blk.data(), h_res.data(), kD), 1e-6f, 1e-6f);
+
+        sycl::free(d_x, Q()); sycl::free(d_res, Q()); sycl::free(d_sw, Q());
+        sycl::free(d_hb, Q()); sycl::free(d_hf, Q()); sycl::free(d_yb, Q());
+        sycl::free(d_ob, Q()); sycl::free(d_of, Q()); sycl::free(d_blk, Q());
+        sycl::free(d_slot, Q()); sycl::free(d_off, Q()); sycl::free(d_cnt, Q()); sycl::free(d_tidx, Q());
+    }
+
+    return all_ok;
+}
+
+bool test_head_screen_mx8_parity(std::mt19937& rng) {
+    bool ok = true;
+    std::printf("\n--- Test Exact Cauchy-Schwarz INT8 Head Screening MX8 Parity ---\n");
+
+    const int K = kD;
+    const float logit_cap = 30.0f;
+    std::normal_distribution<float> w_dist(0.0f, 0.05f);
+    std::normal_distribution<float> h_dist(0.0f, 1.0f);
+
+    for (int V : {4096, 16384}) {
+        const int N_total = V + 64;  // padded rows > vocab_unpadded (just like Inkling2!)
+        const size_t w_bytes = (size_t)N_total * K + (size_t)N_total * (K >> 5);
+        std::vector<uint8_t> h_W(w_bytes, 0);
+        uint8_t* S_ptr = h_W.data() + (size_t)N_total * K;
+        // Encode realistic Gaussian N(0, 0.05) unembed rows into MX8 (block-32 UE8M0 + E4M3)
+        float blk_v[32];
+        for (int r = 0; r < N_total; ++r) {
+            for (int b = 0; b < (K >> 5); ++b) {
+                float am = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    blk_v[j] = w_dist(rng);
+                    am = std::max(am, std::fabs(blk_v[j]));
+                }
+                const float req = am / 448.0f;
+                int e = (req > 0.0f) ? (int)std::ceil(std::log2(req)) + 127 : 115;
+                e = std::clamp(e, 1, 254);
+                S_ptr[(size_t)r * (K >> 5) + b] = (uint8_t)e;
+                const float inv_sc = 1.0f / ue8m0_to_f32((uint32_t)e);
+                for (int j = 0; j < 32; ++j) {
+                    h_W[(size_t)r * K + b * 32 + j] = f32_to_e4m3(blk_v[j] * inv_sc);
+                }
+            }
+        }
+
+        uint8_t* d_W = sycl::malloc_device<uint8_t>(w_bytes, Q());
+        float* d_logits = sycl::malloc_device<float>(V, Q());
+        float* d_h = sycl::malloc_device<float>(K, Q());
+        float* d_rv = sycl::malloc_device<float>(128, Q());
+        int32_t* d_ri = sycl::malloc_device<int32_t>(128, Q());
+        uint8_t* d_rf = sycl::malloc_device<uint8_t>(1, Q());
+        float* d_sv = sycl::malloc_device<float>(128, Q());
+        int32_t* d_si = sycl::malloc_device<int32_t>(128, Q());
+        uint8_t* d_sf = sycl::malloc_device<uint8_t>(1, Q());
+        int* d_sa = sycl::malloc_device<int>(1, Q());
+        Q().memcpy(d_W, h_W.data(), w_bytes).wait();
+
+        HeadScreenSycl hs;
+        hs.ensure_index_mx8(d_W, V, N_total);
+
+        bool vocab_ok = true;
+        for (int step = 0; step < 3; ++step) {
+            std::vector<float> h_h(K);
+            for (auto& v : h_h) v = h_dist(rng);
+            Q().memcpy(d_h, h_h.data(), K * sizeof(float)).wait();
+
+            k_linear_mx8_sg16(d_W, V, K, d_h, d_logits, 1, N_total);
+            k_softcap_sg16(d_logits, V, logit_cap);
+            k_top128_rows_sg16(d_logits, V, 1, d_rv, d_ri, d_rf);
+            Q().wait();
+
+            std::vector<float> rv(128), sv(128);
+            std::vector<int32_t> ri(128), si(128);
+            uint8_t rf = 0, sf = 0;
+            int sa = -1;
+            Q().memcpy(rv.data(), d_rv, 128 * 4);
+            Q().memcpy(ri.data(), d_ri, 128 * 4);
+            Q().memcpy(&rf, d_rf, 1);
+            Q().wait();
+
+            if (!hs.screen_top128_mx8(d_W, N_total, d_h, logit_cap, V, d_sv, d_si, d_sf, d_sa)) {
+                std::printf("  [FAIL] HeadScreen MX8 fell back on step %d\n", step);
+                vocab_ok = false;
+                break;
+            }
+            Q().memcpy(sv.data(), d_sv, 128 * 4);
+            Q().memcpy(si.data(), d_si, 128 * 4);
+            Q().memcpy(&sf, d_sf, 1);
+            Q().memcpy(&sa, d_sa, 4);
+            Q().wait();
+
+            if (rf != sf || ri[0] != sa) vocab_ok = false;
+            for (int j = 0; j < 128; ++j) {
+                if (ri[j] != si[j] || sycl::bit_cast<uint32_t>(rv[j]) != sycl::bit_cast<uint32_t>(sv[j])) {
+                    vocab_ok = false;
+                    break;
+                }
+            }
+        }
+        std::printf("[%s] HeadScreenSycl MX8 bit-identical Top-128 vs Full MX8 Unembed (V=%d, mean_cands=%.1f)\n",
+                    vocab_ok ? "PASS" : "FAIL", V, (double)hs.cand_sum / (double)std::max(1L, hs.calls));
+        ok &= vocab_ok;
+
+        sycl::free(d_W, Q()); sycl::free(d_logits, Q()); sycl::free(d_h, Q());
+        sycl::free(d_rv, Q()); sycl::free(d_ri, Q()); sycl::free(d_rf, Q());
+        sycl::free(d_sv, Q()); sycl::free(d_si, Q()); sycl::free(d_sf, Q()); sycl::free(d_sa, Q());
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1410,6 +2135,10 @@ int main() {
     bool ok = true;
 
     ok &= test_audit_fixes_and_opts(rng);
+    ok &= test_xmx_flash_attn_and_splitk_v2(rng);
+    ok &= test_moe_sf4_dp4a_and_fused_tail(rng);
+    ok &= test_fused_visit_ops(rng);
+    ok &= test_head_screen_mx8_parity(rng);
 
     ok &= test_router_tail_skip(rng);
     ok &= test_head_screen_parity(rng);
