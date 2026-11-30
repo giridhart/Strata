@@ -184,6 +184,9 @@ if [[ "${BUILD_CMAKE}" == "true" ]]; then
             -DSTRATA_ENABLE_SYCL=ON \
             -DSTRATA_TARGET_XE2=ON \
             -DSTRATA_XMX_SG16=ON \
+            -DSTRATA_SYCL_TARGETS="${STRATA_SYCL_TARGETS:-spir64}" \
+            -DSTRATA_SYCL_NO_ONEMKL=ON \
+            -DSTRATA_BUILD_INKLING=ON \
             ${CMAKE_AOT_FLAG} \
             -DCMAKE_CXX_FLAGS="${CXX_FLAGS}" \
             -DSTRATA_BUILD_PERF=ON \
@@ -197,6 +200,9 @@ if [[ "${BUILD_CMAKE}" == "true" ]]; then
     echo "[INFO] Building CMake targets: ${TARGETS[*]} with ${JOBS} jobs..."
     if cmake --build "${BUILD_DIR}" --target "${TARGETS[@]}" -j"${JOBS}" >> "${LOG_FILE}" 2>&1; then
         WARN_COUNT=$(grep -ci "warning:" "${LOG_FILE}" || true)
+        if [[ -f "${BUILD_DIR}/src/inkling2/strata-inkling" && "${BIN_OUT_DIR}" != "${BUILD_DIR}/src/inkling2" ]]; then
+            cp -f "${BUILD_DIR}/src/inkling2/strata-inkling" "${BIN_OUT_DIR}/strata-inkling"
+        fi
         echo "[OK] CMake build succeeded: '${TARGETS[*]}' (warnings: ${WARN_COUNT}, log: ${LOG_FILE})"
     else
         echo "[FAILED] CMake build failed for '${TARGETS[*]}'. Compiler error excerpt:"
