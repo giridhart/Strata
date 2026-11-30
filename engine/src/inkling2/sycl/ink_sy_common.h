@@ -322,7 +322,7 @@ struct SyPerfettoTraceEvent {
     uint64_t ts_us = 0;
     uint64_t dur_us = 0;
     int pid = 1;
-    int tid = 0;
+    int tid = 100;
     int visit = -1;
     int M = 1;
     long step = 0;
@@ -374,6 +374,7 @@ struct SyProf {
     bool perfetto_flushed = false;
     std::string perfetto_path;
     uint64_t perfetto_base_ns = 0;
+    std::mutex perfetto_mu;
     std::vector<SyPerfettoTraceEvent> perfetto_events;
 
     void init_env() {
@@ -405,15 +406,13 @@ struct SyProf {
 inline void sy_prof_perfetto_flush();
 
 inline SyProf& sy_prof() {
-    static SyProf p = [] {
-        SyProf q;
-        q.init_env();
-        if (q.perfetto_on) {
-            std::atexit(sy_prof_perfetto_flush);
-        }
+    static SyProf* p = [] {
+        auto* q = new SyProf();
+        q->init_env();
+        std::atexit(sy_prof_perfetto_flush);
         return q;
     }();
-    return p;
+    return *p;
 }
 
 inline void sy_prof_reinit() {
@@ -427,6 +426,7 @@ inline bool sy_prof_active() noexcept {
 
 inline void sy_prof_perfetto_flush() {
     SyProf& p = sy_prof();
+    std::lock_guard<std::mutex> lk(p.perfetto_mu);
     if (!p.perfetto_on || p.perfetto_flushed || p.perfetto_events.empty()) return;
     p.perfetto_flushed = true;
     std::FILE* fp = std::fopen(p.perfetto_path.c_str(), "w");
@@ -436,8 +436,10 @@ inline void sy_prof_perfetto_flush() {
     }
     std::fprintf(fp, "{\n  \"traceEvents\": [\n");
     std::fprintf(fp, "    {\"name\": \"process_name\", \"ph\": \"M\", \"pid\": 1, \"args\": {\"name\": \"Strata Inkling2 SYCL\"}},\n");
-    std::fprintf(fp, "    {\"name\": \"thread_name\", \"ph\": \"M\", \"pid\": 1, \"tid\": 0, \"args\": {\"name\": \"Intel Arc Xe2 GPU Stream\"}},\n");
-    std::fprintf(fp, "    {\"name\": \"thread_name\", \"ph\": \"M\", \"pid\": 1, \"tid\": 1, \"args\": {\"name\": \"Host Submission\"}}");
+    std::fprintf(fp, "    {\"name\": \"thread_name\", \"ph\": \"M\", \"pid\": 1, \"tid\": 100, \"args\": {\"name\": \"Intel Arc Xe2 GPU Stream\"}},\n");
+    std::fprintf(fp, "    {\"name\": \"thread_name\", \"ph\": \"M\", \"pid\": 1, \"tid\": 200, \"args\": {\"name\": \"Host Submission\"}},\n");
+    std::fprintf(fp, "    {\"name\": \"thread_sort_index\", \"ph\": \"M\", \"pid\": 1, \"tid\": 100, \"args\": {\"sort_index\": 1}},\n");
+    std::fprintf(fp, "    {\"name\": \"thread_sort_index\", \"ph\": \"M\", \"pid\": 1, \"tid\": 200, \"args\": {\"sort_index\": 2}}");
 
     for (const auto& ev : p.perfetto_events) {
         std::fprintf(fp, ",\n    {\"name\": \"%s\", \"cat\": \"%s\", \"ph\": \"X\", \"ts\": %llu, \"dur\": %llu, \"pid\": %d, \"tid\": %d, "
@@ -529,6 +531,8 @@ inline void sy_prof_end() {
 
     double step_device_total_ms = 0.0;
     if (p.use_device_events && p.ev_marks.size() >= 2) {
+        uint64_t step_first_dev_ts_us = 0;
+        bool have_first_dev_ts = false;
         for (size_t i = 0; i + 1 < p.ev_marks.size(); ++i) {
             try {
                 uint64_t t0 = p.ev_marks[i].ev.template get_profiling_info<sycl::info::event_profiling::command_end>();
@@ -551,10 +555,15 @@ inline void sy_prof_end() {
                         if (p.perfetto_base_ns == 0) p.perfetto_base_ns = t0;
                         uint64_t ts_us = (t0 >= p.perfetto_base_ns) ? (t0 - p.perfetto_base_ns) / 1000 : 0;
                         uint64_t dur_us = (t1 > t0) ? (t1 - t0) / 1000 : 0;
+                        if (!have_first_dev_ts) {
+                            step_first_dev_ts_us = ts_us;
+                            have_first_dev_ts = true;
+                        }
+                        std::lock_guard<std::mutex> lk(p.perfetto_mu);
                         p.perfetto_events.push_back({
                             kNames[cat],
                             p.is_decode ? "decode" : (M >= 32 ? "prefill" : "verify"),
-                            ts_us, dur_us, 1, 0, visit, M,
+                            ts_us, dur_us, 1, 100, visit, M,
                             p.is_decode ? p.steps : p.pf_batches
                         });
                     }
@@ -562,19 +571,18 @@ inline void sy_prof_end() {
             } catch (...) {}
         }
         p.ev_marks.clear();
-    }
 
-    // Record host submission event for Perfetto on thread 1
-    if (p.perfetto_on && p.perfetto_base_ns != 0) {
-        uint64_t enter_us = (p.t_enter > 0) ? (uint64_t)(p.t_enter * 1e6) : 0;
-        uint64_t submit_dur_us = (p.t_submit > p.t_enter) ? (uint64_t)((p.t_submit - p.t_enter) * 1e6) : 0;
-        uint64_t base_us = p.perfetto_base_ns / 1000;
-        uint64_t rel_ts_us = (enter_us >= base_us) ? (enter_us - base_us) : 0;
-        p.perfetto_events.push_back({
-            p.is_decode ? "host_submit_decode" : (p.cur_M >= 32 ? "host_submit_prefill" : "host_submit_verify"),
-            "host", rel_ts_us, submit_dur_us, 1, 1, -1, p.cur_M,
-            p.is_decode ? p.steps : p.pf_batches
-        });
+        // Record host submission event for Perfetto on thread tid: 200, aligned right at the start of the step!
+        if (p.perfetto_on && have_first_dev_ts) {
+            uint64_t submit_dur_us = (p.t_submit > p.t_enter) ? (uint64_t)((p.t_submit - p.t_enter) * 1e6) : 0;
+            uint64_t host_ts_us = (step_first_dev_ts_us >= submit_dur_us) ? (step_first_dev_ts_us - submit_dur_us) : step_first_dev_ts_us;
+            std::lock_guard<std::mutex> lk(p.perfetto_mu);
+            p.perfetto_events.push_back({
+                p.is_decode ? "host_submit_decode" : (p.cur_M >= 32 ? "host_submit_prefill" : "host_submit_verify"),
+                "host", host_ts_us, submit_dur_us, 1, 200, -1, p.cur_M,
+                p.is_decode ? p.steps : p.pf_batches
+            });
+        }
     }
 
     if (p.is_decode) {

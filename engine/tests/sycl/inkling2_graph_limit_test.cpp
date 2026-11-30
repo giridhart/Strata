@@ -524,6 +524,11 @@ static bool test_sy_prof_pf_and_perfetto() {
         std::string content(buf.data());
         check("Perfetto JSON contains traceEvents", content.find("\"traceEvents\"") != std::string::npos);
         check("Perfetto JSON contains process_name", content.find("\"process_name\"") != std::string::npos);
+        check("Perfetto JSON contains Intel Arc Xe2 GPU Stream track", content.find("\"Intel Arc Xe2 GPU Stream\"") != std::string::npos);
+        check("Perfetto JSON contains Host Submission track", content.find("\"Host Submission\"") != std::string::npos);
+        check("Perfetto JSON contains GPU stream tid: 100", content.find("\"tid\": 100") != std::string::npos);
+        check("Perfetto JSON contains Host submission tid: 200", content.find("\"tid\": 200") != std::string::npos);
+        check("Perfetto JSON contains thread_sort_index", content.find("\"thread_sort_index\"") != std::string::npos);
         check("Perfetto JSON contains moe phase", content.find("\"moe\"") != std::string::npos);
         check("Perfetto JSON contains prefill category", content.find("\"prefill\"") != std::string::npos);
         check("Perfetto JSON contains decode category", content.find("\"decode\"") != std::string::npos);
