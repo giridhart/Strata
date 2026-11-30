@@ -117,13 +117,14 @@ Ensure the oneAPI environment is initialized and build the test suites.
 
 ```bash
 source /opt/intel/oneapi/setvars.sh
+export IGC_EnableGEPSimplification=0
+export ONEAPI_DEVICE_SELECTOR=level_zero:0
 
 # 1. Verify GPU detection (Target: Intel(R) Arc(TM) B580 Graphics [0xe20b] or similar)
 sycl-ls
 
-# 2. Build B580 AOT binary and test targets
-bash engine/src/inkling2/sycl/build_inkling_sycl.sh build-inkling-bmg bmg
-cmake --build build-inkling-bmg --target sycl_inkling2_kernels_parity sycl_inkling2_graph_limit_test perf_inkling2_kernels -j$(nproc)
+# 2. Build B580 AOT binary and test targets into build-inkling-bmg (or default build-inkling-sycl)
+BUILD_DIR=build-inkling-bmg ./tools/build_inkling_sycl.sh --all
 
 # 3. Verify baseline parity (MUST PASS 100%)
 ./build-inkling-bmg/sycl_inkling2_kernels_parity
@@ -137,14 +138,14 @@ cmake --build build-inkling-bmg --target sycl_inkling2_kernels_parity sycl_inkli
 Evaluate dedicated SLM256 MoE decode kernels vs. unspecialized mega-kernels and test 128-GRF vs. 256-GRF.
 
 ```bash
-# Baseline (Bitwise dequant in mega-kernel)
-./build-inkling-bmg/perf_inkling2_kernels --benchmark_filter="BM_MoE_W(13|2)_(SF4|MX8)/1"
+# Baseline (Bitwise dequant in mega-kernel, M=1 decode)
+./build-inkling-bmg/perf_inkling2_kernels --benchmark_filter="BM_MoE_W(13|2)_(SF4|MX8)/1/"
 
 # Dedicated MoE Decode (SLM256 LUT + 128-GRF)
-STRATA_INK_SYCL_MOE_SPEC=1 ./build-inkling-bmg/perf_inkling2_kernels --benchmark_filter="BM_MoE_W(13|2)_(SF4|MX8)/1"
+STRATA_INK_SYCL_MOE_SPEC=1 ./build-inkling-bmg/perf_inkling2_kernels --benchmark_filter="BM_MoE_W(13|2)_(SF4|MX8)/1/"
 
 # Compare against forced 256-GRF mode
-STRATA_INK_SYCL_MOE_SPEC=1 STRATA_INK_SYCL_256GRF=1 ./build-inkling-bmg/perf_inkling2_kernels --benchmark_filter="BM_MoE_W(13|2)_(SF4|MX8)/1"
+STRATA_INK_SYCL_MOE_SPEC=1 STRATA_INK_SYCL_256GRF=1 ./build-inkling-bmg/perf_inkling2_kernels --benchmark_filter="BM_MoE_W(13|2)_(SF4|MX8)/1/"
 ```
 
 *Criteria for B580:* `STRATA_INK_SYCL_MOE_SPEC=1` should achieve **>250 GB/s on SF4** and **>380 GB/s on MX8**. If 128-GRF provides higher GB/s than 256-GRF, leave `STRATA_INK_SYCL_256GRF` unset.
@@ -232,7 +233,15 @@ BUILD_DIR="${1:-build-inkling-bmg}"
 OUTPUT_DIR="bench_results/b580_$(date +%Y%m%d_%H%M%S)"
 mkdir -p "${OUTPUT_DIR}"
 
-source /opt/intel/oneapi/setvars.sh > /dev/null 2>&1
+if [ -f /opt/intel/oneapi/setvars.sh ]; then
+    set +u
+    source /opt/intel/oneapi/setvars.sh --force > /dev/null 2>&1 || true
+    set -u
+fi
+
+export IGC_EnableGEPSimplification="${IGC_EnableGEPSimplification:-0}"
+export SYCL_CACHE_PERSISTENT="${SYCL_CACHE_PERSISTENT:-1}"
+export ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:0}"
 
 echo "======================================================================"
 echo " Intel Arc B580 Tuning Sweep for Inkling-2-Mini SQ-20 v2"
@@ -414,19 +423,30 @@ export STRATA_INK_TAIL_SKIP=turbo-max
 
 ## 6. Real Model Verification & Launch Command
 
-Launch `strata-inkling-sycl` on your real model with DFlash 2 speculative decoding enabled:
+### Benchmark Model Speed (`strata-inkling-sycl --bench`)
+Run the standalone shape-engine benchmark on your model to measure real prompt prefill tok/s and decode tok/s:
 
 ```bash
 # Load your tuned config
 source bench_results/b580_.../b580_turbo_balanced.env
 
-# Launch inference
+# Benchmark end-to-end prefill and decode throughput
 ./build-inkling-bmg/strata-inkling-sycl \
   --model /models/inkling-2-mini-sq20-v2.strata \
-  --prompt "Write a high-performance multithreaded queue in modern C++." \
-  --max-tokens 512 \
-  --draft on \
-  --temp 0
+  --bench
+```
+
+### Launch Interactive Generation (`strata launch`)
+Serve or generate tokens using the Strata Terminal CLI with DFlash 2 speculative drafting enabled:
+
+```bash
+# Load your tuned config
+source bench_results/b580_.../b580_turbo_balanced.env
+
+# Launch serving or inference
+strata launch \
+  --model /models/inkling-2-mini-sq20-v2.strata \
+  --draft on
 ```
 
 ### Expected Performance Targets on Arc B580 (12 GB):

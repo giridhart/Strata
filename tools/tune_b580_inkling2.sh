@@ -7,8 +7,14 @@ OUTPUT_DIR="bench_results/b580_$(date +%Y%m%d_%H%M%S)"
 mkdir -p "${OUTPUT_DIR}"
 
 if [ -f /opt/intel/oneapi/setvars.sh ]; then
-    source /opt/intel/oneapi/setvars.sh > /dev/null 2>&1 || true
+    set +u
+    source /opt/intel/oneapi/setvars.sh --force > /dev/null 2>&1 || true
+    set -u
 fi
+
+export IGC_EnableGEPSimplification="${IGC_EnableGEPSimplification:-0}"
+export SYCL_CACHE_PERSISTENT="${SYCL_CACHE_PERSISTENT:-1}"
+export ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:0}"
 
 echo "======================================================================"
 echo " Intel Arc B580 Tuning Sweep for Inkling-2-Mini SQ-20 v2"
