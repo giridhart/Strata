@@ -11,6 +11,13 @@ TARGET_MODE="${2:-fat}"   # fat | bmg | acm | jit
 
 mkdir -p "${OUT_DIR}"
 
+if ! command -v icpx >/dev/null 2>&1 && [ -f /opt/intel/oneapi/setvars.sh ]; then
+  # shellcheck source=/dev/null
+  set +u
+  source /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1 || true
+  set -u
+fi
+
 ICPX="${ICPX:-icpx}"
 CC="${CC:-icx}"
 
@@ -102,11 +109,18 @@ else
       ;;
     bmg)
       if [ "${HAS_OCLOC}" = "1" ] && ocloc ids bmg_g31 >/dev/null 2>&1; then
-        TARGETS_CSV="intel_gpu_bmg_g21,intel_gpu_bmg_g31,intel_gpu_lnl_m,spir64"
+        TARGETS_CSV="intel_gpu_bmg_g21,intel_gpu_bmg_g31,spir64"
       elif [ "${HAS_OCLOC}" = "1" ]; then
-        TARGETS_CSV="intel_gpu_bmg_g21,intel_gpu_lnl_m,spir64"
+        TARGETS_CSV="intel_gpu_bmg_g21,spir64"
       else
         echo "[build_inkling_sycl] WARNING: ocloc not found; falling back to spir64 JIT for TARGET_MODE=bmg" >&2
+        TARGETS_CSV="spir64"
+      fi
+      ;;
+    lnl|xe2)
+      if [ "${HAS_OCLOC}" = "1" ]; then
+        TARGETS_CSV="intel_gpu_lnl_m,spir64"
+      else
         TARGETS_CSV="spir64"
       fi
       ;;

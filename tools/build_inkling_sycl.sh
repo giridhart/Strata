@@ -27,10 +27,10 @@ TARGETS=()
 
 print_help() {
     cat <<EOF
-Usage: $(basename "$0") [options] [targets...]
+Usage: $(basename "$0") [options] [target_mode] [targets...]
 
 Quiet build wrapper for Inkling-2-Mini SYCL targets (standalone strata-inkling-sycl
-binary, parity tests, and Google Benchmark perf suite).
+binary, strata-inkling CMake binary, parity tests, and Google Benchmark perf suite).
 
 Options:
   -r, --reconfigure        Force CMake reconfiguration
@@ -40,27 +40,23 @@ Options:
                            for Intel VTune profiling
   --build-type TYPE        Specify CMake build type (Release, RelWithDebInfo, Debug)
                            (default: Release)
+  --out-dir DIR            Output directory for standalone strata-inkling-sycl binary
   --binary                 Build standalone strata-inkling-sycl binary via build_inkling_sycl.sh
   --tests                  Build CMake Inkling2 SYCL parity/graph/fit test targets
   --perf                   Build perf_inkling2_kernels Google Benchmark target
   --all                    Build standalone binary + all tests + perf benchmark
   -h, --help               Show this help message and exit
 
-Environment Variables:
-  BUILD_DIR=...            CMake build directory (default: build-inkling-sycl)
-  BIN_OUT_DIR=...          Standalone binary output directory (default: BUILD_DIR / build-inkling-sycl)
-  BUILD_TYPE=...           Set default build type (e.g. RelWithDebInfo)
-  PROFILE=1                Equivalent to --profile
-  AOT_BMG=1                Enable AOT compilation for Intel Arc Battlemage (bmg)
-  AOT_DEVICE=...           Override AOT device (e.g. bmg_g21, bmg_g31, lnl_m, acm_g10)
-  TARGET_MODE=...          Standalone binary target mode: bmg | fat | acm | jit (default: jit, or bmg if AOT_BMG=1)
-  GRF_MODE=...             Optional AOT GRF override for standalone binary: 128 | 256
-  JOBS=N                   Parallel compilation jobs (default: nproc or 4)
+Target Modes (standalone binary):
+  bmg, jit, fat, acm, lnl, xe2
 
 Examples:
-  $(basename "$0")                                  # Build standalone strata-inkling-sycl binary
+  $(basename "$0")                                  # Build standalone strata-inkling-sycl binary (JIT)
+  $(basename "$0") bmg                              # Build standalone binary with BMG AOT
+  $(basename "$0") build-inkling-bmg bmg            # Build standalone binary into build-inkling-bmg
   $(basename "$0") --all                            # Build binary + tests + perf_inkling2_kernels
   $(basename "$0") --tests                          # Build parity, graph-limit, and fit tests
+  $(basename "$0") strata-inkling                   # Build CMake strata-inkling binary
   $(basename "$0") perf_inkling2_kernels            # Build a specific CMake target
   AOT_BMG=1 AOT_DEVICE=bmg_g21 $(basename "$0")     # AOT build for Arc B580
 EOF
@@ -95,6 +91,10 @@ while [[ $# -gt 0 ]]; do
             RECONFIGURE=true
             shift 2
             ;;
+        --out-dir|--bin-out-dir)
+            BIN_OUT_DIR="$2"
+            shift 2
+            ;;
         --binary)
             BUILD_BINARY=true
             shift
@@ -118,7 +118,22 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             print_help
             ;;
+        bmg|jit|fat|acm|lnl|xe2)
+            TARGET_MODE="$1"
+            BUILD_BINARY=true
+            shift
+            ;;
         strata-inkling-sycl)
+            BUILD_BINARY=true
+            shift
+            ;;
+        strata-inkling)
+            BUILD_CMAKE=true
+            TARGETS+=("strata-inkling")
+            shift
+            ;;
+        build-*)
+            BIN_OUT_DIR="$1"
             BUILD_BINARY=true
             shift
             ;;

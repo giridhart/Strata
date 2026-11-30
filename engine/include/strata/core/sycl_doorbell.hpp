@@ -15,6 +15,14 @@
 #ifndef STRATA_HAVE_ZE
 #define STRATA_HAVE_ZE 1
 #endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 #endif
 
 namespace strata {
@@ -59,6 +67,35 @@ inline uint32_t spin_max(const sycl::queue& q) {
 namespace detail {
 inline std::unordered_set<void*>& uncached_set() { static std::unordered_set<void*> s; return s; }
 inline std::mutex& uncached_mu() { static std::mutex m; return m; }
+
+#ifdef STRATA_HAVE_ZE
+struct ZeMemFns {
+    decltype(&zeMemAllocHost) alloc_host = nullptr;
+    decltype(&zeMemFree) free_mem = nullptr;
+};
+inline const ZeMemFns& get_ze_mem_fns() {
+    static const ZeMemFns fns = [] {
+        ZeMemFns f;
+#if defined(_WIN32)
+        HMODULE h = LoadLibraryA("ze_loader.dll");
+        if (h) {
+            f.alloc_host = reinterpret_cast<decltype(&zeMemAllocHost)>(GetProcAddress(h, "zeMemAllocHost"));
+            f.free_mem = reinterpret_cast<decltype(&zeMemFree)>(GetProcAddress(h, "zeMemFree"));
+        }
+#else
+        void* h = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_NOLOAD);
+        if (!h) h = dlopen("libze_loader.so.1", RTLD_NOW);
+        if (!h) h = dlopen("libze_loader.so", RTLD_NOW);
+        if (h) {
+            f.alloc_host = reinterpret_cast<decltype(&zeMemAllocHost)>(dlsym(h, "zeMemAllocHost"));
+            f.free_mem = reinterpret_cast<decltype(&zeMemFree)>(dlsym(h, "zeMemFree"));
+        }
+#endif
+        return f;
+    }();
+    return fns;
+}
+#endif
 }  // namespace detail
 
 inline void* host_malloc_polled(size_t bytes, sycl::queue& q) {
@@ -69,17 +106,20 @@ inline void* host_malloc_polled(size_t bytes, sycl::queue& q) {
 #ifdef STRATA_HAVE_ZE
     static const bool on = [] { const char* v = std::getenv("STRATA_HOST_UNCACHED"); return !(v && v[0] == '0'); }();
     if (on && q.get_backend() == sycl::backend::ext_oneapi_level_zero) {
-        auto ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
-        ze_host_mem_alloc_desc_t d{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED};
-        void* p = nullptr;
-        if (zeMemAllocHost(ctx, &d, bytes, 64, &p) == ZE_RESULT_SUCCESS && p != nullptr) {
-            std::lock_guard<std::mutex> lk(detail::uncached_mu());
-            detail::uncached_set().insert(p);
-            if (vdbg) {
-                std::fprintf(stderr, "doorbell dbg: host_malloc_polled(%zu) -> zeMemAllocHost uncached %p\n", bytes, p);
-                std::fflush(stderr);
+        const auto& ze = detail::get_ze_mem_fns();
+        if (ze.alloc_host) {
+            auto ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
+            ze_host_mem_alloc_desc_t d{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED};
+            void* p = nullptr;
+            if (ze.alloc_host(ctx, &d, bytes, 64, &p) == ZE_RESULT_SUCCESS && p != nullptr) {
+                std::lock_guard<std::mutex> lk(detail::uncached_mu());
+                detail::uncached_set().insert(p);
+                if (vdbg) {
+                    std::fprintf(stderr, "doorbell dbg: host_malloc_polled(%zu) -> zeMemAllocHost uncached %p\n", bytes, p);
+                    std::fflush(stderr);
+                }
+                return p;
             }
-            return p;
         }
     }
 #endif
@@ -97,8 +137,11 @@ inline void host_free_polled(void* p, sycl::queue& q) {
     {
         std::lock_guard<std::mutex> lk(detail::uncached_mu());
         if (detail::uncached_set().erase(p)) {
-            zeMemFree(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context()), p);
-            return;
+            const auto& ze = detail::get_ze_mem_fns();
+            if (ze.free_mem) {
+                ze.free_mem(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context()), p);
+                return;
+            }
         }
     }
 #endif
