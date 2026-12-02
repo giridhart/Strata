@@ -50,10 +50,31 @@ struct alignas(8) uint2_u64 {
     uint32_t y;
 };
 
-// 4096-entry 64-bit lookup table ported from DeepSeek-V4.1 (src/dsv41/ds4_iq1m_codes.inc)
-static const uint2_u64 kIq1mCodesHost[4096] = {
-#include "../../src/dsv41/ds4_iq1m_codes.inc"
-};
+// 4096-entry 64-bit lookup table derived directly from iq1s_grid_gpu (self-contained, no dsv41 .inc dependency).
+// Entry idx = (delta_bit << 11) | grid_idx encodes 8 signed int8 values: 8 * (q[j] - 1) + (delta_bit ? -1 : +1),
+// matching baseline d * (q[j] + (-1 +/- 0.125)) when multiplied by (d * 0.125f).
+static const uint2_u64* iq1m_codes_host() {
+    static const std::vector<uint2_u64> tbl = []() {
+        std::vector<uint2_u64> t(4096);
+        for (uint32_t lut_idx = 0; lut_idx < 4096; ++lut_idx) {
+            const uint32_t grid_idx = lut_idx & 0x7ffu;
+            const int delta_i8 = (lut_idx & 0x800u) ? -1 : 1;
+            const uint32_t raw = iq1s_grid_gpu[grid_idx];
+            uint32_t g32[2] = { raw & 0x0f0f0f0fu, (raw >> 4) & 0x0f0f0f0fu };
+            const int8_t* q = reinterpret_cast<const int8_t*>(g32);
+            int8_t c[8];
+            for (int j = 0; j < 8; ++j) {
+                c[j] = static_cast<int8_t>(8 * (static_cast<int>(q[j]) - 1) + delta_i8);
+            }
+            uint2_u64 packed{};
+            std::memcpy(&packed, c, sizeof(packed));
+            t[lut_idx] = packed;
+        }
+        return t;
+    }();
+    return tbl.data();
+}
+#define kIq1mCodesHost (iq1m_codes_host())
 
 // Helper to initialize valid IQ1_M blocks with proper FP16 scales
 void init_iq1m_blocks(block_iq1_m* blocks, size_t num_blocks, uint32_t seed = 42) {

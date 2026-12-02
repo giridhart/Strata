@@ -40,22 +40,45 @@ inline std::string num(double v) {
 inline std::string u64(uint64_t v) { return std::to_string((unsigned long long) v); }
 
 struct Value {
+    struct Entry;
     enum Type { Null, Bool, Number, String, Array, Object } type = Null;
     bool b = false;
     double n = 0.0;
     std::string s;
     std::vector<Value> a;
-    std::vector<std::pair<std::string, Value>> o;
+    std::vector<Entry> o;
 
-    const Value* get(const std::string& key) const {
-        if (type != Object) return nullptr;
-        for (const auto& kv : o) if (kv.first == key) return &kv.second;
-        return nullptr;
-    }
+    Value();
+    ~Value();
+    Value(const Value&);
+    Value& operator=(const Value&);
+    Value(Value&&) noexcept;
+    Value& operator=(Value&&) noexcept;
+
+    const Value* get(const std::string& key) const;
     double num_or(const std::string& key, double d) const { const Value* v = get(key); return v && v->type == Number ? v->n : d; }
     bool bool_or(const std::string& key, bool d) const { const Value* v = get(key); return v && v->type == Bool ? v->b : d; }
     std::string str_or(const std::string& key, const std::string& d) const { const Value* v = get(key); return v && v->type == String ? v->s : d; }
 };
+
+struct Value::Entry {
+    std::string first;
+    Value second;
+    Entry(std::string k, Value v) : first(std::move(k)), second(std::move(v)) {}
+};
+
+inline Value::Value() = default;
+inline Value::~Value() = default;
+inline Value::Value(const Value&) = default;
+inline Value& Value::operator=(const Value&) = default;
+inline Value::Value(Value&&) noexcept = default;
+inline Value& Value::operator=(Value&&) noexcept = default;
+
+inline const Value* Value::get(const std::string& key) const {
+    if (type != Object) return nullptr;
+    for (const auto& kv : o) if (kv.first == key) return &kv.second;
+    return nullptr;
+}
 
 class Parser {
 public:
