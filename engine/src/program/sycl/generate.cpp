@@ -67,6 +67,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_tree.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/stream_watch.hpp"
@@ -646,6 +647,10 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;  ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                    ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                 ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
+    std::string loop_adapter;             ///< --loop-adapter FILE (.safetensors, optional sibling .json)
+    int loop_passes = 0;                  ///< --loop-passes N (1 = pass-through, default 2 when --loop-adapter is given)
+    float loop_cd_omega = 0.0f;           ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
 };
 
 void usage() {
@@ -750,6 +755,9 @@ void usage() {
         "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
         "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
         "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+        "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
+        "  --loop-passes N      recurrent core passes T when --loop-adapter is set (1=stock pass-through, default 2; 1..8)\n"
+        "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
         "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
         "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
         "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -1698,7 +1706,13 @@ int main(int argc, char** argv) try {
                     std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str());
                     return 2;
                 }
-            } else if (a == "--no-spec-split")
+            } else if (a == "--loop-adapter")
+                o.loop_adapter = next("--loop-adapter");
+            else if (a == "--loop-passes")
+                o.loop_passes = std::atoi(next("--loop-passes"));
+            else if (a == "--loop-cd-omega")
+                o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
+            else if (a == "--no-spec-split")
                 o.spec_split = false;
             else if (a == "--eos-ids") {
                 std::string e;
@@ -2610,6 +2624,21 @@ int main(int argc, char** argv) try {
             std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
             return 2;
         }
+    }
+    if (!o.loop_adapter.empty()) {
+        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        if (passes >= 2 && !o.layer_split.empty()) {
+            std::fprintf(stderr, "strata generate: SYCL --loop-adapter with T>=2 currently supports single-GPU only (omit --layer-split)\n");
+            return 2;
+        }
+        std::string loop_sum, loop_err;
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+                                                loop_sum, loop_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
+                     o.loop_adapter.c_str());
     }
     if (o.max_context < (int64_t)o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",

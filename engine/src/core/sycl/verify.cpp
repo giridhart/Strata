@@ -24,11 +24,13 @@ inline sycl::queue& get_default_queue() {
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -460,7 +462,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t C = (uint64_t)g.ssm_conv_channels, ZV = (uint64_t)g.ssm_value_dim, HV = (uint64_t)g.ssm_v_heads;
     const uint64_t NH = (uint64_t)g.n_head, HD = (uint64_t)g.head_dim, NKV = (uint64_t)g.n_head_kv;
     const uint64_t IQ = (uint64_t)g.idx_q_heads, ID = (uint64_t)g.idx_key_dim;
-    const uint64_t nG = (uint64_t)g.n_gdn_layers(), nQ = (uint64_t)g.n_qsa_layers();
+    const uint64_t nG =
+        (uint64_t)(g.n_gdn_layers() + strata::kernels::loop_extra_gdn_slots(0, g.n_layers, g.qsa_interval));
+    const uint64_t nQ =
+        (uint64_t)(g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval));
+    loop_plan_ = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
     const uint64_t HS = (uint64_t)strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
     const uint64_t TS = (uint64_t)(s.idx_block - 1) * ID;
     const int max_in = (int)std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
@@ -529,6 +535,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ple_ = b.take<float>(T * N);
         emb_ = b.take<float>(T * N);
         R_ = b.take<float>(T * HC * N);
+        if (strata::kernels::loop_adapter().loaded()) {
+            R_anchor_ = b.take<float>(T * HC * N);
+            R_mprev_ = b.take<float>(T * HC * N);
+            R_m0_ = b.take<float>(T * HC * N);
+            ab_alpha_ = b.take<float>(T * HV);
+            ab_beta_ = b.take<float>(T * HV);
+        } else {
+            R_anchor_ = R_mprev_ = R_m0_ = ab_alpha_ = ab_beta_ = nullptr;
+        }
         mixed_ = b.take<float>(T * N);
         bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC);
@@ -861,8 +876,12 @@ bool Verifier::record_window_prologue(int T, sycl::queue* cs, std::string& err) 
 }
 
 
-bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std::string& err) try {
-    VDBG("layer_pre (l=%lld, grp=%d): begin\n", (long long)l, grp);
+bool Verifier::record_layer_pre(int T, size_t sidx, int grp, sycl::queue* cs, std::string& err) try {
+    const strata::kernels::LoopStep& stp = loop_plan_[sidx];
+    const int64_t l = stp.layer;
+    const int pass = stp.pass;
+    const bool loop_on = strata::kernels::loop_adapter().loaded();
+    VDBG("layer_pre (sidx=%zu, l=%lld, pass=%d, grp=%d): begin\n", sidx, (long long)l, pass, grp);
     progress_at("verify window: layer pre", l);
     progress_beat();
     using namespace strata::kernels;
@@ -893,6 +912,16 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
     const int tb = tb_[grp], te = te_[grp], n = te - tb;
 
         stamp(l, 0, grp, cs);
+        if (stp.save_anchor_before) {
+            cs->memcpy(R_anchor_ + (size_t)tb * HC * N, Rt(tb), (size_t)n * HC * N * sizeof(float));
+        }
+        if (stp.run_workspace_entry) {
+            loop_workspace_entry(R_anchor_ + (size_t)tb * HC * N, R_mprev_ + (size_t)tb * HC * N, Rt(tb),
+                                 pass - 1, n, cs);
+        }
+        if (stp.run_cross_pass_mixer) {
+            loop_cross_pass_mixer(Rt(tb), R_mprev_ + (size_t)tb * HC * N, Rt(tb), pass - 1, stp.core_step, n, cs);
+        }
         const LayerView v(wt, l);
         const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
         const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
@@ -903,10 +932,10 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
             wi[h] = need(v, (std::string(pfx[h]) + "inject.weight").c_str(), err);
             if (!wn[h] || !wd[h] || !wu[h] || !wi[h]) return false;
         }
-        // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
-        // already applied it)
-        bool pending = l > 0 && !cvec().covers(l - 1);
-        if (l == 1 && ple_on) {
+        // the previous step's FFN write, folded into this step's first read (unless already materialized)
+        bool pending = loop_on ? (stp.pending_before && sidx > 0 && !cvec().covers(loop_plan_[sidx - 1].layer))
+                               : (l > 0 && !cvec().covers(l - 1));
+        if (l == 1 && pass == 0 && ple_on) {
             float* normalized = (float*)((uint8_t*)ss.ple.scratch + ple_block_scratch_bytes());
             for (int t = tb; t < te; ++t) {
                 gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
@@ -977,17 +1006,22 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
                 if (!native_of(wqkv, v.name("attn_qkv.weight"), err) ||
                     !native_of(wg, v.name("attn_gate.weight"), err) || !native_of(wout, v.name("ssm_out.weight"), err))
                     return false;
-                const int64_t gi = gdn_idx_[(size_t)l];
+                const int64_t gi = stp.gdn_slot;
                 float* state = ss.gdn_state + (size_t)(gi - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t)g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                 float* qkv = qkv_L_ + (size_t)gi * MT * C;
                 float* hb = h_L_ + (size_t)gi * MT * C;
                 float* gate = gate_L_ + (size_t)gi * MT * HV;
                 float* beta = beta_L_ + (size_t)gi * MT * HV;
+                const bool has_gdn_l = loop_on && loop_adapter().has_gdn_lora(pass, l);
+                const bool has_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
+                                                  loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
                 VDBG("layer_pre (l=%lld, grp=%d): GDN native_quantize_q8_1 xm\n", (long long)l, grp);
                 native_quantize_q8_1(xm, xq_, (int)N, n, cs);
                 VDBG("layer_pre (l=%lld, grp=%d): GDN native_mmvq wqkv\n", (long long)l, grp);
                 native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t)tb * C, (int)N, (int)C, n, cs);
+                if (has_gdn_l)
+                    loop_lora_add(xm, (int)N, qkv + (size_t)tb * C, (int)C, pass, l, LoopTarget::kGdnQkv, n, cs);
                 stamp(l, 2, grp, cs);
                 VDBG("layer_pre (l=%lld, grp=%d): GDN conv\n", (long long)l, grp);
                 if (tree_rec_)
@@ -997,12 +1031,26 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
                     gdn_conv_l2_multi(conv, qkv, (const float*)wc->data, hb, (int)C, (int)(2 * HK), EPS, n, cs, tb);
                 stamp(l, 3, grp, cs);
                 VDBG("layer_pre (l=%lld, grp=%d): GDN ab\n", (long long)l, grp);
-                gdn_ab_multi(xm, (const uint16_t*)wa->data, (const uint16_t*)wb->data, (const float*)wdt->data,
-                             (const float*)wsa->data, gate + (size_t)tb * HV, beta + (size_t)tb * HV, (int)N, (int)HV,
-                             n, cs);
+                if (has_ab_l) {
+                    bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*)wa->data, ab_alpha_ + (size_t)tb * HV, HV, N, HV,
+                                              n, cs);
+                    bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*)wb->data, ab_beta_ + (size_t)tb * HV, HV, N, HV,
+                                              n, cs);
+                    loop_lora_add(xm, (int)N, ab_alpha_ + (size_t)tb * HV, (int)HV, pass, l, LoopTarget::kGdnA, n, cs);
+                    loop_lora_add(xm, (int)N, ab_beta_ + (size_t)tb * HV, (int)HV, pass, l, LoopTarget::kGdnB, n, cs);
+                    loop_gdn_ab_epilogue(ab_alpha_ + (size_t)tb * HV, ab_beta_ + (size_t)tb * HV,
+                                         (const float*)wdt->data, (const float*)wsa->data, gate + (size_t)tb * HV,
+                                         beta + (size_t)tb * HV, (int)HV, n, cs);
+                } else {
+                    gdn_ab_multi(xm, (const uint16_t*)wa->data, (const uint16_t*)wb->data, (const float*)wdt->data,
+                                 (const float*)wsa->data, gate + (size_t)tb * HV, beta + (size_t)tb * HV, (int)N,
+                                 (int)HV, n, cs);
+                }
                 stamp(l, 4, grp, cs);
                 VDBG("layer_pre (l=%lld, grp=%d): GDN native_mmvq wg\n", (long long)l, grp);
                 native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t)tb * ZV, (int)N, (int)ZV, n, cs);
+                if (has_gdn_l)
+                    loop_lora_add(xm, (int)N, z_ + (size_t)tb * ZV, (int)ZV, pass, l, LoopTarget::kGdnZ, n, cs);
                 stamp(l, 5, grp, cs);
                 VDBG("layer_pre (l=%lld, grp=%d): GDN step norm\n", (long long)l, grp);
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
@@ -1017,12 +1065,19 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
                 native_quantize_q8_1(y_ + (size_t)tb * ZV, xq_, (int)ZV, n, cs);
                 VDBG("layer_pre (l=%lld, grp=%d): GDN native_mmvq wout\n", (long long)l, grp);
                 native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int)ZV, (int)N, n, cs);
+                if (has_gdn_l)
+                    loop_lora_add(y_ + (size_t)tb * ZV, (int)ZV, bo_ + (size_t)tb * N, (int)N, pass, l,
+                                  LoopTarget::kGdnOut, n, cs);
                 VDBG("layer_pre (l=%lld, grp=%d): GDN done\n", (long long)l, grp);
                 progress_beat();
             } else {
                 // ======================= QSA =======================
-                const int64_t qi = qsa_idx_[(size_t)l];
+                const int64_t qi = stp.qsa_slot;
                 const QsaState& st = ss.qsa_states[qi];
+                const bool has_qsa_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
+                                                   loop_adapter().has_lora(pass, l, LoopTarget::kQsaK) ||
+                                                   loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
+                                                   loop_adapter().has_lora(pass, l, LoopTarget::kQsaO));
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
                                 *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
@@ -1072,6 +1127,12 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
                             cs);
                 native_mmvq(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int)N, (int)(NKV * HD), n,
                             cs);
+                if (has_qsa_l) {
+                    loop_lora_add(xm, (int)N, kcur_ + (size_t)tb * NKV * HD, (int)(NKV * HD), pass, l,
+                                  LoopTarget::kQsaK, n, cs);
+                    loop_lora_add(xm, (int)N, vcur_ + (size_t)tb * NKV * HD, (int)(NKV * HD), pass, l,
+                                  LoopTarget::kQsaV, n, cs);
+                }
                 if (qb)
                     norm_rope(kcur_ + tb * NKV * HD, wkn, (int)(n * NKV), (int)HD, pos_k + tb * NKV);
                 else
@@ -1146,6 +1207,9 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
                 stamp(l, 9, grp, cs);
                 native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int)N,
                             (int)(NH * 2 * HD), n, cs);
+                if (has_qsa_l)
+                    loop_lora_add(xm, (int)N, qfull_ + (size_t)tb * NH * 2 * HD, (int)(NH * 2 * HD), pass, l,
+                                  LoopTarget::kQsaQ, n, cs);
                 if (qb) {
                     if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                         native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int)(2 * HD), (const float*)wqn->data,
@@ -1232,6 +1296,9 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
                 stamp(l, 14, grp, cs);
                 native_quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int)(NH * HD), n, cs);
                 native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int)(NH * HD), (int)N, n, cs);
+                if (has_qsa_l)
+                    loop_lora_add(attn32_ + (size_t)tb * NH * HD, (int)(NH * HD), bo_ + (size_t)tb * N, (int)N, pass, l,
+                                  LoopTarget::kQsaO, n, cs);
             }
         } catch (const std::exception& e) {
             /*
@@ -1249,8 +1316,23 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
+        const bool has_gate_l = loop_on && loop_adapter().has_lora(pass, l, LoopTarget::kMoeGate);
         VDBG("layer_pre (l=%lld, grp=%d): router start\n", (long long)l, grp);
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
+        if (has_gate_l && w_router != nullptr) {
+            try {
+                bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*)w_router->data, logits_ + tb * NE, NE, N,
+                                          NE, n, cs);
+                loop_lora_add(mixed_ + (size_t)tb * N, (int)N, logits_ + (size_t)tb * NE, (int)NE, pass, l,
+                              LoopTarget::kMoeGate, n, cs);
+                if (native_router_enabled() && NE == 512 && K == 10)
+                    native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                else
+                    router_top10(logits_ + tb * NE, n, (int)NE, (int)K, ids_ + tb * K, w_ + tb * K, cs);
+            } catch (const std::exception& e) {
+                err = "verify router (loop): " + std::string(e.what());
+                return false;
+            }
+        } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
             try {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*)w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
@@ -1318,12 +1400,12 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
             resident_plan(ids_ + tb * K, n * (int)K, (int)K, hits_.d_res + l * g.n_expert, (int)g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long)hits_.blob,
                           plan_ + (size_t)grp * (size_t)(plan_i32_ + 16), (long long)max_t_ * K, skip_ + grp,
-                          (uint32_t)((l - lb_) * G + grp + 1), cs);
+                          (uint32_t)((int64_t)sidx * G + grp + 1), cs);
             if (lean && mstage_ != nullptr)
                 resident_plan_set_stage(nullptr, 0, nullptr);
         }
         if (!lean && !recording_res_) {
-            const uint32_t want = (uint32_t)((l - lb_) * G + grp + 1);
+            const uint32_t want = (uint32_t)((int64_t)sidx * G + grp + 1);
             VDBG("layer_pre (l=%lld, grp=%d): doorbell_publish_value (m_seq_=%p, want=%u, n=%d, k=%ld)\n",
                  (long long)l, grp, m_seq_, want, n, (long)K);
             doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t)n * N, (int64_t)n * K, m_x_ + tb * N,
@@ -1366,7 +1448,8 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*)wgi->data,
                                     sh_gate_ + (size_t)tb * g.n_ff, sh_up_ + (size_t)tb * g.n_ff, sh_g_ + tb,
                                     shared_ + tb * N, N, g.n_ff, cs,
-                                    qdedup ? (const void*)(nat_xq_ + (size_t)tb * (N / 32) * 36) : nullptr);
+                                    qdedup ? (const void*)(nat_xq_ + (size_t)tb * (N / 32) * 36) : nullptr, 0,
+                                    loop_on ? pass : -1, loop_on ? l : -1);
             } catch (const std::exception& e) {
                 /*
                 DPCT1109:34: Virtual functions cannot be called in SYCL device
@@ -1399,8 +1482,12 @@ bool Verifier::record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std:
 }
 
 
-bool Verifier::record_layer_post(int T, int64_t l, int grp, sycl::queue* cs, std::string& err) try {
-    VDBG("layer_post (l=%lld, grp=%d): begin\n", (long long)l, grp);
+bool Verifier::record_layer_post(int T, size_t sidx, int grp, sycl::queue* cs, std::string& err) try {
+    const strata::kernels::LoopStep& stp = loop_plan_[sidx];
+    const int64_t l = stp.layer;
+    const int pass = stp.pass;
+    const bool loop_on = strata::kernels::loop_adapter().loaded();
+    VDBG("layer_post (sidx=%zu, l=%lld, pass=%d, grp=%d): begin\n", sidx, (long long)l, pass, grp);
     progress_at("verify window: layer post", l);
     progress_beat();
     using namespace strata::kernels;
@@ -1418,7 +1505,7 @@ bool Verifier::record_layer_post(int T, int64_t l, int grp, sycl::queue* cs, std
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     const int tb = tb_[grp], te = te_[grp], n = te - tb;
 
-        const uint32_t ring = (uint32_t)((l - lb_) * G + grp + 1);
+        const uint32_t ring = (uint32_t)((int64_t)sidx * G + grp + 1);
         const int64_t cap = (int64_t)n * K, capx = (int64_t)max_t_ * K;
         int32_t* pl = plan_ + (size_t)grp * (size_t)(plan_i32_ + 16);
         if (recording_res_) {
@@ -1569,7 +1656,40 @@ bool Verifier::record_layer_post(int T, int64_t l, int grp, sycl::queue* cs, std
             }
         VDBG("layer_post (l=%lld, grp=%d): moe_combine done\n", (long long)l, grp);
         stamp(l, 24, grp, cs);
-        if (l == g.n_layers - 1) {
+        const bool cd_here = loop_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1 &&
+                             loop_adapter().cd_omega != 0.0f;
+        const bool tap_here = tap_on_ && !batch_rec_ && l < (int64_t)tap_slot_.size() && tap_slot_[(size_t)l] >= 0 &&
+                              loop_tap_pass(stp, loop_adapter());
+#if defined(STRATA_HAVE_DFLASH2)
+        if (tap_here && !cd_here) {
+            const int64_t nt = (int64_t)tap_layers_.size();
+            strata::kernels::df2_tap_gr(Rt(tb), HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC,
+                                        tap_dev_ + ((size_t)tb * nt + (size_t)tap_slot_[(size_t)l]) * N,
+                                        nt * N, n, N, (int)HC, cs);
+        }
+#endif
+        auto loop_after = [&] {
+            if (stp.save_anchor_after) {
+                cs->memcpy(R_anchor_ + (size_t)tb * HC * N, Rt(tb), (size_t)n * HC * N * sizeof(float));
+            }
+            if (stp.save_mprev_after) {
+                if (pass == 0 && loop_adapter().cd_omega != 0.0f) {
+                    cs->memcpy(R_m0_ + (size_t)tb * HC * N, Rt(tb), (size_t)n * HC * N * sizeof(float));
+                }
+                if (cd_here)
+                    loop_cd_hidden(Rt(tb), R_m0_ + (size_t)tb * HC * N, Rt(tb), loop_adapter().cd_omega, n, cs);
+                cs->memcpy(R_mprev_ + (size_t)tb * HC * N, Rt(tb), (size_t)n * HC * N * sizeof(float));
+            }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (cd_here && tap_here) {
+                const int64_t nt = (int64_t)tap_layers_.size();
+                strata::kernels::df2_tap_rows(Rt(tb),
+                                              tap_dev_ + ((size_t)tb * nt + (size_t)tap_slot_[(size_t)l]) * N,
+                                              nt * N, N, (int)HC, n, cs);
+            }
+#endif
+        };
+        if (l == g.n_layers - 1 && sidx + 1 == loop_plan_.size()) {
             VDBG("layer_post (l=%lld, grp=%d): final layer residual write\n", (long long)l, grp);
             if (dec_batch && n > 1)
                 gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
@@ -1577,18 +1697,19 @@ bool Verifier::record_layer_post(int T, int64_t l, int grp, sycl::queue* cs, std
                 for (int t = tb; t < te; ++t)
                     gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
             if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            if (loop_on && stp.materialize_after) loop_after();
+        } else if (loop_on && stp.materialize_after) {
+            if (dec_batch && n > 1)
+                gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
+            else
+                for (int t = tb; t < te; ++t)
+                    gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+            if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            loop_after();
         } else if (cvec().covers(l)) {
             VDBG("layer_post (l=%lld, grp=%d): cvec apply\n", (long long)l, grp);
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
-#if defined(STRATA_HAVE_DFLASH2)
-        if (tap_on_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
-            const int64_t nt = (int64_t) tap_layers_.size();
-            strata::kernels::df2_tap_gr(Rt(tb), HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC,
-                                        tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
-                                        nt * N, n, N, (int) HC, cs);
-        }
-#endif
         VDBG("layer_post (l=%lld, grp=%d): end\n", (long long)l, grp);
         return true;
 
@@ -1749,24 +1870,24 @@ bool Verifier::record_window(int T, sycl::queue* cs, std::string& err, void* chu
     if (!tree_rec_) groups_[T] = G;
     if (!record_window_prologue(T, cs, err)) return false;
     for (int grp = 0; grp < G; ++grp) {
-        if (!record_layer_pre(T, lb_, grp, cs, err)) return false;
+        if (!record_layer_pre(T, 0, grp, cs, err)) return false;
     }
     if (rec && !rec->finish(err)) return false;
 
     const int chunk_layers = verify_graph_chunk_layers();
     int layers_in_chunk = 0;
 
-    for (int64_t l = lb_; l < le_; ++l) {
+    for (size_t sidx = 0; sidx < loop_plan_.size(); ++sidx) {
         if (rec && layers_in_chunk == 0 && !rec->start()) {
-            err = "verify: begin layer " + std::to_string(l) + " chunk capture failed";
+            err = "verify: begin step " + std::to_string(sidx) + " chunk capture failed";
             return false;
         }
         for (int grp = 0; grp < G; ++grp) {
-            if (!record_layer_post(T, l, grp, cs, err)) return false;
-            if (l + 1 < le_ && !record_layer_pre(T, l + 1, grp, cs, err)) return false;
+            if (!record_layer_post(T, sidx, grp, cs, err)) return false;
+            if (sidx + 1 < loop_plan_.size() && !record_layer_pre(T, sidx + 1, grp, cs, err)) return false;
         }
         layers_in_chunk++;
-        if (rec && (layers_in_chunk >= chunk_layers || l + 1 == le_)) {
+        if (rec && (layers_in_chunk >= chunk_layers || sidx + 1 == loop_plan_.size())) {
             if (!rec->finish(err)) return false;
             layers_in_chunk = 0;
         }
@@ -2079,8 +2200,9 @@ bool Verifier::record_commit(sycl::queue* cs, std::string& err) {
             const char* e = std::getenv("STRATA_COMMIT_BATCH");
             return e != nullptr && e[0] == '1';
         }();
+        const bool commit_batch_eff = commit_batch && !loop_adapter().loaded();
         bool gdn_batched = false;
-        if (commit_batch) {
+        if (commit_batch_eff) {
             int64_t n_gdn = 0;
             bool norms_ok = true;
             for (int64_t l = lb_; l < le_ && norms_ok; ++l)
@@ -2098,7 +2220,7 @@ bool Verifier::record_commit(sycl::queue* cs, std::string& err) {
                     (int)n_gdn, commit_, cs);
         }
         bool qsa_batched = false;
-        if (commit_batch) {
+        if (commit_batch_eff) {
             QsaIndexerLayers il;
             int nq = 0;
             int64_t mc = -1;
@@ -2128,37 +2250,41 @@ bool Verifier::record_commit(sycl::queue* cs, std::string& err) {
                 qsa_batched = true;
             }
         }
-        for (int64_t l = lb_; l < le_; ++l) {
+        for (size_t sidx = 0; sidx < loop_plan_.size(); ++sidx) {
+            const LoopStep& stp = loop_plan_[sidx];
+            const int64_t l = stp.layer;
             const LayerView v(*wt_, l);
             if (is_qsa_layer(g, l) && qsa_batched) {
                 ++qsa_index;
             } else if (!is_qsa_layer(g, l) && gdn_batched) {
                 ++gdn_index;
             } else if (!is_qsa_layer(g, l)) {
+                const int64_t gi = stp.gdn_slot;
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) return false;
-                float* state = ss.gdn_state + (size_t)(gdn_index - ss.gdn_ord0) * gdn_floats;
+                float* state = ss.gdn_state + (size_t)(gi - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t)g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                const float* qkv = qkv_L_ + (size_t)gdn_index * MT * C;
+                const float* qkv = qkv_L_ + (size_t)gi * MT * C;
                 gdn_conv_commit(conv, qkv, (int)C, commit_, cs);
-                gdn_step_norm_multi(state, h_L_ + (size_t)gdn_index * MT * C, (int)C,
-                                    gate_L_ + (size_t)gdn_index * MT * HV, beta_L_ + (size_t)gdn_index * MT * HV, z_,
+                gdn_step_norm_multi(state, h_L_ + (size_t)gi * MT * C, (int)C,
+                                    gate_L_ + (size_t)gi * MT * HV, beta_L_ + (size_t)gi * MT * HV, z_,
                                     (const float*)wnm->data, EPS, y_dummy_, (int)g.ssm_k_heads, (int)HV, (int)MT,
                                     commit_, cs, (int)MT);
                 ++gdn_index;
             } else {
-                const QsaState& st = ss.qsa_states[qsa_index];
+                const int64_t qi = stp.qsa_slot;
+                const QsaState& st = ss.qsa_states[qi];
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) return false;
-                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t)qsa_index * TS, TS, cs);
+                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t)qi * TS, TS, cs);
                 const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                 if (commit_batch) {
-                    native_qsa_indexer_append_steps(idx_raw_L_ + (size_t)qsa_index * MT * ID, commit_ + 2, 1, (int)MT,
+                    native_qsa_indexer_append_steps(idx_raw_L_ + (size_t)qi * MT * ID, commit_ + 2, 1, (int)MT,
                                                     0, (const float*)wikn->data, EPS, ib, s, st.max_cells,
                                                     rope_scaling(), cs);
                 } else {
                     for (int64_t t = 0; t < MT; ++t)
-                        native_qsa_indexer_append(idx_raw_L_ + (size_t)(qsa_index * MT + t) * ID, commit_ + 2 + t, 0,
+                        native_qsa_indexer_append(idx_raw_L_ + (size_t)(qi * MT + t) * ID, commit_ + 2 + t, 0,
                                                   (const float*)wikn->data, EPS, ib, s, st.max_cells, rope_scaling(),
                                                   cs);
                 }
@@ -2336,12 +2462,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         VDBG("direct prologue done\n");
         for (int grp = 0; grp < G; ++grp) {
-            VDBG("direct layer pre start (l=%lld, grp=%d)\n", (long long)lb_, grp);
-            if (!record_layer_pre(T, lb_, grp, cs_, rerr)) {
+            VDBG("direct layer pre start (sidx=0, l=%lld, grp=%d)\n", (long long)loop_plan_[0].layer, grp);
+            if (!record_layer_pre(T, 0, grp, cs_, rerr)) {
                 err = "verify direct layer pre: " + rerr;
                 return false;
             }
-            VDBG("direct layer pre done (l=%lld, grp=%d)\n", (long long)lb_, grp);
+            VDBG("direct layer pre done (sidx=0, grp=%d)\n", grp);
         }
     }
     VDBG("queue flush start\n");
@@ -2354,7 +2480,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    const int64_t steps = (le_ - lb_) * G;
+    const int64_t steps = (int64_t)loop_plan_.size() * G;
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;  // #267 test hook (off: false)
     const bool lean = is_lean();
     const bool bal_active = bal_disp_ != nullptr && bal_disp_->pcie_model.on && !run_res && !lean && steps <= 512;
@@ -2364,7 +2490,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     bool bal_ok[512] = {};
     VDBG("waiting loop starting: lean=%d, test_stall=%d, steps=%lld, G=%d\n", (int)lean, (int)test_stall, (long long)steps, G);
     for (int64_t k = 0; (!run_res && (!lean || test_stall)) && k < steps; ++k) {
-        const int64_t l = lb_ + k / G;
+        const size_t sidx = (size_t)(k / G);
+        const int64_t l = loop_plan_[sidx].layer;
         const int grp = (int)(k % G);
         const uint32_t want = (uint32_t)(k + 1);
         const Clock::time_point a = Clock::now();
@@ -2456,15 +2583,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
              (long long)l, want, *(volatile uint32_t*)h_flagA_, *(volatile uint32_t*)h_flagB_, *flag);
         if (progressive) {
             std::string rerr;
-            VDBG("layer %lld (grp %d): dispatching record_layer_post\n", (long long)l, grp);
-            if (!record_layer_post(T, l, grp, cs_, rerr)) {
+            VDBG("step %zu layer %lld (grp %d): dispatching record_layer_post\n", sidx, (long long)l, grp);
+            if (!record_layer_post(T, sidx, grp, cs_, rerr)) {
                 err = "verify direct layer post: " + rerr;
                 return false;
             }
-            if (l + 1 < le_) {
-                VDBG("layer %lld -> %lld (grp %d): dispatching next record_layer_pre\n",
-                     (long long)l, (long long)(l + 1), grp);
-                if (!record_layer_pre(T, l + 1, grp, cs_, rerr)) {
+            if (sidx + 1 < loop_plan_.size()) {
+                VDBG("step %zu -> %zu (grp %d): dispatching next record_layer_pre\n", sidx, sidx + 1, grp);
+                if (!record_layer_pre(T, sidx + 1, grp, cs_, rerr)) {
                     err = "verify direct layer pre: " + rerr;
                     return false;
                 }
@@ -2476,13 +2602,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (progressive) {
         if (lean && !test_stall) {
             std::string rerr;
-            for (int64_t l = lb_; l < le_; ++l) {
+            for (size_t sidx = 0; sidx < loop_plan_.size(); ++sidx) {
                 for (int grp = 0; grp < G; ++grp) {
-                    if (!record_layer_post(T, l, grp, cs_, rerr)) {
+                    if (!record_layer_post(T, sidx, grp, cs_, rerr)) {
                         err = "verify direct layer post: " + rerr;
                         return false;
                     }
-                    if (l + 1 < le_ && !record_layer_pre(T, l + 1, grp, cs_, rerr)) {
+                    if (sidx + 1 < loop_plan_.size() && !record_layer_pre(T, sidx + 1, grp, cs_, rerr)) {
                         err = "verify direct layer pre: " + rerr;
                         return false;
                     }
@@ -2815,7 +2941,8 @@ bool Verifier::compact_tree_path(const int* path, int n_keep, std::string& err) 
     const QsaShapes s = shapes_of(g);
     const int64_t N = g.n_embd, HC = g.hc, C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim;
     const int64_t MT = max_t_;
-    const int nG = (int)g.n_gdn_layers(), nQ = (int)g.n_qsa_layers();
+    const int nG = (int)(g.n_gdn_layers() + strata::kernels::loop_extra_gdn_slots(0, g.n_layers, g.qsa_interval));
+    const int nQ = (int)(g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval));
     const int64_t HS = (int64_t)NG_HIST * NG_HC_DIM;
     const bool ple_on = ss.ple.ready() && ple_stage();
     bool any = false;

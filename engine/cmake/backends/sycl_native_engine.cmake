@@ -96,6 +96,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_ENABLE_SYCL)
                           src/kernels/sycl/kv_q4.cpp
                           src/kernels/sycl/fused_gr.cpp
                           src/kernels/sycl/cvec.cpp
+                          src/kernels/sycl/loop_adapter.cpp
                           src/kernels/sycl/qsa_decode_attn.cpp
                           src/kernels/sycl/qsa_prompt_attn.cpp
                           src/kernels/sycl/qsa_prompt_attn_esimd.cpp
@@ -388,6 +389,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_ENABLE_SYCL)
   endif()
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_SYCL)
+    add_executable(loop_adapter_parity src/kernels/sycl/loop_adapter_parity.cpp)
+    target_link_libraries(loop_adapter_parity PRIVATE strata_engine)
+    add_test(NAME loop_adapter_parity COMMAND loop_adapter_parity)
+    set_tests_properties(loop_adapter_parity PROPERTIES RESOURCE_LOCK gpu TIMEOUT 180)
+  endif()
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
     target_include_directories(host_graph_launch_test PRIVATE include)

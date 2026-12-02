@@ -28,6 +28,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -222,13 +223,14 @@ private:
     bool record_commit(sycl::queue* cs, std::string& err);
     bool record_window(int T, sycl::queue* cs, std::string &err, void* chunk_rec = nullptr);
     bool record_window_prologue(int T, sycl::queue* cs, std::string& err);
-    bool record_layer_pre(int T, int64_t l, int grp, sycl::queue* cs, std::string& err);
-    bool record_layer_post(int T, int64_t l, int grp, sycl::queue* cs, std::string& err);
+    bool record_layer_pre(int T, size_t sidx, int grp, sycl::queue* cs, std::string& err);
+    bool record_layer_post(int T, size_t sidx, int grp, sycl::queue* cs, std::string& err);
     bool record_window_epilogue(int T, sycl::queue* cs, std::string& err);
     float* Rt(int t) const;
     void stamp(int64_t l, int i, int grp, sycl::queue* cs);
     std::vector<int64_t> gdn_idx_;
     std::vector<int64_t> qsa_idx_;
+    std::vector<strata::kernels::LoopStep> loop_plan_;
     static constexpr int kProfPer = 33;              // stamps per layer (32 left the hc-read second
                                       // half's up-stamp at slot 32 = the next layer's slot 0: D8)
     bool prof_on_ = false;
@@ -312,6 +314,8 @@ private:
     strata::kernels::VerifyTreeMap* tree_d_ = nullptr;
     float* tree_gdn_snap_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
+    float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped GDN a/b LoRA staging (T * HV)
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
@@ -382,6 +386,7 @@ private:
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -1131,6 +1136,8 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
+    float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped GDN a/b LoRA staging (T * HV)
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns
