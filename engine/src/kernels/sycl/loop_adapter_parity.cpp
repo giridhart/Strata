@@ -775,13 +775,19 @@ bool test_real_checkpoint_and_session(sycl::queue& q, const std::string& ckpt_pa
         sycl::free(d_y16, q);
     }
 
-    // 2D: Verify T=3 loads cleanly and pass 1 vs pass 2 produce distinct outputs
+    // 2D: Verify T=3 loads cleanly, parses loop_cd_ref="prev" & t_max=0 (unclamped), and pass 1 vs pass 2 are distinct
     if (!loop_adapter_load(ckpt_path, 3, 0.0f, g.n_layers, g.n_embd, g.hc, sum, err)) {
         std::fprintf(stderr, "FAIL: real ckpt T=3 failed: %s\n", err.c_str());
         return false;
     }
-    std::printf("  PASS [real ckpt T=3: %s]\n", sum.c_str());
-    std::vector<float> ws_p1((size_t)hc_dim), ws_p2((size_t)hc_dim);
+    if (loop_adapter().cd_ref != "prev" || loop_adapter().t_max != 0) {
+        std::fprintf(stderr, "FAIL: expected cd_ref='prev' and t_max=0, got cd_ref='%s' t_max=%d\n",
+                     loop_adapter().cd_ref.c_str(), loop_adapter().t_max);
+        return false;
+    }
+    std::printf("  PASS [real ckpt T=3: %s, cd_ref=%s, t_max=%d]\n", sum.c_str(), loop_adapter().cd_ref.c_str(),
+                loop_adapter().t_max);
+    std::vector<float> ws_p1((size_t)hc_dim), ws_p2((size_t)hc_dim), ws_p3((size_t)hc_dim);
     loop_workspace_entry(d_ra, d_rm, d_ro, 0, 1, &q);
     q.memcpy(ws_p1.data(), d_ro, ws_p1.size() * 4).wait();
     loop_workspace_entry(d_ra, d_rm, d_ro, 1, 1, &q);
@@ -793,6 +799,23 @@ bool test_real_checkpoint_and_session(sycl::queue& q, const std::string& ckpt_pa
         return false;
     }
     std::printf("  PASS [T=3 per-pass conditioning distinct: max_diff=%.3e]\n", max_pdiff);
+
+    // 2E: Verify T=4 uses trained pass-conditioning slot 2 (not clamped to slot 1 when JSON has "t_max": null)
+    if (!loop_adapter_load(ckpt_path, 4, 0.0f, g.n_layers, g.n_embd, g.hc, sum, err)) {
+        std::fprintf(stderr, "FAIL: real ckpt T=4 failed: %s\n", err.c_str());
+        return false;
+    }
+    loop_workspace_entry(d_ra, d_rm, d_ro, 1, 1, &q);
+    q.memcpy(ws_p2.data(), d_ro, ws_p2.size() * 4).wait();
+    loop_workspace_entry(d_ra, d_rm, d_ro, 2, 1, &q);
+    q.memcpy(ws_p3.data(), d_ro, ws_p3.size() * 4).wait();
+    float max_p23 = 0.0f;
+    for (size_t i = 0; i < ws_p2.size(); ++i) max_p23 = std::max(max_p23, std::fabs(ws_p2[i] - ws_p3[i]));
+    if (max_p23 < 1e-6f) {
+        std::fprintf(stderr, "FAIL: T=4 pass 2 and pass 3 workspace outputs are identical (slot 2 clamped away)\n");
+        return false;
+    }
+    std::printf("  PASS [T=4 trained slot-2 conditioning distinct: %s, max_diff(p2,p3)=%.3e]\n", sum.c_str(), max_p23);
 
     sycl::free(d_ra, q);
     sycl::free(d_rm, q);

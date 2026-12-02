@@ -901,10 +901,16 @@ void parse_sidecar_json(const std::string& safetensors_path, LoopAdapter& cfg, b
     get_int("core_start", cfg.core_start);
     get_int("core_end", cfg.core_end);
     get_int("coda_lora_layers", cfg.coda_lora_layers);
-    get_int("t_max", cfg.t_max);  // null in ckpt_final.json preserves default t_max=3 (matches CUDA reference)
+    if (const JsonVal* v = find_key("t_max")) {
+        if (v->type == JsonVal::kNum)
+            cfg.t_max = (int)std::llround(v->num);
+        else if (v->type == JsonVal::kNull)
+            cfg.t_max = 0;  // explicit JSON null => unclamped pass conditioning (uses trained slot 2 at T=4)
+    }
     get_flt("lora_alpha", cfg.lora_alpha);
     get_bool("per_pass_conditioning", per_pass_cond);
     get_str("mode", cfg.mode);
+    get_str("loop_cd_ref", cfg.cd_ref);
 }
 
 bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTensor>& tensors,
@@ -1000,8 +1006,9 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             return false;
         }
         cfg.entry_rank = (int)ea->shape[0];
-        if (cfg.entry_rank > kMaxRank) {
-            err = "loop_adapter: workspace_entry rank exceeds " + std::to_string(kMaxRank);
+        if (cfg.entry_rank <= 0 || cfg.entry_rank > kMaxRank) {
+            err = "loop_adapter: workspace_entry rank " + std::to_string(cfg.entry_rank) + " out of range [1, " +
+                  std::to_string(kMaxRank) + "]";
             st.reset();
             return false;
         }
@@ -1065,7 +1072,20 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             st.reset();
             return false;
         }
-        cfg.mixer_rank = (int)ma->shape[0];
+        const int mrank = (int)ma->shape[0];
+        if (mrank <= 0 || mrank > kMaxRank) {
+            err = "loop_adapter: mixer rank " + std::to_string(mrank) + " out of range [1, " +
+                  std::to_string(kMaxRank) + "] at core step " + std::to_string(i);
+            st.reset();
+            return false;
+        }
+        if (i == 0) {
+            cfg.mixer_rank = mrank;
+        } else if (mrank != cfg.mixer_rank) {
+            err = "loop_adapter: non-uniform mixer rank at core step " + std::to_string(i);
+            st.reset();
+            return false;
+        }
         auto& mx = st.mixers[(size_t)i];
         mx.norm_w = st.upload_f32(nw->data, err);
         mx.mix_a = st.upload_f32(ma->data, err);

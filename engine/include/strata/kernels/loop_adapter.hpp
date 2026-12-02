@@ -66,6 +66,7 @@ struct LoopAdapter {
     int t_max = 3;                 ///< checkpoint trained T_max (for slot clamping)
     float lora_alpha = 32.0f;
     float cd_omega = 0.0f;
+    std::string cd_ref = "first";  ///< "first" (m_0) or "prev" (m_{T-2}), from JSON loop_cd_ref
     int64_t n_layers = 48;
     int64_t n_embd = 2560;
     int64_t hc = 4;

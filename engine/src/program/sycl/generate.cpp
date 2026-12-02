@@ -1708,8 +1708,17 @@ int main(int argc, char** argv) try {
                 }
             } else if (a == "--loop-adapter")
                 o.loop_adapter = next("--loop-adapter");
-            else if (a == "--loop-passes")
-                o.loop_passes = std::atoi(next("--loop-passes"));
+            else if (a == "--loop-passes") {
+                const std::string v = next("--loop-passes");
+                int parsed = 0;
+                const auto res = std::from_chars(v.data(), v.data() + v.size(), parsed);
+                if (res.ec != std::errc{} || res.ptr != v.data() + v.size() || parsed < 1) {
+                    std::fprintf(stderr, "strata generate: --loop-passes must be an integer >= 1 (got '%s')\n",
+                                 v.c_str());
+                    return 2;
+                }
+                o.loop_passes = parsed;
+            }
             else if (a == "--loop-cd-omega")
                 o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
             else if (a == "--no-spec-split")
@@ -2629,6 +2638,11 @@ int main(int argc, char** argv) try {
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
         if (passes >= 2 && !o.layer_split.empty()) {
             std::fprintf(stderr, "strata generate: SYCL --loop-adapter with T>=2 currently supports single-GPU only (omit --layer-split)\n");
+            return 2;
+        }
+        if (passes >= 2 && !native_pack && !o.serve && o.spec < 2) {
+            std::fprintf(stderr,
+                         "strata generate: --loop-adapter with T>=2 on a non-native pack requires --serve or --spec T (T >= 2)\n");
             return 2;
         }
         std::string loop_sum, loop_err;
@@ -7729,8 +7743,8 @@ int main(int argc, char** argv) try {
     }
 
     for (int64_t pos = pos_start;; ++pos) {
-        // plan v0.3 P6: a native pack's last prompt token is the first verify window (T = 1)
-        if (native_pack) {
+        // plan v0.3 P6: a native pack's (or looped adapter's) last prompt token is the first verify window (T = 1)
+        if (native_pack || strata::kernels::loop_adapter().loaded()) {
             spec_pos = pos;
             break;
         }
@@ -8182,7 +8196,7 @@ int main(int argc, char** argv) try {
         std::vector<int64_t> window_hist((size_t)o.spec + 1, 0);
         // plan v0.3 P6: with a native pack the first window is the last prompt token alone (it produces the first
         // generated token and the MTP's first cell); otherwise the token loop already did that.
-        bool first_window = native_pack;
+        bool first_window = native_pack || strata::kernels::loop_adapter().loaded();
         int mtp_n = 0;
         if (use_mtp && !first_window &&
             !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), (float)o.spec_min_p, &mtp_n)) {

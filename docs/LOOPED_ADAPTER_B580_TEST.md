@@ -71,6 +71,7 @@ export STRATA_PARTIAL_PIN_GIB=48
 export STRATA_ATTN_MERGE_ACTIVE=1
 export STRATA_MMVQ_DECODE_256GRF=0
 export STRATA_B6_MMVQ_ROWS=1
+export STRATA_VERIFY_GRAPH=split
 export STRATA_VERIFY_GRAPH_CHUNK=4
 export STRATA_Q2_BITPLANE=1
 export STRATA_EXP_MODE=0
@@ -92,7 +93,9 @@ export STRATA_SYCL_GRAPH_OPT=1
 export STRATA_FUSE_WAIT=1
 ```
 
-> **Note:** When `--loop-adapter` is active with `T >= 2`, the engine automatically disables `STRATA_PREFILL_LAYER_MAJOR` and `STRATA_COMMIT_BATCH` internally so every recurrent pass uses its own isolated GDN/QSA state slots. You do not need to unset them manually.
+> **Notes:**
+> - `STRATA_VERIFY_GRAPH=split` is required for `STRATA_VERIFY_GRAPH_CHUNK=4` and `STRATA_SYCL_GRAPH_OPT=1` to take effect (without it, `verify_graph_mode()` defaults to `Direct` eager submission). To benchmark direct eager mode instead, unset `STRATA_VERIFY_GRAPH` or set `STRATA_VERIFY_GRAPH=0`.
+> - When `--loop-adapter` is active with `T >= 2`, the engine automatically disables `STRATA_PREFILL_LAYER_MAJOR` and `STRATA_COMMIT_BATCH` internally so every recurrent pass uses its own isolated GDN/QSA state slots. You do not need to unset them manually.
 
 Common CLI arguments (adjust `--expert-cache` down slightly from `1536` to e.g. `1152` or `1280` for `T=2` if VRAM is tight on 12 GB, since `T=2` adds ~272 MiB FP32 adapter + ~357–373 MiB extra GDN/QSA state):
 
@@ -115,7 +118,7 @@ COMMON_ARGS=(
   --pool-workers 26
   --ple-io ram
   --pcie-frac 0.2
-  --temp 0
+  --temperature 0
   --seed 42
   --max-new 512
 )
@@ -168,9 +171,9 @@ Expected:
 
 ## 4. Phase 4B: `T=2` Looped Sanity Check & Benchmark
 
-### Run 3: Standard Greedy Decode (No Speculative Tree First — Cleanest Sanity Check)
+### Run 3: Standard Greedy Decode (No MTP / No Speculative Tree — Cleanest Sanity Check)
 
-First verify `T=2` without speculative tree rollback (`--spec 1`, no `--spec-tree`) so any issue is isolated from tree compaction:
+First verify `T=2` without MTP drafting or speculative tree rollback (`--spec 2` is required by `--native`, while omitting `--mtp` and `--spec-tree` keeps pure 1-token-per-step greedy decode):
 
 ```bash
 "$STRATA_BIN" \
@@ -184,10 +187,11 @@ First verify `T=2` without speculative tree rollback (`--spec 1`, no `--spec-tre
   --kv int8 \
   --kv-resident 20480 \
   --prefill 4096 \
+  --spec 2 \
   --pool-workers 26 \
   --ple-io ram \
   --pcie-frac 0.2 \
-  --temp 0 \
+  --temperature 0 \
   --seed 42 \
   --max-new 512 \
   --loop-adapter "$LOOP_CKPT" \
@@ -239,12 +243,13 @@ What to record from the logs:
 
 ---
 
-## 6. Optional: Serving Mode (`--serve`) Test
+## 6. Optional: Serving Mode (`--serve` + OpenAI/Anthropic HTTP Server)
+
+`strata --serve` speaks the stdin/stdout engine protocol used by `terminal/serve/server.py` (it does not take `--port`). To serve over HTTP on port `8080`, add `"--loop-adapter", "/path/to/ckpt_final.safetensors", "--loop-passes", "2"` (and `--expert-cache 1200`) to your engine `strata.json` `"args"` list, then launch:
 
 ```bash
-"$STRATA_BIN" "${COMMON_ARGS[@]}" \
-  --expert-cache 1200 \
-  --loop-adapter "$LOOP_CKPT" \
-  --loop-passes 2 \
-  --serve --port 8080
+PYTHONPATH=terminal python3 -m serve.server \
+  --engine strata \
+  --config /path/to/strata.json \
+  --port 8080
 ```

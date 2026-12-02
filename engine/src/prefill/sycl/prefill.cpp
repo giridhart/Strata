@@ -423,8 +423,14 @@ struct Stager {
     std::unique_ptr<std::atomic<int>[]> ready;
     std::unique_ptr<std::atomic<char>[]> skipped;
     size_t ready_cap = 0;
-    // gen << 32 | n << 16 | next index: a claim is a CAS on the generation it woke for (a thread late from the
-    // previous layer can never take a job of this one - the expert pool's issue #29 lesson)
+    // (gen & kGenMask) << 40 | n << 20 | next index (20 bits each => up to 1,048,575 jobs per start(),
+    // safe even at --loop-passes 8 where 160 steps * 512 experts = 81,920 jobs would overflow 16 bits):
+    // a claim is a CAS on the generation it woke for (a thread late from the previous layer can never take
+    // a job of this one - the expert pool's issue #29 lesson).
+    static constexpr uint64_t kHeadGenShift = 40;
+    static constexpr uint64_t kHeadNShift = 20;
+    static constexpr uint64_t kHeadIdxMask = (1ull << 20) - 1;
+    static constexpr uint64_t kHeadGenMask = (1ull << 24) - 1;
     std::atomic<uint64_t> head{0};
     std::atomic<int> issued{0}, active{0};
     uint32_t gen = 0;
@@ -531,10 +537,11 @@ struct Stager {
         }
     }
     int claim(uint32_t g) {
+        const uint32_t gm = g & (uint32_t)kHeadGenMask;
         uint64_t cur = head.load(std::memory_order_acquire);
         for (;;) {
-            if ((uint32_t)(cur >> 32) != g) return -1;
-            const int n = (int)((cur >> 16) & 0xffff), j = (int)(cur & 0xffff);
+            if ((uint32_t)(cur >> kHeadGenShift) != gm) return -1;
+            const int n = (int)((cur >> kHeadNShift) & kHeadIdxMask), j = (int)(cur & kHeadIdxMask);
             if (j >= n) return -1;
             if (head.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire))
                 return j;
@@ -556,7 +563,9 @@ struct Stager {
         }
         issued.store(0);
         ++gen;
-        head.store((uint64_t)gen << 32 | (uint64_t)jobs.size() << 16, std::memory_order_release);
+        const uint64_t nj = std::min<uint64_t>(jobs.size(), kHeadIdxMask);
+        head.store(((uint64_t)(gen & kHeadGenMask) << kHeadGenShift) | (nj << kHeadNShift),
+                   std::memory_order_release);
         cv.notify_all();
     }
     /// Layer-major prefill: job j's bytes are not needed after all (the routing skipped the expert) - a thread that has not
@@ -591,7 +600,7 @@ struct Stager {
     }
     /// No job is running after this (the end of a layer, or an early return in the middle of one).
     void finish() {
-        head.store((uint64_t)gen << 32, std::memory_order_release);  // n = 0: nothing more to claim
+        head.store((uint64_t)(gen & kHeadGenMask) << kHeadGenShift, std::memory_order_release);  // n = 0: nothing more to claim
         issued.store(1 << 30, std::memory_order_release);
         while (active.load(std::memory_order_acquire) != 0)
             std::this_thread::yield();
@@ -3831,8 +3840,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         if (pass == strata::kernels::loop_adapter().num_passes - 1 &&
                             strata::kernels::loop_adapter().cd_omega != 0.0f) {
-                            strata::kernels::loop_cd_hidden(m.R, m.R_m0, m.R, strata::kernels::loop_adapter().cd_omega,
-                                                            (int)T, m.cs);
+                            const float* cd_ref_ptr =
+                                (strata::kernels::loop_adapter().cd_ref == "prev") ? m.R_mprev : m.R_m0;
+                            strata::kernels::loop_cd_hidden(m.R, cd_ref_ptr, m.R,
+                                                            strata::kernels::loop_adapter().cd_omega, (int)T, m.cs);
                         }
                         m.cs->memcpy(m.R_mprev, m.R, (size_t)T * D * sizeof(float));
                     }

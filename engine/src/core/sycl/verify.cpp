@@ -1676,8 +1676,12 @@ bool Verifier::record_layer_post(int T, size_t sidx, int grp, sycl::queue* cs, s
                 if (pass == 0 && loop_adapter().cd_omega != 0.0f) {
                     cs->memcpy(R_m0_ + (size_t)tb * HC * N, Rt(tb), (size_t)n * HC * N * sizeof(float));
                 }
-                if (cd_here)
-                    loop_cd_hidden(Rt(tb), R_m0_ + (size_t)tb * HC * N, Rt(tb), loop_adapter().cd_omega, n, cs);
+                if (cd_here) {
+                    const float* cd_ref_ptr = (loop_adapter().cd_ref == "prev")
+                                                  ? (R_mprev_ + (size_t)tb * HC * N)
+                                                  : (R_m0_ + (size_t)tb * HC * N);
+                    loop_cd_hidden(Rt(tb), cd_ref_ptr, Rt(tb), loop_adapter().cd_omega, n, cs);
+                }
                 cs->memcpy(R_mprev_ + (size_t)tb * HC * N, Rt(tb), (size_t)n * HC * N * sizeof(float));
             }
 #if defined(STRATA_HAVE_DFLASH2)
