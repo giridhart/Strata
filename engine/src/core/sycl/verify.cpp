@@ -538,7 +538,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (strata::kernels::loop_adapter().loaded()) {
             R_anchor_ = b.take<float>(T * HC * N);
             R_mprev_ = b.take<float>(T * HC * N);
-            R_m0_ = b.take<float>(T * HC * N);
+            R_m0_ = strata::kernels::loop_adapter().needs_m0() ? b.take<float>(T * HC * N) : nullptr;
             ab_alpha_ = b.take<float>(T * HV);
             ab_beta_ = b.take<float>(T * HV);
         } else {
@@ -1673,7 +1673,7 @@ bool Verifier::record_layer_post(int T, size_t sidx, int grp, sycl::queue* cs, s
                 cs->memcpy(R_anchor_ + (size_t)tb * HC * N, Rt(tb), (size_t)n * HC * N * sizeof(float));
             }
             if (stp.save_mprev_after) {
-                if (pass == 0 && loop_adapter().cd_omega != 0.0f) {
+                if (pass == 0 && loop_adapter().needs_m0()) {
                     cs->memcpy(R_m0_ + (size_t)tb * HC * N, Rt(tb), (size_t)n * HC * N * sizeof(float));
                 }
                 if (cd_here) {

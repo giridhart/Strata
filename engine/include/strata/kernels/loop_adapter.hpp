@@ -34,12 +34,16 @@ enum class LoopTarget : int {
 };
 
 struct LoopLoraPair {
-    const float* a = nullptr;      ///< device [rank, in_dim] FP32 row-major
-    const float* b_eff = nullptr;  ///< device [out_dim, rank] FP32 row-major (alpha/rank * pass_gate pre-folded)
+    const float* a = nullptr;            ///< device [rank, in_dim] FP32 row-major (default FP32 mode)
+    const float* b_eff = nullptr;        ///< device [out_dim, rank] FP32 row-major (default FP32 mode)
+    const uint16_t* a_bf16 = nullptr;    ///< device [rank, in_dim] BF16 row-major (STRATA_LOOP_BF16=1)
+    const uint16_t* b_eff_bf16 = nullptr;///< device [out_dim, rank] BF16 row-major (STRATA_LOOP_BF16=1)
     int in_dim = 0;
     int out_dim = 0;
     int rank = 0;
-    bool valid() const { return a != nullptr && b_eff != nullptr && rank > 0; }
+    bool valid() const {
+        return rank > 0 && ((a != nullptr && b_eff != nullptr) || (a_bf16 != nullptr && b_eff_bf16 != nullptr));
+    }
 };
 
 struct LoopStep {
@@ -79,6 +83,8 @@ struct LoopAdapter {
     std::string ckpt_path;
 
     bool loaded() const { return is_loaded && num_passes >= 2; }
+    bool needs_m0() const { return loaded() && cd_omega != 0.0f && cd_ref != "prev"; }
+    bool bf16_mode = false;        ///< true when STRATA_LOOP_BF16=1 stores 2D matrices in BF16 + uses XMX prefill
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
 

@@ -50,7 +50,8 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 IGC_EnableGEPSimplification=0 \
 Expected output:
 - `ALL LOOP ADAPTER SYCL PARITY TESTS PASSED.`
 - `real ckpt T=1`: `0 extra slots, 0.0 MiB VRAM`
-- `real ckpt T=2`: `core=[16,32) coda=8 hooks=210 vram=271.6 MiB`
+- `real ckpt T=2`: `core=[16,32) coda=8 hooks=210 dtype=fp32 vram=271.6 MiB`
+- `real ckpt T=2 BF16`: `dtype=bf16-xmx vram=145.2 MiB (-126.4 MiB)` and a `T=2048` FP32 vs BF16-XMX prefill benchmark line
 - `SessionState T=2`: `gdn_alloc=48 qsa_alloc=16`, isolated
 
 ---
@@ -91,13 +92,19 @@ export STRATA_VERIFY_QDEDUP=1
 export STRATA_XE2_KQ=1
 export STRATA_SYCL_GRAPH_OPT=1
 export STRATA_FUSE_WAIT=1
+
+# Optional: BF16 adapter weights + Xe2 BF16 XMX prefill (default off = FP32)
+# Cuts T=2 adapter VRAM from 271.6 MiB -> 145.2 MiB (-126.4 MiB) and speeds up adapter prefill
+# (measured 2.56x faster at T=2048 on Intel(R) Graphics [0x64a0]: 1014.3 ms -> 396.2 ms, max_abs <= 1.30e-4 vs FP32).
+export STRATA_LOOP_BF16=1
 ```
 
 > **Notes:**
 > - `STRATA_VERIFY_GRAPH=split` is required for `STRATA_VERIFY_GRAPH_CHUNK=4` and `STRATA_SYCL_GRAPH_OPT=1` to take effect (without it, `verify_graph_mode()` defaults to `Direct` eager submission). To benchmark direct eager mode instead, unset `STRATA_VERIFY_GRAPH` or set `STRATA_VERIFY_GRAPH=0`.
 > - When `--loop-adapter` is active with `T >= 2`, the engine automatically disables `STRATA_PREFILL_LAYER_MAJOR` and `STRATA_COMMIT_BATCH` internally so every recurrent pass uses its own isolated GDN/QSA state slots. You do not need to unset them manually.
+> - The unused `R_m0` scratch buffer is automatically skipped whenever `--loop-cd-omega 0` or `cd_ref == "prev"` (saves 160 MiB of borrowed prefill scratch at `--prefill 4096`). Combined with `STRATA_LOOP_BF16=1` (`-126.4 MiB`), `T=2` frees **286.4 MiB** of VRAM vs FP32+`R_m0`.
 
-Common CLI arguments (adjust `--expert-cache` down slightly from `1536` to e.g. `1152` or `1280` for `T=2` if VRAM is tight on 12 GB, since `T=2` adds ~272 MiB FP32 adapter + ~357–373 MiB extra GDN/QSA state):
+Common CLI arguments (with `STRATA_LOOP_BF16=1`, `T=2` adds ~145 MiB adapter + ~357–373 MiB extra GDN/QSA state; adjust `--expert-cache` down slightly from `1536` to e.g. `1200`–`1280` if VRAM is tight on 12 GB):
 
 ```bash
 COMMON_ARGS=(

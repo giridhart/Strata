@@ -6,11 +6,14 @@
 //   * Native SYCL SLM-tiled FP32 GEMM for batched prefill (n_tok >= 8) matching this fork's zero-oneMKL math backend
 //   * Zero extra VRAM / zero extra state slots when unloaded or when --loop-passes 1
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/oneapi/matrix/matrix-unified.hpp>
 
 #include "strata/core/sycl_arch.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/xmx_gemm.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -28,12 +31,18 @@ namespace strata::kernels {
 namespace {
 
 constexpr int kChunkTok = 256;
+constexpr int kBf16TmpCap = 1024;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
 constexpr int kGemmMinTok = 8;
 constexpr int kRedWg = 256;
 constexpr int kSgSize = strata::sycl_arch::SUB_GROUP_SIZE;
 constexpr float kRmsEps = 1e-6f;
+
+inline bool loop_bf16_env() {
+    const char* v = std::getenv("STRATA_LOOP_BF16");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
 
 // Match verify.cpp / prefill.cpp / cvec.cpp default-platform in-order queue so USM pointers share one SYCL context.
 // Heap-allocated singleton avoids static destruction order crashes during Level Zero teardown.
@@ -310,24 +319,30 @@ int clamp_slot(int idx, int n_slots, int max_slot) {
 }
 
 struct WorkspaceEntryDev {
-    float* norm_s_w = nullptr;   // [hc_dim]
-    float* norm_a_w = nullptr;   // [hc_dim]
-    float* entry_a = nullptr;    // [entry_rank, 2 * hc_dim]
-    float* entry_b = nullptr;    // [hc_dim, entry_rank]
-    std::vector<float*> gs_eff;  // per extra pass [hc_dim] (already tanh-folded)
-    std::vector<float*> gm_eff;  // per extra pass [hc_dim]
+    float* norm_s_w = nullptr;          // [hc_dim] FP32
+    float* norm_a_w = nullptr;          // [hc_dim] FP32
+    float* entry_a = nullptr;           // [entry_rank, 2 * hc_dim] FP32 (default mode)
+    float* entry_b = nullptr;           // [hc_dim, entry_rank] FP32 (default mode)
+    uint16_t* entry_a_l_bf16 = nullptr; // [entry_rank, hc_dim] BF16 (STRATA_LOOP_BF16=1)
+    uint16_t* entry_a_r_bf16 = nullptr; // [entry_rank, hc_dim] BF16 (STRATA_LOOP_BF16=1)
+    uint16_t* entry_b_bf16 = nullptr;   // [hc_dim, entry_rank] BF16 (STRATA_LOOP_BF16=1)
+    std::vector<float*> gs_eff;         // per extra pass [hc_dim] FP32 (already tanh-folded)
+    std::vector<float*> gm_eff;         // per extra pass [hc_dim] FP32
 };
 
 struct CrossPassMixerStepDev {
-    float* norm_w = nullptr;     // [hc_dim]
-    float* mix_a = nullptr;      // [mixer_rank, hc_dim]
-    float* mix_b = nullptr;      // [hc_dim, mixer_rank]
-    std::vector<float*> g_eff;   // per extra pass [hc_dim]
-    std::vector<float*> dk_eff;  // per extra pass [hc_dim]
+    float* norm_w = nullptr;            // [hc_dim] FP32
+    float* mix_a = nullptr;             // [mixer_rank, hc_dim] FP32 (default mode)
+    float* mix_b = nullptr;             // [hc_dim, mixer_rank] FP32 (default mode)
+    uint16_t* mix_a_bf16 = nullptr;     // [mixer_rank, hc_dim] BF16 (STRATA_LOOP_BF16=1)
+    uint16_t* mix_b_bf16 = nullptr;     // [hc_dim, mixer_rank] BF16 (STRATA_LOOP_BF16=1)
+    std::vector<float*> g_eff;          // per extra pass [hc_dim] FP32
+    std::vector<float*> dk_eff;         // per extra pass [hc_dim] FP32
 };
 
 struct LoopAdapterStore {
     bool ready = false;
+    bool bf16_mode = false;
     int device = -1;
     size_t vram_bytes = 0;
     std::vector<void*> dev_allocs;
@@ -340,30 +355,37 @@ struct LoopAdapterStore {
     std::vector<LoopLoraPair> coda_loras;
 
     // Fixed scratch buffers (zero token-path allocs, SYCL-graph safe)
-    float* d_lora_tmp = nullptr;     // [kChunkTok, kMaxRank]
-    float* d_sh_lora_tmp = nullptr;  // [kChunkTok, kMaxRank] (dedicated for shared-expert side queue)
-    float* d_f16_tmp = nullptr;      // [kChunkTok, max_f16_in_dim] (FP16->FP32 staging for prefill GEMM)
+    float* d_lora_tmp = nullptr;         // [kChunkTok or kBf16TmpCap, kMaxRank]
+    float* d_sh_lora_tmp = nullptr;      // [kChunkTok or kBf16TmpCap, kMaxRank]
+    uint16_t* d_lora_tmp_bf16 = nullptr; // [kBf16TmpCap, kMaxRank] (BF16 mode)
+    uint16_t* d_sh_tmp_bf16 = nullptr;   // [kBf16TmpCap, kMaxRank] (BF16 mode)
+    float* d_f16_tmp = nullptr;          // [kChunkTok, max_f16_in_dim] (FP32 mode)
     int max_f16_in_dim = 0;
-    float* d_ws_ns = nullptr;        // [kChunkTok, hc_dim]
-    float* d_ws_na = nullptr;        // [kChunkTok, hc_dim]
-    float* d_ws_rms = nullptr;       // [kChunkTok, hc]
+    float* d_ws_ns = nullptr;            // [kChunkTok, hc_dim] (FP32 mode)
+    float* d_ws_na = nullptr;            // [kChunkTok, hc_dim] (FP32 mode)
+    uint16_t* d_ws_ns_bf16 = nullptr;    // [kChunkTok, hc_dim] (BF16 mode)
+    uint16_t* d_ws_na_bf16 = nullptr;    // [kChunkTok, hc_dim] (BF16 mode)
+    float* d_ws_delta = nullptr;         // [kChunkTok, hc_dim] FP32 (BF16 mode; aliased as d_x_bf16 for LoRAs)
+    size_t ws_delta_bf16_elems = 0;      // capacity of d_ws_delta in uint16_t elements
+    float* d_ws_rms = nullptr;           // [kChunkTok, hc]
 
     void* alloc_dev(size_t bytes, std::string& err) {
+        const size_t aligned_bytes = (bytes + 63u) & ~size_t(63u);
         void* p = nullptr;
         try {
-            p = sycl::malloc_device(bytes, loop_default_queue());
+            p = sycl::aligned_alloc_device(64, aligned_bytes, loop_default_queue());
         } catch (const std::exception& ex) {
-            err = std::string("loop_adapter: sycl::malloc_device failed (") + std::to_string(bytes >> 20) +
-                  " MiB): " + ex.what();
+            err = std::string("loop_adapter: sycl::aligned_alloc_device failed (") +
+                  std::to_string(aligned_bytes >> 20) + " MiB): " + ex.what();
             return nullptr;
         }
         if (!p) {
-            err = std::string("loop_adapter: sycl::malloc_device returned null (") + std::to_string(bytes >> 20) +
-                  " MiB)";
+            err = std::string("loop_adapter: sycl::aligned_alloc_device returned null (") +
+                  std::to_string(aligned_bytes >> 20) + " MiB)";
             return nullptr;
         }
         dev_allocs.push_back(p);
-        vram_bytes += bytes;
+        vram_bytes += aligned_bytes;
         return p;
     }
 
@@ -375,6 +397,21 @@ struct LoopAdapterStore {
             loop_default_queue().memcpy(p, v.data(), bytes).wait();
         } catch (const std::exception& ex) {
             err = std::string("loop_adapter: sycl memcpy H2D failed: ") + ex.what();
+            return nullptr;
+        }
+        return p;
+    }
+
+    uint16_t* upload_bf16(const std::vector<float>& v, std::string& err) {
+        std::vector<uint16_t> h(v.size());
+        for (size_t i = 0; i < v.size(); ++i) h[i] = bf16_from_f32(v[i]);
+        const size_t bytes = h.size() * sizeof(uint16_t);
+        uint16_t* p = static_cast<uint16_t*>(alloc_dev(bytes, err));
+        if (!p) return nullptr;
+        try {
+            loop_default_queue().memcpy(p, h.data(), bytes).wait();
+        } catch (const std::exception& ex) {
+            err = std::string("loop_adapter: sycl memcpy H2D (bf16) failed: ") + ex.what();
             return nullptr;
         }
         return p;
@@ -397,11 +434,18 @@ struct LoopAdapterStore {
         coda_loras.clear();
         d_lora_tmp = nullptr;
         d_sh_lora_tmp = nullptr;
+        d_lora_tmp_bf16 = nullptr;
+        d_sh_tmp_bf16 = nullptr;
         d_f16_tmp = nullptr;
         max_f16_in_dim = 0;
         d_ws_ns = nullptr;
         d_ws_na = nullptr;
+        d_ws_ns_bf16 = nullptr;
+        d_ws_na_bf16 = nullptr;
+        d_ws_delta = nullptr;
+        ws_delta_bf16_elems = 0;
         d_ws_rms = nullptr;
+        bf16_mode = false;
         ready = false;
         device = -1;
     }
@@ -836,6 +880,495 @@ void launch_loop_cd_hidden(sycl::queue* q, const float* m_cur, const float* m_re
     });
 }
 
+// ================================ OPT-IN BF16 / XE2 XMX KERNELS (STRATA_LOOP_BF16=1) ================================
+
+namespace mx = sycl::ext::oneapi::experimental::matrix;
+namespace ix = sycl::ext::intel::experimental::matrix;
+namespace syclex = sycl::ext::oneapi::experimental;
+using loop_bf16_t = sycl::ext::oneapi::bfloat16;
+
+// Pack strided FP32 [rows, cols] -> contiguous BF16 [rows, cols]
+void launch_f32_to_bf16_rows(sycl::queue* q, const float* src, int src_ld, uint16_t* dst, int cols, int rows) {
+    constexpr int kWg = 256;
+    const size_t total = (size_t)rows * (size_t)cols;
+    const size_t g = (total + kWg - 1) / kWg * kWg;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(g), sycl::range<1>(kWg)),
+                    [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                        const size_t idx = item.get_global_id(0);
+                        if (idx >= total) return;
+                        const int r = (int)(idx / (size_t)cols);
+                        const int c = (int)(idx % (size_t)cols);
+                        dst[idx] = bf16_from_f32(src[(size_t)r * (size_t)src_ld + (size_t)c]);
+                    });
+}
+
+// Pack strided FP16 [rows, cols] -> contiguous BF16 [rows, cols]
+void launch_f16_to_bf16_rows(sycl::queue* q, const uint16_t* src, int src_ld, uint16_t* dst, int cols, int rows) {
+    constexpr int kWg = 256;
+    const size_t total = (size_t)rows * (size_t)cols;
+    const size_t g = (total + kWg - 1) / kWg * kWg;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(g), sycl::range<1>(kWg)),
+                    [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                        const size_t idx = item.get_global_id(0);
+                        if (idx >= total) return;
+                        const int r = (int)(idx / (size_t)cols);
+                        const int c = (int)(idx % (size_t)cols);
+                        const float v = static_cast<float>(sycl::bit_cast<sycl::half>(src[(size_t)r * (size_t)src_ld + (size_t)c]));
+                        dst[idx] = bf16_from_f32(v);
+                    });
+}
+
+// Grouped RMSNorm (FP32 compute -> BF16 output, optional FP32 rms_out)
+void launch_grouped_rmsnorm_bf16(sycl::queue* q, const float* x, const float* w, uint16_t* out_bf16, float* rms_out,
+                                 int n_embd, int hc, int n_tok, float eps) {
+    if (n_tok <= 0) return;
+    constexpr int kSmem = kRedWg / kSgSize;
+    q->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(kSmem), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t)n_tok, (size_t)hc * kRedWg), sycl::range<2>(1, kRedWg)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                const int t = (int)item.get_group(0);
+                const int c = (int)item.get_group(1);
+                const int tid = (int)item.get_local_id(1);
+                const size_t base = ((size_t)t * (size_t)hc + (size_t)c) * (size_t)n_embd;
+                const float* xr = x + base;
+                const float* wr = w + (size_t)c * (size_t)n_embd;
+                uint16_t* yr = out_bf16 + base;
+
+                float sum = 0.0f;
+                for (int i = tid; i < n_embd; i += kRedWg) {
+                    const float v = xr[i];
+                    sum = sycl::fma(v, v, sum);
+                }
+                float* sp = smem.get_multi_ptr<sycl::access::decorated::no>().get();
+                const float tot = wg_sum_f32(sum, sp, item);
+                const float ms = tot / (float)n_embd + eps;
+                const float inv = sycl::rsqrt(ms);
+                if (tid == 0 && rms_out != nullptr) {
+                    rms_out[(size_t)t * (size_t)hc + (size_t)c] = sycl::sqrt(ms);
+                }
+                for (int i = tid; i < n_embd; i += kRedWg) {
+                    yr[i] = bf16_from_f32(xr[i] * inv * wr[i]);
+                }
+            });
+    });
+}
+
+// WorkspaceEntry elementwise combine reading ns from BF16 buffer
+void launch_workspace_combine_delta_bf16ns(sycl::queue* q, const float* anchor, const uint16_t* ns_bf16,
+                                           const float* rms_a, const float* delta, const float* gs_eff,
+                                           const float* gm_eff, float* R_out, int n_embd, int hc, int hc_dim,
+                                           int n_tok) {
+    constexpr int kWg = 256;
+    const size_t gn = ((size_t)hc_dim + kWg - 1) / kWg * kWg;
+    q->parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)n_tok, gn), sycl::range<2>(1, kWg)),
+                    [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                        const int t = (int)item.get_group(0);
+                        const int j = (int)item.get_global_id(1);
+                        if (j >= hc_dim) return;
+                        const int c = j / n_embd;
+                        const size_t idx = (size_t)t * (size_t)hc_dim + (size_t)j;
+                        const float a = anchor[idx];
+                        const float s_hat = f32_from_bf16(ns_bf16[idx]) * rms_a[(size_t)t * (size_t)hc + (size_t)c];
+                        R_out[idx] = a + gs_eff[j] * (s_hat - a) + gm_eff[j] * delta[idx];
+                    });
+}
+
+// Small-batch (n_tok < kGemmMinTok) BF16-weight decode kernels (half VRAM bandwidth vs FP32 weights)
+void launch_lora_proj_a_f32_bf16w(sycl::queue* q, const float* x, int x_ld, const uint16_t* a_bf16, float* tmp,
+                                  int in_dim, int rank, int n_tok) {
+    constexpr int kSmem = kRedWg / kSgSize;
+    q->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(kSmem), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t)n_tok, (size_t)rank * kRedWg), sycl::range<2>(1, kRedWg)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                const int t = (int)item.get_group(0);
+                const int r = (int)item.get_group(1);
+                const int tid = (int)item.get_local_id(1);
+                const float* xr = x + (size_t)t * (size_t)x_ld;
+                const uint16_t* ar = a_bf16 + (size_t)r * (size_t)in_dim;
+                float sum = 0.0f;
+                for (int k = tid; k < in_dim; k += kRedWg) {
+                    sum = sycl::fma(xr[k], f32_from_bf16(ar[k]), sum);
+                }
+                float* sp = smem.get_multi_ptr<sycl::access::decorated::no>().get();
+                const float tot = wg_sum_f32(sum, sp, item);
+                if (tid == 0) tmp[(size_t)t * (size_t)rank + (size_t)r] = tot;
+            });
+    });
+}
+
+void launch_lora_proj_a_bf16_bf16w(sycl::queue* q, const uint16_t* x_bf16, int x_ld, const uint16_t* a_bf16, float* tmp,
+                                   int in_dim, int rank, int n_tok) {
+    constexpr int kSmem = kRedWg / kSgSize;
+    q->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(kSmem), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t)n_tok, (size_t)rank * kRedWg), sycl::range<2>(1, kRedWg)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                const int t = (int)item.get_group(0);
+                const int r = (int)item.get_group(1);
+                const int tid = (int)item.get_local_id(1);
+                const uint16_t* xr = x_bf16 + (size_t)t * (size_t)x_ld;
+                const uint16_t* ar = a_bf16 + (size_t)r * (size_t)in_dim;
+                float sum = 0.0f;
+                for (int k = tid; k < in_dim; k += kRedWg) {
+                    sum = sycl::fma(f32_from_bf16(xr[k]), f32_from_bf16(ar[k]), sum);
+                }
+                float* sp = smem.get_multi_ptr<sycl::access::decorated::no>().get();
+                const float tot = wg_sum_f32(sum, sp, item);
+                if (tid == 0) tmp[(size_t)t * (size_t)rank + (size_t)r] = tot;
+            });
+    });
+}
+
+void launch_lora_proj_a_f16_bf16w(sycl::queue* q, const uint16_t* x_f16, int x_ld, const uint16_t* a_bf16, float* tmp,
+                                  int in_dim, int rank, int n_tok) {
+    constexpr int kSmem = kRedWg / kSgSize;
+    q->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(kSmem), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t)n_tok, (size_t)rank * kRedWg), sycl::range<2>(1, kRedWg)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                const int t = (int)item.get_group(0);
+                const int r = (int)item.get_group(1);
+                const int tid = (int)item.get_local_id(1);
+                const uint16_t* xr = x_f16 + (size_t)t * (size_t)x_ld;
+                const uint16_t* ar = a_bf16 + (size_t)r * (size_t)in_dim;
+                float sum = 0.0f;
+                for (int k = tid; k < in_dim; k += kRedWg) {
+                    const float xv = static_cast<float>(sycl::bit_cast<sycl::half>(xr[k]));
+                    sum = sycl::fma(xv, f32_from_bf16(ar[k]), sum);
+                }
+                float* sp = smem.get_multi_ptr<sycl::access::decorated::no>().get();
+                const float tot = wg_sum_f32(sum, sp, item);
+                if (tid == 0) tmp[(size_t)t * (size_t)rank + (size_t)r] = tot;
+            });
+    });
+}
+
+void launch_workspace_proj_a_bf16w(sycl::queue* q, const uint16_t* ns_bf16, const uint16_t* na_bf16,
+                                   const uint16_t* entry_a_l_bf16, const uint16_t* entry_a_r_bf16, float* tmp,
+                                   int hc_dim, int rank, int n_tok) {
+    constexpr int kSmem = kRedWg / kSgSize;
+    q->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(kSmem), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t)n_tok, (size_t)rank * kRedWg), sycl::range<2>(1, kRedWg)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                const int t = (int)item.get_group(0);
+                const int r = (int)item.get_group(1);
+                const int tid = (int)item.get_local_id(1);
+                const uint16_t* nsr = ns_bf16 + (size_t)t * (size_t)hc_dim;
+                const uint16_t* nar = na_bf16 + (size_t)t * (size_t)hc_dim;
+                const uint16_t* alr = entry_a_l_bf16 + (size_t)r * (size_t)hc_dim;
+                const uint16_t* arr = entry_a_r_bf16 + (size_t)r * (size_t)hc_dim;
+                float sum = 0.0f;
+                for (int k = tid; k < hc_dim; k += kRedWg) {
+                    sum = sycl::fma(f32_from_bf16(nsr[k]), f32_from_bf16(alr[k]), sum);
+                    sum = sycl::fma(f32_from_bf16(nar[k]), f32_from_bf16(arr[k]), sum);
+                }
+                float* sp = smem.get_multi_ptr<sycl::access::decorated::no>().get();
+                const float tot = wg_sum_f32(sum, sp, item);
+                if (tid == 0) tmp[(size_t)t * (size_t)rank + (size_t)r] = tot;
+            });
+    });
+}
+
+void launch_lora_proj_b_add_bf16w(sycl::queue* q, const float* tmp, const uint16_t* b_eff_bf16, float* y, int y_ld,
+                                  int out_dim, int rank, int n_tok) {
+    constexpr int kWg = 256;
+    const size_t gn = ((size_t)out_dim + kWg - 1) / kWg * kWg;
+    q->parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)n_tok, gn), sycl::range<2>(1, kWg)),
+                    [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                        const int t = (int)item.get_group(0);
+                        const int o = (int)item.get_global_id(1);
+                        if (o >= out_dim) return;
+                        const float* tr = tmp + (size_t)t * (size_t)rank;
+                        const uint16_t* br = b_eff_bf16 + (size_t)o * (size_t)rank;
+                        float acc = 0.0f;
+                        for (int r = 0; r < rank; ++r) acc = sycl::fma(tr[r], f32_from_bf16(br[r]), acc);
+                        y[(size_t)t * (size_t)y_ld + (size_t)o] += acc;
+                    });
+}
+
+void launch_workspace_combine_bf16w(sycl::queue* q, const float* anchor, const uint16_t* ns_bf16, const float* rms_a,
+                                    const float* tmp, const uint16_t* entry_b_bf16, const float* gs_eff,
+                                    const float* gm_eff, float* R_out, int n_embd, int hc, int hc_dim, int rank,
+                                    int n_tok) {
+    constexpr int kWg = 256;
+    const size_t gn = ((size_t)hc_dim + kWg - 1) / kWg * kWg;
+    q->parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)n_tok, gn), sycl::range<2>(1, kWg)),
+                    [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                        const int t = (int)item.get_group(0);
+                        const int j = (int)item.get_global_id(1);
+                        if (j >= hc_dim) return;
+                        const int c = j / n_embd;
+                        const size_t idx = (size_t)t * (size_t)hc_dim + (size_t)j;
+                        const float a = anchor[idx];
+                        const float s_hat = f32_from_bf16(ns_bf16[idx]) * rms_a[(size_t)t * (size_t)hc + (size_t)c];
+                        const float* tr = tmp + (size_t)t * (size_t)rank;
+                        const uint16_t* br = entry_b_bf16 + (size_t)j * (size_t)rank;
+                        float delta = 0.0f;
+                        for (int r = 0; r < rank; ++r) delta = sycl::fma(tr[r], f32_from_bf16(br[r]), delta);
+                        R_out[idx] = a + gs_eff[j] * (s_hat - a) + gm_eff[j] * delta;
+                    });
+}
+
+void launch_mixer_combine_bf16w(sycl::queue* q, const float* x, const float* tmp, const uint16_t* mix_b_bf16,
+                                const float* g_eff, const float* dk_eff, float* R_out, int hc_dim, int rank,
+                                int n_tok) {
+    constexpr int kWg = 256;
+    const size_t gn = ((size_t)hc_dim + kWg - 1) / kWg * kWg;
+    q->parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)n_tok, gn), sycl::range<2>(1, kWg)),
+                    [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                        const int t = (int)item.get_group(0);
+                        const int j = (int)item.get_global_id(1);
+                        if (j >= hc_dim) return;
+                        const size_t idx = (size_t)t * (size_t)hc_dim + (size_t)j;
+                        const float xv = x[idx];
+                        const float* tr = tmp + (size_t)t * (size_t)rank;
+                        const uint16_t* br = mix_b_bf16 + (size_t)j * (size_t)rank;
+                        float delta = 0.0f;
+                        for (int r = 0; r < rank; ++r) delta = sycl::fma(tr[r], f32_from_bf16(br[r]), delta);
+                        R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta;
+                    });
+}
+
+// Dedicated Xe2 BF16 XMX K=16 accumulate kernel for rank-16 LoRA proj_b:
+//   Y[M, N] += X[M, 16] @ W[N, 16]^T   (X, W in BF16; Y in FP32 with row stride ldy).
+// xmx_gemm requires K % 32 == 0, so this handles K = 16 natively on hardware DPAS (8x16x16).
+template <typename E>
+inline auto xmx_global_ptr(const E* p) {
+    return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+        const_cast<E*>(p));
+}
+
+template <bool CM, bool CN>
+inline void xmx_k16_tile(sycl::sub_group sg, int sgid, const loop_bf16_t* X, const loop_bf16_t* W, float* Y, int64_t T,
+                         int64_t N, int64_t ldy, int64_t wm0, int64_t wn0) {
+    constexpr int TM = 8, TN = 16, TK = 16;
+    constexpr int SGM = 4, SGN = 2;  // 32x32 per subgroup
+    constexpr int MS = TM * SGM, NS = TN * SGN;
+    const int64_t m0 = wm0 + (int64_t)(sgid / 2) * MS;
+    const int64_t n0 = wn0 + (int64_t)(sgid % 2) * NS;
+
+    int64_t bn[SGN];
+    for (int j = 0; j < SGN; ++j) {
+        bn[j] = CN ? sycl::min(n0 + (int64_t)j * TN, N - TN) : n0 + (int64_t)j * TN;
+    }
+
+    const auto gx = xmx_global_ptr(X);
+    const auto gw = xmx_global_ptr(W);
+    const auto gy = xmx_global_ptr(Y);
+
+    mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, TM, TN> c[SGM][SGN];
+    for (int i = 0; i < SGM; ++i) {
+        for (int j = 0; j < SGN; ++j) {
+            if constexpr (CM || CN) {
+                ix::joint_matrix_load_checked(sg, c[i][j], gy, ldy, mx::layout::row_major, T, N, m0 + (int64_t)i * TM,
+                                              n0 + (int64_t)j * TN);
+            } else {
+                mx::joint_matrix_load(sg, c[i][j], gy + (m0 + (int64_t)i * TM) * ldy + n0 + (int64_t)j * TN, ldy,
+                                      mx::layout::row_major);
+            }
+        }
+    }
+
+    mx::joint_matrix<sycl::sub_group, loop_bf16_t, mx::use::a, TM, TK, mx::layout::row_major> a[SGM];
+    mx::joint_matrix<sycl::sub_group, loop_bf16_t, mx::use::b, TK, TN, mx::layout::col_major> b[SGN];
+    for (int i = 0; i < SGM; ++i) {
+        if constexpr (CM) {
+            ix::joint_matrix_load_checked(sg, a[i], gx, TK, T, TK, m0 + (int64_t)i * TM, 0);
+        } else {
+            mx::joint_matrix_load(sg, a[i], gx + (m0 + (int64_t)i * TM) * TK, TK);
+        }
+    }
+    for (int j = 0; j < SGN; ++j) {
+        mx::joint_matrix_load(sg, b[j], gw + bn[j] * TK, TK);
+    }
+    for (int i = 0; i < SGM; ++i) {
+        for (int j = 0; j < SGN; ++j) {
+            mx::joint_matrix_mad(sg, c[i][j], a[i], b[j], c[i][j]);
+        }
+    }
+
+    for (int i = 0; i < SGM; ++i) {
+        for (int j = 0; j < SGN; ++j) {
+            if constexpr (CM || CN) {
+                ix::joint_matrix_store_checked(sg, c[i][j], gy, ldy, mx::layout::row_major, T, N, m0 + (int64_t)i * TM,
+                                               n0 + (int64_t)j * TN);
+            } else {
+                mx::joint_matrix_store(sg, c[i][j], gy + (m0 + (int64_t)i * TM) * ldy + n0 + (int64_t)j * TN, ldy,
+                                       mx::layout::row_major);
+            }
+        }
+    }
+}
+
+struct LoopXmxK16AddKernel {
+    const loop_bf16_t* X;
+    const loop_bf16_t* W;
+    float* Y;
+    int64_t T, N, ldy, nM, nN;
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int WM = 64, WN = 64;
+        const auto sg = it.get_sub_group();
+        const int64_t g = (int64_t)it.get_group(0);
+        const int64_t tm = g / nN;
+        const int64_t tn = g % nN;
+        const int64_t wm0 = tm * WM, wn0 = tn * WN;
+        const int sgid = (int)sg.get_group_linear_id();
+        if (wm0 + WM <= T && wn0 + WN <= N) {
+            xmx_k16_tile<false, false>(sg, sgid, X, W, Y, T, N, ldy, wm0, wn0);
+        } else {
+            xmx_k16_tile<true, true>(sg, sgid, X, W, Y, T, N, ldy, wm0, wn0);
+        }
+    }
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{sycl::ext::intel::experimental::grf_size<256>, syclex::sub_group_size<16>};
+    }
+};
+
+inline bool xmx_k16_ok(const void* X, const void* W, const float* Y, int64_t N, int64_t ldy, sycl::queue* q) {
+    const auto al = [](const void* p) { return ((uintptr_t)p & 63) == 0; };
+    return N >= 16 && N % 16 == 0 && ldy >= N && ldy % 16 == 0 && al(X) && al(W) && al(Y) &&
+           xmx_available(q, XmxType::bf16);
+}
+
+void launch_xmx_bf16_k16_add(sycl::queue* q, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
+                             int64_t ldy) {
+    constexpr int WM = 64, WN = 64, NSG = 4;
+    const int64_t nM = (T + WM - 1) / WM;
+    const int64_t nN = (N + WN - 1) / WN;
+    q->parallel_for(sycl::nd_range<1>((size_t)(nM * nN * NSG * 16), (size_t)(NSG * 16)),
+                    LoopXmxK16AddKernel{reinterpret_cast<const loop_bf16_t*>(X),
+                                        reinterpret_cast<const loop_bf16_t*>(W), Y, T, N, ldy, nM, nN});
+}
+
+// Skinny-N Xe2 BF16 XMX kernel for LoRA proj_a (N=16) and Workspace/Mixer proj_a (N=128):
+//   Y[T, N] = (ACC ? Y : 0) + X[T, K] @ W[N, K]^T   (X, W BF16; Y FP32, ldy = N).
+// Avoids xmx_gemm's WM=128, WN=256 tile waste (93.75% idle for N=16; only 2 WGs for T=256, N=128).
+template <int WM, int WN, int NSGM, int NSGN, bool CM, bool ACC>
+inline void xmx_skinny_tile(sycl::sub_group sg, int sgid, const loop_bf16_t* X, const loop_bf16_t* W, float* Y,
+                            int64_t T, int64_t N, int64_t K, int64_t wm0, int64_t wn0) {
+    constexpr int TM = 8, TN = 16, TK = 16;
+    constexpr int MS = WM / NSGM, NS = WN / NSGN;
+    constexpr int SGM = MS / TM, SGN = NS / TN;
+    const int64_t m0 = wm0 + (int64_t)(sgid / NSGN) * MS;
+    const int64_t n0 = wn0 + (int64_t)(sgid % NSGN) * NS;
+
+    const auto gx = xmx_global_ptr(X);
+    const auto gw = xmx_global_ptr(W);
+    const auto gy = xmx_global_ptr(Y);
+
+    mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, TM, TN> c[SGM][SGN];
+    for (int i = 0; i < SGM; ++i) {
+        for (int j = 0; j < SGN; ++j) {
+            if constexpr (!ACC) {
+                mx::joint_matrix_fill(sg, c[i][j], 0.0f);
+            } else if constexpr (CM) {
+                ix::joint_matrix_load_checked(sg, c[i][j], gy, N, mx::layout::row_major, T, N, m0 + (int64_t)i * TM,
+                                              n0 + (int64_t)j * TN);
+            } else {
+                mx::joint_matrix_load(sg, c[i][j], gy + (m0 + (int64_t)i * TM) * N + n0 + (int64_t)j * TN, N,
+                                      mx::layout::row_major);
+            }
+        }
+    }
+
+    for (int64_t k = 0; k < K; k += TK) {
+        mx::joint_matrix<sycl::sub_group, loop_bf16_t, mx::use::a, TM, TK, mx::layout::row_major> a[SGM];
+        mx::joint_matrix<sycl::sub_group, loop_bf16_t, mx::use::b, TK, TN, mx::layout::col_major> b[SGN];
+        for (int i = 0; i < SGM; ++i) {
+            if constexpr (CM) {
+                ix::joint_matrix_load_checked(sg, a[i], gx, K, T, K, m0 + (int64_t)i * TM, k);
+            } else {
+                mx::joint_matrix_load(sg, a[i], gx + (m0 + (int64_t)i * TM) * K + k, K);
+            }
+        }
+        for (int j = 0; j < SGN; ++j) {
+            mx::joint_matrix_load(sg, b[j], gw + (n0 + (int64_t)j * TN) * K + k, K);
+        }
+        for (int i = 0; i < SGM; ++i) {
+            for (int j = 0; j < SGN; ++j) {
+                mx::joint_matrix_mad(sg, c[i][j], a[i], b[j], c[i][j]);
+            }
+        }
+    }
+
+    for (int i = 0; i < SGM; ++i) {
+        for (int j = 0; j < SGN; ++j) {
+            if constexpr (CM) {
+                ix::joint_matrix_store_checked(sg, c[i][j], gy, N, mx::layout::row_major, T, N, m0 + (int64_t)i * TM,
+                                               n0 + (int64_t)j * TN);
+            } else {
+                mx::joint_matrix_store(sg, c[i][j], gy + (m0 + (int64_t)i * TM) * N + n0 + (int64_t)j * TN, N,
+                                       mx::layout::row_major);
+            }
+        }
+    }
+}
+
+template <int WM, int WN, int NSGM, int NSGN, bool ACC>
+struct LoopXmxSkinnyKernel {
+    const loop_bf16_t* X;
+    const loop_bf16_t* W;
+    float* Y;
+    int64_t T, N, K, nN;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int64_t g = (int64_t)it.get_group(0);
+        const int64_t tm = g / nN;
+        const int64_t tn = g % nN;
+        const int64_t wm0 = tm * WM, wn0 = tn * WN;
+        const int sgid = (int)sg.get_group_linear_id();
+        if (wm0 + WM <= T) {
+            xmx_skinny_tile<WM, WN, NSGM, NSGN, false, ACC>(sg, sgid, X, W, Y, T, N, K, wm0, wn0);
+        } else {
+            xmx_skinny_tile<WM, WN, NSGM, NSGN, true, ACC>(sg, sgid, X, W, Y, T, N, K, wm0, wn0);
+        }
+    }
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{sycl::ext::intel::experimental::grf_size<256>, syclex::sub_group_size<16>};
+    }
+};
+
+inline bool xmx_skinny_ok(const void* X, const void* W, const float* Y, int64_t N, int64_t K, int64_t wn,
+                          sycl::queue* q) {
+    const auto al = [](const void* p) { return ((uintptr_t)p & 63) == 0; };
+    return N >= wn && N % wn == 0 && K >= 32 && K % 32 == 0 && al(X) && al(W) && al(Y) &&
+           xmx_available(q, XmxType::bf16);
+}
+
+template <int WM, int WN, int NSGM, int NSGN, bool ACC>
+void launch_xmx_bf16_skinny(sycl::queue* q, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
+                            int64_t K) {
+    constexpr int NSG = NSGM * NSGN;
+    const int64_t nM = (T + WM - 1) / WM;
+    const int64_t nN = N / WN;
+    q->parallel_for(sycl::nd_range<1>((size_t)(nM * nN * NSG * 16), (size_t)(NSG * 16)),
+                    LoopXmxSkinnyKernel<WM, WN, NSGM, NSGN, ACC>{reinterpret_cast<const loop_bf16_t*>(X),
+                                                                 reinterpret_cast<const loop_bf16_t*>(W), Y, T, N, K,
+                                                                 nN});
+}
+
+inline void dispatch_xmx_proj_a(sycl::queue* q, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
+                                int64_t K, bool accumulate) {
+    if (N == 16 && !accumulate && xmx_skinny_ok(X, W, Y, N, K, 16, q)) {
+        launch_xmx_bf16_skinny<32, 16, 2, 1, false>(q, X, W, Y, T, N, K);
+    } else if (N >= 32 && N <= 128 && xmx_skinny_ok(X, W, Y, N, K, 32, q)) {
+        if (accumulate)
+            launch_xmx_bf16_skinny<32, 32, 2, 2, true>(q, X, W, Y, T, N, K);
+        else
+            launch_xmx_bf16_skinny<32, 32, 2, 2, false>(q, X, W, Y, T, N, K);
+    } else {
+        xmx_gemm(XmxType::bf16, X, W, Y, T, N, K, N, q, accumulate);
+    }
+}
+
 // ================================ CHECKPOINT LOADING ================================
 
 const char* target_suffix(LoopTarget t) {
@@ -957,10 +1490,17 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
                 tb.data[(size_t)o * (size_t)rank + (size_t)r] * (gate[(size_t)r] * scale);
         }
     }
-    dst.a = st.upload_f32(ta.data, err);
-    if (!dst.a) return false;
-    dst.b_eff = st.upload_f32(b_eff, err);
-    if (!dst.b_eff) return false;
+    if (st.bf16_mode) {
+        dst.a_bf16 = st.upload_bf16(ta.data, err);
+        if (!dst.a_bf16) return false;
+        dst.b_eff_bf16 = st.upload_bf16(b_eff, err);
+        if (!dst.b_eff_bf16) return false;
+    } else {
+        dst.a = st.upload_f32(ta.data, err);
+        if (!dst.a) return false;
+        dst.b_eff = st.upload_f32(b_eff, err);
+        if (!dst.b_eff) return false;
+    }
     dst.in_dim = in_dim;
     dst.out_dim = out_dim;
     dst.rank = rank;
@@ -971,6 +1511,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
                      bool per_pass_cond, std::string& err) {
     st.reset();
     st.device = dev;
+    st.bf16_mode = cfg.bf16_mode;
 
     auto req = [&](const std::string& name) -> const HostTensor* {
         auto it = tensors.find(name);
@@ -1014,11 +1555,30 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         }
         st.we.norm_s_w = st.upload_f32(ns_w->data, err);
         st.we.norm_a_w = st.upload_f32(na_w->data, err);
-        st.we.entry_a = st.upload_f32(ea->data, err);
-        st.we.entry_b = st.upload_f32(eb->data, err);
-        if (!st.we.norm_s_w || !st.we.norm_a_w || !st.we.entry_a || !st.we.entry_b) {
-            st.reset();
-            return false;
+        if (st.bf16_mode) {
+            // Split entry_a [rank, 2*hc_dim] into contiguous [rank, hc_dim] left & right halves for direct XMX GEMM.
+            const size_t r_sz = (size_t)cfg.entry_rank;
+            const size_t d_sz = (size_t)cfg.hc_dim;
+            std::vector<float> ea_l(r_sz * d_sz), ea_r(r_sz * d_sz);
+            for (size_t r = 0; r < r_sz; ++r) {
+                std::memcpy(ea_l.data() + r * d_sz, ea->data.data() + r * 2 * d_sz, d_sz * sizeof(float));
+                std::memcpy(ea_r.data() + r * d_sz, ea->data.data() + r * 2 * d_sz + d_sz, d_sz * sizeof(float));
+            }
+            st.we.entry_a_l_bf16 = st.upload_bf16(ea_l, err);
+            st.we.entry_a_r_bf16 = st.upload_bf16(ea_r, err);
+            st.we.entry_b_bf16 = st.upload_bf16(eb->data, err);
+            if (!st.we.norm_s_w || !st.we.norm_a_w || !st.we.entry_a_l_bf16 || !st.we.entry_a_r_bf16 ||
+                !st.we.entry_b_bf16) {
+                st.reset();
+                return false;
+            }
+        } else {
+            st.we.entry_a = st.upload_f32(ea->data, err);
+            st.we.entry_b = st.upload_f32(eb->data, err);
+            if (!st.we.norm_s_w || !st.we.norm_a_w || !st.we.entry_a || !st.we.entry_b) {
+                st.reset();
+                return false;
+            }
         }
         st.we.gs_eff.resize((size_t)extra_p, nullptr);
         st.we.gm_eff.resize((size_t)extra_p, nullptr);
@@ -1088,11 +1648,20 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         }
         auto& mx = st.mixers[(size_t)i];
         mx.norm_w = st.upload_f32(nw->data, err);
-        mx.mix_a = st.upload_f32(ma->data, err);
-        mx.mix_b = st.upload_f32(mb->data, err);
-        if (!mx.norm_w || !mx.mix_a || !mx.mix_b) {
-            st.reset();
-            return false;
+        if (st.bf16_mode) {
+            mx.mix_a_bf16 = st.upload_bf16(ma->data, err);
+            mx.mix_b_bf16 = st.upload_bf16(mb->data, err);
+            if (!mx.norm_w || !mx.mix_a_bf16 || !mx.mix_b_bf16) {
+                st.reset();
+                return false;
+            }
+        } else {
+            mx.mix_a = st.upload_f32(ma->data, err);
+            mx.mix_b = st.upload_f32(mb->data, err);
+            if (!mx.norm_w || !mx.mix_a || !mx.mix_b) {
+                st.reset();
+                return false;
+            }
         }
         mx.g_eff.resize((size_t)extra_p, nullptr);
         mx.dk_eff.resize((size_t)extra_p, nullptr);
@@ -1174,15 +1743,39 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 
     // 5. Fixed scratch buffers (zero token-path allocs)
     st.max_f16_in_dim = max_in_dim;
-    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * kMaxRank * sizeof(float), err));
-    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * kMaxRank * sizeof(float), err));
-    st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * (size_t)max_in_dim * sizeof(float), err));
-    st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * (size_t)cfg.hc_dim * sizeof(float), err));
-    st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * (size_t)cfg.hc_dim * sizeof(float), err));
-    st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * (size_t)cfg.hc * sizeof(float), err));
-    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
-        st.reset();
-        return false;
+    if (st.bf16_mode) {
+        st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t)kBf16TmpCap * kMaxRank * sizeof(float), err));
+        st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t)kBf16TmpCap * kMaxRank * sizeof(float), err));
+        st.d_lora_tmp_bf16 =
+            static_cast<uint16_t*>(st.alloc_dev((size_t)kBf16TmpCap * kMaxRank * sizeof(uint16_t), err));
+        st.d_sh_tmp_bf16 =
+            static_cast<uint16_t*>(st.alloc_dev((size_t)kBf16TmpCap * kMaxRank * sizeof(uint16_t), err));
+        st.d_ws_ns_bf16 =
+            static_cast<uint16_t*>(st.alloc_dev((size_t)kChunkTok * (size_t)cfg.hc_dim * sizeof(uint16_t), err));
+        st.d_ws_na_bf16 =
+            static_cast<uint16_t*>(st.alloc_dev((size_t)kChunkTok * (size_t)cfg.hc_dim * sizeof(uint16_t), err));
+        const size_t ws_delta_bytes =
+            std::max<size_t>((size_t)kChunkTok * (size_t)cfg.hc_dim * sizeof(float),
+                             (size_t)kChunkTok * (size_t)max_in_dim * sizeof(uint16_t));
+        st.d_ws_delta = static_cast<float*>(st.alloc_dev(ws_delta_bytes, err));
+        st.ws_delta_bf16_elems = ws_delta_bytes / sizeof(uint16_t);
+        st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * (size_t)cfg.hc * sizeof(float), err));
+        if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_lora_tmp_bf16 || !st.d_sh_tmp_bf16 || !st.d_ws_ns_bf16 ||
+            !st.d_ws_na_bf16 || !st.d_ws_delta || !st.d_ws_rms) {
+            st.reset();
+            return false;
+        }
+    } else {
+        st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * kMaxRank * sizeof(float), err));
+        st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * kMaxRank * sizeof(float), err));
+        st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * (size_t)max_in_dim * sizeof(float), err));
+        st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * (size_t)cfg.hc_dim * sizeof(float), err));
+        st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * (size_t)cfg.hc_dim * sizeof(float), err));
+        st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t)kChunkTok * (size_t)cfg.hc * sizeof(float), err));
+        if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
+            st.reset();
+            return false;
+        }
     }
 
     cfg.total_lora_hooks = total_hooks;
@@ -1236,6 +1829,7 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     cfg.n_embd = n_embd;
     cfg.hc = hc;
     cfg.hc_dim = n_embd * hc;
+    cfg.bf16_mode = loop_bf16_env();
     cfg.ckpt_path = safetensors_path;
     bool per_pass_cond = true;
 
@@ -1277,9 +1871,10 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     g_per_pass_cond = per_pass_cond;
 
     char buf[256];
-    std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f vram=%.1f MiB",
+    std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s dtype=%s cd_omega=%.3f vram=%.1f MiB",
                   cfg.num_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks,
-                  cfg.mode.c_str(), cfg.cd_omega, (double)cfg.vram_bytes / (1024.0 * 1024.0));
+                  cfg.mode.c_str(), cfg.bf16_mode ? "bf16-xmx" : "fp32", cfg.cd_omega,
+                  (double)cfg.vram_bytes / (1024.0 * 1024.0));
     summary = buf;
     return true;
 }
@@ -1538,6 +2133,29 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
         const float* s_ptr = m_prev + (size_t)t0 * (size_t)hc_dim;
         float* o_ptr = R_out + (size_t)t0 * (size_t)hc_dim;
 
+        if (st.bf16_mode) {
+            launch_grouped_rmsnorm_bf16(q, s_ptr, st.we.norm_s_w, st.d_ws_ns_bf16, nullptr, n_embd, hc, nt, kRmsEps);
+            launch_grouped_rmsnorm_bf16(q, a_ptr, st.we.norm_a_w, st.d_ws_na_bf16, st.d_ws_rms, n_embd, hc, nt,
+                                        kRmsEps);
+            if (use_gemm) {
+                dispatch_xmx_proj_a(q, st.d_ws_ns_bf16, st.we.entry_a_l_bf16, st.d_lora_tmp, nt, rank, hc_dim, false);
+                dispatch_xmx_proj_a(q, st.d_ws_na_bf16, st.we.entry_a_r_bf16, st.d_lora_tmp, nt, rank, hc_dim, true);
+                launch_f32_to_bf16_rows(q, st.d_lora_tmp, rank, st.d_lora_tmp_bf16, rank, nt);
+                xmx_gemm(XmxType::bf16, st.d_lora_tmp_bf16, st.we.entry_b_bf16, st.d_ws_delta, nt, hc_dim, rank, hc_dim,
+                         q, false);
+                launch_workspace_combine_delta_bf16ns(q, a_ptr, st.d_ws_ns_bf16, st.d_ws_rms, st.d_ws_delta,
+                                                      st.we.gs_eff[(size_t)pass_idx], st.we.gm_eff[(size_t)pass_idx],
+                                                      o_ptr, n_embd, hc, hc_dim, nt);
+            } else {
+                launch_workspace_proj_a_bf16w(q, st.d_ws_ns_bf16, st.d_ws_na_bf16, st.we.entry_a_l_bf16,
+                                              st.we.entry_a_r_bf16, st.d_lora_tmp, hc_dim, rank, nt);
+                launch_workspace_combine_bf16w(q, a_ptr, st.d_ws_ns_bf16, st.d_ws_rms, st.d_lora_tmp,
+                                               st.we.entry_b_bf16, st.we.gs_eff[(size_t)pass_idx],
+                                               st.we.gm_eff[(size_t)pass_idx], o_ptr, n_embd, hc, hc_dim, rank, nt);
+            }
+            continue;
+        }
+
         launch_grouped_rmsnorm(q, s_ptr, st.we.norm_s_w, st.d_ws_ns, nullptr, n_embd, hc, nt, kRmsEps);
         launch_grouped_rmsnorm(q, a_ptr, st.we.norm_a_w, st.d_ws_na, st.d_ws_rms, n_embd, hc, nt, kRmsEps);
         if (use_gemm) {
@@ -1581,6 +2199,24 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
         const float* mp_ptr = m_prev + (size_t)t0 * (size_t)hc_dim;
         float* o_ptr = R_out + (size_t)t0 * (size_t)hc_dim;
 
+        if (st.bf16_mode) {
+            launch_grouped_rmsnorm_bf16(q, mp_ptr, mx.norm_w, st.d_ws_ns_bf16, nullptr, n_embd, hc, nt, kRmsEps);
+            if (use_gemm) {
+                dispatch_xmx_proj_a(q, st.d_ws_ns_bf16, mx.mix_a_bf16, st.d_lora_tmp, nt, rank, hc_dim, false);
+                launch_f32_to_bf16_rows(q, st.d_lora_tmp, rank, st.d_lora_tmp_bf16, rank, nt);
+                xmx_gemm(XmxType::bf16, st.d_lora_tmp_bf16, mx.mix_b_bf16, st.d_ws_delta, nt, hc_dim, rank, hc_dim, q,
+                         false);
+                launch_mixer_combine_delta(q, x_ptr, st.d_ws_delta, mx.g_eff[(size_t)pass_idx],
+                                           mx.dk_eff[(size_t)pass_idx], o_ptr, hc_dim, nt);
+            } else {
+                launch_lora_proj_a_bf16_bf16w(q, st.d_ws_ns_bf16, hc_dim, mx.mix_a_bf16, st.d_lora_tmp, hc_dim, rank,
+                                              nt);
+                launch_mixer_combine_bf16w(q, x_ptr, st.d_lora_tmp, mx.mix_b_bf16, mx.g_eff[(size_t)pass_idx],
+                                           mx.dk_eff[(size_t)pass_idx], o_ptr, hc_dim, rank, nt);
+            }
+            continue;
+        }
+
         launch_grouped_rmsnorm(q, mp_ptr, mx.norm_w, st.d_ws_ns, nullptr, n_embd, hc, nt, kRmsEps);
         if (use_gemm) {
             sgemm_nt_sycl(q, st.d_ws_ns, hc_dim, mx.mix_a, hc_dim, st.d_lora_tmp, rank, nt, rank, hc_dim, false);
@@ -1607,6 +2243,41 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
     const bool use_gemm = (n_tok >= kGemmMinTok);
 
+    if (st.bf16_mode) {
+        uint16_t* tmp_bf16 = is_sh ? st.d_sh_tmp_bf16 : st.d_lora_tmp_bf16;
+        uint16_t* x_stage = reinterpret_cast<uint16_t*>(st.d_ws_delta);
+        int chunk = kChunkTok;
+        if (use_gemm && lp->in_dim > 0) {
+            chunk = std::min(kBf16TmpCap, (int)(st.ws_delta_bf16_elems / (size_t)lp->in_dim));
+            if (chunk >= 128) chunk = (chunk / 128) * 128;
+            if (chunk < 1) chunk = 1;
+        }
+        for (int t0 = 0; t0 < n_tok; t0 += chunk) {
+            const int nt = std::min(chunk, n_tok - t0);
+            const float* xp = x + (size_t)t0 * (size_t)x_ld;
+            float* yp = y + (size_t)t0 * (size_t)y_ld;
+            if (use_gemm) {
+                launch_f32_to_bf16_rows(q, xp, x_ld, x_stage, lp->in_dim, nt);
+                dispatch_xmx_proj_a(q, x_stage, lp->a_bf16, tmp, nt, lp->rank, lp->in_dim, false);
+                if (lp->rank == 16 && xmx_k16_ok(tmp_bf16, lp->b_eff_bf16, yp, lp->out_dim, y_ld, q)) {
+                    launch_f32_to_bf16_rows(q, tmp, lp->rank, tmp_bf16, lp->rank, nt);
+                    launch_xmx_bf16_k16_add(q, tmp_bf16, lp->b_eff_bf16, yp, nt, lp->out_dim, y_ld);
+                } else if (xmx_gemm_ok(tmp_bf16, lp->b_eff_bf16, yp, lp->out_dim, lp->rank, y_ld) &&
+                           xmx_available(q, XmxType::bf16)) {
+                    launch_f32_to_bf16_rows(q, tmp, lp->rank, tmp_bf16, lp->rank, nt);
+                    xmx_gemm(XmxType::bf16, tmp_bf16, lp->b_eff_bf16, yp, nt, lp->out_dim, lp->rank, y_ld, q, true);
+                } else {
+                    launch_lora_proj_b_add_bf16w(q, tmp, lp->b_eff_bf16, yp, y_ld, lp->out_dim, lp->rank, nt);
+                }
+            } else {
+                launch_lora_proj_a_f32_bf16w(q, xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank, nt);
+                launch_lora_proj_b_add_bf16w(q, tmp, lp->b_eff_bf16, yp, y_ld, lp->out_dim, lp->rank, nt);
+            }
+        }
+        if (!stream) q->wait();
+        return;
+    }
+
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
         const float* xp = x + (size_t)t0 * (size_t)x_ld;
@@ -1631,6 +2302,43 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+
+    if (st.bf16_mode) {
+        const bool use_gemm = (n_tok >= kGemmMinTok);
+        uint16_t* tmp_bf16 = is_sh ? st.d_sh_tmp_bf16 : st.d_lora_tmp_bf16;
+        uint16_t* x_stage = reinterpret_cast<uint16_t*>(st.d_ws_delta);
+        int chunk = kChunkTok;
+        if (use_gemm && lp->in_dim > 0) {
+            chunk = std::min(kBf16TmpCap, (int)(st.ws_delta_bf16_elems / (size_t)lp->in_dim));
+            if (chunk >= 128) chunk = (chunk / 128) * 128;
+            if (chunk < 1) chunk = 1;
+        }
+        for (int t0 = 0; t0 < n_tok; t0 += chunk) {
+            const int nt = std::min(chunk, n_tok - t0);
+            const uint16_t* xp = x_f16 + (size_t)t0 * (size_t)x_ld;
+            float* yp = y + (size_t)t0 * (size_t)y_ld;
+            if (use_gemm) {
+                launch_f16_to_bf16_rows(q, xp, x_ld, x_stage, lp->in_dim, nt);
+                dispatch_xmx_proj_a(q, x_stage, lp->a_bf16, tmp, nt, lp->rank, lp->in_dim, false);
+                if (lp->rank == 16 && xmx_k16_ok(tmp_bf16, lp->b_eff_bf16, yp, lp->out_dim, y_ld, q)) {
+                    launch_f32_to_bf16_rows(q, tmp, lp->rank, tmp_bf16, lp->rank, nt);
+                    launch_xmx_bf16_k16_add(q, tmp_bf16, lp->b_eff_bf16, yp, nt, lp->out_dim, y_ld);
+                } else if (xmx_gemm_ok(tmp_bf16, lp->b_eff_bf16, yp, lp->out_dim, lp->rank, y_ld) &&
+                           xmx_available(q, XmxType::bf16)) {
+                    launch_f32_to_bf16_rows(q, tmp, lp->rank, tmp_bf16, lp->rank, nt);
+                    xmx_gemm(XmxType::bf16, tmp_bf16, lp->b_eff_bf16, yp, nt, lp->out_dim, lp->rank, y_ld, q, true);
+                } else {
+                    launch_lora_proj_b_add_bf16w(q, tmp, lp->b_eff_bf16, yp, y_ld, lp->out_dim, lp->rank, nt);
+                }
+            } else {
+                launch_lora_proj_a_f16_bf16w(q, xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank, nt);
+                launch_lora_proj_b_add_bf16w(q, tmp, lp->b_eff_bf16, yp, y_ld, lp->out_dim, lp->rank, nt);
+            }
+        }
+        if (!stream) q->wait();
+        return;
+    }
+
     const bool use_gemm = (n_tok >= kGemmMinTok && st.d_f16_tmp != nullptr && lp->in_dim <= st.max_f16_in_dim);
 
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {

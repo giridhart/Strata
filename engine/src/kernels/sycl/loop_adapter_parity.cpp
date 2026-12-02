@@ -10,6 +10,7 @@
 #include "strata/kernels/loop_adapter.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,28 @@
 namespace {
 
 using namespace strata::kernels;
+
+struct ScopedEnvVar {
+    std::string name;
+    bool had_prev = false;
+    std::string prev;
+    ScopedEnvVar(const char* n, const char* val) : name(n) {
+        if (const char* cur = std::getenv(n)) {
+            had_prev = true;
+            prev = cur;
+        }
+        if (val)
+            setenv(n, val, 1);
+        else
+            unsetenv(n);
+    }
+    ~ScopedEnvVar() {
+        if (had_prev)
+            setenv(name.c_str(), prev.c_str(), 1);
+        else
+            unsetenv(name.c_str());
+    }
+};
 
 struct TestTensor {
     std::string dtype;  // "F32", "BF16", "F16"
@@ -586,6 +609,91 @@ bool test_synthetic_end_to_end(sycl::queue& q) {
         sycl::free(d_bo, q);
     }
 
+    // Verify needs_m0() gating: cd_omega=0.15 with cd_ref=="pass0" -> true; cd_omega==0 -> false
+    if (!loop_adapter().needs_m0()) {
+        std::fprintf(stderr, "FAIL: needs_m0() should be true when cd_omega=0.15 and cd_ref=pass0\n");
+        return false;
+    }
+    if (!loop_adapter_load(ckpt, 2, 0.0f, n_layers, n_embd, hc, sum, err) || loop_adapter().needs_m0()) {
+        std::fprintf(stderr, "FAIL: needs_m0() should be false when cd_omega == 0\n");
+        return false;
+    }
+
+    // Synthetic BF16 mode parity check (n_tok in {1, 8, 19, 260}, both aligned and strided outputs)
+    {
+        ScopedEnvVar bf16_env("STRATA_LOOP_BF16", "1");
+        if (!loop_adapter_load(ckpt, 2, 0.0f, n_layers, n_embd, hc, sum, err)) {
+            std::fprintf(stderr, "FAIL: synthetic BF16 load failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!loop_adapter().bf16_mode) {
+            std::fprintf(stderr, "FAIL: expected bf16_mode=true when STRATA_LOOP_BF16=1\n");
+            return false;
+        }
+        std::printf("  PASS [synthetic BF16 load: %s]\n", sum.c_str());
+        for (int n_tok : {1, 8, 19, 260}) {
+            const auto h_anchor = make_vec((size_t)n_tok * hc_dim, 5000 + n_tok, 1.0f);
+            const auto h_mprev = make_vec((size_t)n_tok * hc_dim, 6000 + n_tok, 1.0f);
+            const auto h_x = make_vec((size_t)n_tok * hc_dim, 7000 + n_tok, 1.0f);
+            float* d_a = sycl::aligned_alloc_device<float>(64, h_anchor.size(), q);
+            float* d_m = sycl::aligned_alloc_device<float>(64, h_mprev.size(), q);
+            float* d_x = sycl::aligned_alloc_device<float>(64, h_x.size(), q);
+            float* d_o = sycl::aligned_alloc_device<float>(64, h_anchor.size(), q);
+            q.memcpy(d_a, h_anchor.data(), h_anchor.size() * 4);
+            q.memcpy(d_m, h_mprev.data(), h_mprev.size() * 4);
+            q.memcpy(d_x, h_x.data(), h_x.size() * 4).wait();
+
+            std::vector<float> ref_ws(h_anchor.size()), got_ws(h_anchor.size());
+            cpu_workspace_entry(h_anchor, h_mprev, tensors["workspace_entry.norm_s.weight"].f32,
+                                tensors["workspace_entry.norm_a.weight"].f32, tensors["workspace_entry.entry_a"].f32,
+                                tensors["workspace_entry.entry_b"].f32, gs_eff, gm_eff, n_tok, (int)hc, (int)n_embd,
+                                entry_rank, ref_ws);
+            loop_workspace_entry(d_a, d_m, d_o, 0, n_tok, &q);
+            q.memcpy(got_ws.data(), d_o, got_ws.size() * 4).wait();
+            if (!check_close(("bf16 workspace_entry n=" + std::to_string(n_tok)).c_str(), got_ws, ref_ws, 2e-2f,
+                             2e-2f))
+                return false;
+
+            std::vector<float> ref_mx(h_anchor.size()), got_mx(h_anchor.size());
+            cpu_cross_pass_mixer(h_x, h_mprev, tensors["core_steps.0.mixer.norm.weight"].f32,
+                                 tensors["core_steps.0.mixer.mix_a"].f32, tensors["core_steps.0.mixer.mix_b"].f32, mx_g,
+                                 mx_dk, n_tok, (int)hc, (int)n_embd, mixer_rank, ref_mx);
+            loop_cross_pass_mixer(d_x, d_m, d_o, 0, 0, n_tok, &q);
+            q.memcpy(got_mx.data(), d_o, got_mx.size() * 4).wait();
+            if (!check_close(("bf16 cross_pass_mixer n=" + std::to_string(n_tok)).c_str(), got_mx, ref_mx, 2e-2f,
+                             2e-2f))
+                return false;
+
+            // Aligned LoRA out_dim=48 (coda) and strided out_dim=128
+            const int x_ld = (int)n_embd;
+            const auto h_lx = make_vec((size_t)n_tok * x_ld, 8000 + n_tok, 1.0f);
+            auto h_cy_ref = make_vec((size_t)n_tok * 48, 12000 + n_tok, 1.0f);
+            std::vector<float> h_cy_got = h_cy_ref;
+            const float sc = lora_alpha / (float)lora_rank;
+            const auto& ca = tensors["coda.0.mlp.gate.lora_a"].f32;
+            const auto& cb = tensors["coda.0.mlp.gate.lora_b"].f32;
+            std::vector<float> cb_eff(48 * lora_rank);
+            for (size_t i = 0; i < cb_eff.size(); ++i) cb_eff[i] = cb[i] * sc;
+            cpu_lora_add(h_lx, x_ld, h_cy_ref, 48, ca, cb_eff, n_tok, (int)n_embd, 48, lora_rank);
+            float* d_lx = sycl::aligned_alloc_device<float>(64, h_lx.size(), q);
+            float* d_cy = sycl::aligned_alloc_device<float>(64, h_cy_got.size(), q);
+            q.memcpy(d_lx, h_lx.data(), h_lx.size() * 4);
+            q.memcpy(d_cy, h_cy_got.data(), h_cy_got.size() * 4).wait();
+            loop_lora_add(d_lx, x_ld, d_cy, 48, 0, 6, LoopTarget::kMoeGate, n_tok, &q);
+            q.memcpy(h_cy_got.data(), d_cy, h_cy_got.size() * 4).wait();
+            if (!check_close(("bf16 coda_lora_out48 n=" + std::to_string(n_tok)).c_str(), h_cy_got, h_cy_ref, 2e-2f,
+                             2e-2f))
+                return false;
+
+            sycl::free(d_a, q);
+            sycl::free(d_m, q);
+            sycl::free(d_x, q);
+            sycl::free(d_o, q);
+            sycl::free(d_lx, q);
+            sycl::free(d_cy, q);
+        }
+    }
+
     loop_adapter_free();
     std::filesystem::remove_all(dir);
     return true;
@@ -816,6 +924,185 @@ bool test_real_checkpoint_and_session(sycl::queue& q, const std::string& ckpt_pa
         return false;
     }
     std::printf("  PASS [T=4 trained slot-2 conditioning distinct: %s, max_diff(p2,p3)=%.3e]\n", sum.c_str(), max_p23);
+
+    // 2F: Real checkpoint BF16 XMX parity, VRAM reduction, needs_m0() gating, and T=2048 prefill speedup benchmark!
+    {
+        // Reload T=2 FP32 reference first (also verify needs_m0()==false even with cd_omega=0.15 since cd_ref=="prev")
+        if (!loop_adapter_load(ckpt_path, 2, 0.15f, g.n_layers, g.n_embd, g.hc, sum, err)) {
+            std::fprintf(stderr, "FAIL: real ckpt T=2 FP32 reload failed: %s\n", err.c_str());
+            return false;
+        }
+        if (loop_adapter().needs_m0()) {
+            std::fprintf(stderr, "FAIL: real ckpt has cd_ref=prev so needs_m0() must be false\n");
+            return false;
+        }
+        const uint64_t fp32_vram = loop_adapter().vram_bytes;
+
+        const int bn = 64;  // hits full WM=64 tiles in LoopXmxK16AddKernel and xmx_gemm
+        const int out_q = 12288, hv = 48, ab_ld = 96, in_out = 6144, out_d = 2560;
+        const auto m_a = make_vec((size_t)bn * hc_dim, 30001, 0.5f);
+        const auto m_m = make_vec((size_t)bn * hc_dim, 30002, 0.5f);
+        const auto m_x = make_vec((size_t)bn * hc_dim, 30003, 0.5f);
+        const auto m_q_init = make_vec((size_t)bn * out_q, 30004, 0.25f);
+        const auto m_ab_init = make_vec((size_t)bn * ab_ld, 30005, 0.25f);
+        const auto m_go_init = make_vec((size_t)bn * out_d, 30006, 0.25f);
+        std::vector<uint16_t> m_f16((size_t)bn * in_out);
+        for (size_t i = 0; i < m_f16.size(); ++i) m_f16[i] = f16_from_f32(m_x[i % m_x.size()]);
+
+        float* d_ma = sycl::aligned_alloc_device<float>(64, m_a.size(), q);
+        float* d_mm = sycl::aligned_alloc_device<float>(64, m_m.size(), q);
+        float* d_mx = sycl::aligned_alloc_device<float>(64, m_x.size(), q);
+        float* d_mo = sycl::aligned_alloc_device<float>(64, m_a.size(), q);
+        float* d_mq = sycl::aligned_alloc_device<float>(64, m_q_init.size(), q);
+        float* d_mab = sycl::aligned_alloc_device<float>(64, m_ab_init.size(), q);
+        float* d_mgo = sycl::aligned_alloc_device<float>(64, m_go_init.size(), q);
+        uint16_t* d_mf16 = sycl::aligned_alloc_device<uint16_t>(64, m_f16.size(), q);
+        q.memcpy(d_ma, m_a.data(), m_a.size() * 4);
+        q.memcpy(d_mm, m_m.data(), m_m.size() * 4);
+        q.memcpy(d_mx, m_x.data(), m_x.size() * 4);
+        q.memcpy(d_mf16, m_f16.data(), m_f16.size() * 2).wait();
+
+        auto run_ops = [&](std::vector<float>& o_ws, std::vector<float>& o_mx, std::vector<float>& o_q,
+                           std::vector<float>& o_ab, std::vector<float>& o_go, int nt) {
+            o_ws.resize((size_t)nt * hc_dim);
+            o_mx.resize((size_t)nt * hc_dim);
+            o_q.resize((size_t)nt * out_q);
+            o_ab.resize((size_t)nt * ab_ld);
+            o_go.resize((size_t)nt * out_d);
+            loop_workspace_entry(d_ma, d_mm, d_mo, 0, nt, &q);
+            q.memcpy(o_ws.data(), d_mo, o_ws.size() * 4).wait();
+            loop_cross_pass_mixer(d_mx, d_mm, d_mo, 0, 5, nt, &q);
+            q.memcpy(o_mx.data(), d_mo, o_mx.size() * 4).wait();
+            q.memcpy(d_mq, m_q_init.data(), o_q.size() * 4).wait();
+            loop_lora_add(d_mx, (int)g.n_embd, d_mq, out_q, 1, 19, LoopTarget::kQsaQ, nt, &q);
+            q.memcpy(o_q.data(), d_mq, o_q.size() * 4).wait();
+            q.memcpy(d_mab, m_ab_init.data(), o_ab.size() * 4).wait();
+            loop_lora_add(d_mx, (int)g.n_embd, d_mab, ab_ld, 1, 16, LoopTarget::kGdnA, nt, &q);
+            loop_lora_add(d_mx, (int)g.n_embd, d_mab + hv, ab_ld, 1, 16, LoopTarget::kGdnB, nt, &q);
+            q.memcpy(o_ab.data(), d_mab, o_ab.size() * 4).wait();
+            q.memcpy(d_mgo, m_go_init.data(), o_go.size() * 4).wait();
+            loop_lora_add_f16(d_mf16, in_out, d_mgo, out_d, 1, 16, LoopTarget::kGdnOut, nt, &q);
+            q.memcpy(o_go.data(), d_mgo, o_go.size() * 4).wait();
+        };
+
+        std::vector<float> fp_ws1, fp_mx1, fp_q1, fp_ab1, fp_go1;
+        std::vector<float> fp_ws64, fp_mx64, fp_q64, fp_ab64, fp_go64;
+        run_ops(fp_ws1, fp_mx1, fp_q1, fp_ab1, fp_go1, 1);
+        run_ops(fp_ws64, fp_mx64, fp_q64, fp_ab64, fp_go64, bn);
+
+        // Benchmark T=2048 full-pass adapter prefill (FP32)
+        const int bench_T = 2048;
+        float* d_b1 = sycl::aligned_alloc_device<float>(64, (size_t)bench_T * 12288, q);
+        float* d_b2 = sycl::aligned_alloc_device<float>(64, (size_t)bench_T * 10240, q);
+        float* d_b3 = sycl::aligned_alloc_device<float>(64, (size_t)bench_T * 10240, q);
+        uint16_t* d_bf = sycl::aligned_alloc_device<uint16_t>(64, (size_t)bench_T * 6144, q);
+        q.memset(d_b1, 0, (size_t)bench_T * 12288 * 4);
+        q.memset(d_b2, 0, (size_t)bench_T * 10240 * 4);
+        q.memset(d_b3, 0, (size_t)bench_T * 10240 * 4);
+        q.memset(d_bf, 0, (size_t)bench_T * 6144 * 2).wait();
+
+        auto bench_prefill_pass = [&](double& ws_mx_ms, double& lora_ms) -> double {
+            const auto run_ws_mx = [&]() {
+                loop_workspace_entry(d_b2, d_b3, d_b1, 0, bench_T, &q);
+                for (int cs = 0; cs < 16; ++cs) loop_cross_pass_mixer(d_b2, d_b3, d_b1, 0, cs, bench_T, &q);
+                q.wait();
+            };
+            const auto run_loras = [&]() {
+                for (int cs = 0; cs < 16; ++cs) {
+                    const int64_t l = 16 + cs;
+                    if (((l + 1) % g.qsa_interval) == 0) {
+                        loop_lora_add(d_b2, 2560, d_b1, 12288, 1, l, LoopTarget::kQsaQ, bench_T, &q);
+                        loop_lora_add(d_b2, 2560, d_b1, 1024, 1, l, LoopTarget::kQsaK, bench_T, &q);
+                        loop_lora_add(d_b2, 2560, d_b1, 1024, 1, l, LoopTarget::kQsaV, bench_T, &q);
+                        loop_lora_add_f16(d_bf, 6144, d_b1, 2560, 1, l, LoopTarget::kQsaO, bench_T, &q);
+                    } else {
+                        loop_lora_add(d_b2, 2560, d_b1, 10240, 1, l, LoopTarget::kGdnQkv, bench_T, &q);
+                        loop_lora_add(d_b2, 2560, d_b1, 6144, 1, l, LoopTarget::kGdnZ, bench_T, &q);
+                        loop_lora_add(d_b2, 2560, d_b1, 96, 1, l, LoopTarget::kGdnA, bench_T, &q);
+                        loop_lora_add(d_b2, 2560, d_b1 + 48, 96, 1, l, LoopTarget::kGdnB, bench_T, &q);
+                        loop_lora_add_f16(d_bf, 6144, d_b1, 2560, 1, l, LoopTarget::kGdnOut, bench_T, &q);
+                    }
+                    loop_lora_add(d_b2, 2560, d_b1, 512, 1, l, LoopTarget::kMoeGate, bench_T, &q);
+                    loop_lora_add(d_b2, 2560, d_b1, 640, 1, l, LoopTarget::kShGate, bench_T, &q);
+                    loop_lora_add(d_b2, 2560, d_b1, 640, 1, l, LoopTarget::kShUp, bench_T, &q);
+                    loop_lora_add_f16(d_bf, 640, d_b1, 2560, 1, l, LoopTarget::kShDown, bench_T, &q);
+                }
+                q.wait();
+            };
+            run_ws_mx();
+            run_loras();  // warmup
+            const auto t0 = std::chrono::steady_clock::now();
+            run_ws_mx();
+            const auto t1 = std::chrono::steady_clock::now();
+            run_loras();
+            const auto t2 = std::chrono::steady_clock::now();
+            ws_mx_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            lora_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            return ws_mx_ms + lora_ms;
+        };
+        double fp32_ws_ms = 0.0, fp32_lora_ms = 0.0;
+        const double fp32_ms = bench_prefill_pass(fp32_ws_ms, fp32_lora_ms);
+
+        // Now load with STRATA_LOOP_BF16=1 and verify VRAM, parity, and speedup
+        {
+            ScopedEnvVar bf16_env("STRATA_LOOP_BF16", "1");
+            if (!loop_adapter_load(ckpt_path, 2, 0.0f, g.n_layers, g.n_embd, g.hc, sum, err)) {
+                std::fprintf(stderr, "FAIL: real ckpt T=2 BF16 load failed: %s\n", err.c_str());
+                return false;
+            }
+            if (!loop_adapter().bf16_mode) {
+                std::fprintf(stderr, "FAIL: expected bf16_mode=true on real ckpt\n");
+                return false;
+            }
+            const uint64_t bf16_vram = loop_adapter().vram_bytes;
+            if (bf16_vram >= fp32_vram * 6 / 10) {
+                std::fprintf(stderr, "FAIL: expected BF16 VRAM < 60%% of FP32 (got %.1f vs %.1f MiB)\n",
+                             (double)bf16_vram / (1024.0 * 1024.0), (double)fp32_vram / (1024.0 * 1024.0));
+                return false;
+            }
+            std::printf("  PASS [real ckpt T=2 BF16: %s (VRAM %.1f -> %.1f MiB, -%.1f MiB)]\n", sum.c_str(),
+                        (double)fp32_vram / (1024.0 * 1024.0), (double)bf16_vram / (1024.0 * 1024.0),
+                        (double)(fp32_vram - bf16_vram) / (1024.0 * 1024.0));
+
+            std::vector<float> bf_ws1, bf_mx1, bf_q1, bf_ab1, bf_go1;
+            std::vector<float> bf_ws64, bf_mx64, bf_q64, bf_ab64, bf_go64;
+            run_ops(bf_ws1, bf_mx1, bf_q1, bf_ab1, bf_go1, 1);
+            run_ops(bf_ws64, bf_mx64, bf_q64, bf_ab64, bf_go64, bn);
+
+            if (!check_close("bf16 vs fp32 workspace_entry (n=1)", bf_ws1, fp_ws1, 2e-2f, 2e-2f)) return false;
+            if (!check_close("bf16 vs fp32 cross_pass_mixer (n=1)", bf_mx1, fp_mx1, 2e-2f, 2e-2f)) return false;
+            if (!check_close("bf16 vs fp32 kQsaQ (n=1)", bf_q1, fp_q1, 2e-2f, 2e-2f)) return false;
+            if (!check_close("bf16 vs fp32 kGdnA+B (n=1)", bf_ab1, fp_ab1, 2e-2f, 2e-2f)) return false;
+            if (!check_close("bf16 vs fp32 kGdnOut_f16 (n=1)", bf_go1, fp_go1, 2e-2f, 2e-2f)) return false;
+
+            if (!check_close("bf16-xmx vs fp32 workspace_entry (n=64)", bf_ws64, fp_ws64, 2e-2f, 2e-2f)) return false;
+            if (!check_close("bf16-xmx vs fp32 cross_pass_mixer (n=64)", bf_mx64, fp_mx64, 2e-2f, 2e-2f)) return false;
+            if (!check_close("bf16-xmx vs fp32 kQsaQ K16 (n=64)", bf_q64, fp_q64, 2e-2f, 2e-2f)) return false;
+            if (!check_close("bf16-xmx vs fp32 kGdnA+B K16 (n=64)", bf_ab64, fp_ab64, 2e-2f, 2e-2f)) return false;
+            if (!check_close("bf16-xmx vs fp32 kGdnOut_f16 K16 (n=64)", bf_go64, fp_go64, 2e-2f, 2e-2f)) return false;
+
+            double bf16_ws_ms = 0.0, bf16_lora_ms = 0.0;
+            const double bf16_ms = bench_prefill_pass(bf16_ws_ms, bf16_lora_ms);
+            std::printf(
+                "  BENCH [T=%d full-pass adapter prefill: FP32=%.1f ms (ws+mx=%.1f, lora=%.1f) vs "
+                "BF16-XMX=%.1f ms (ws+mx=%.1f, lora=%.1f) -> %.2fx speedup]\n",
+                bench_T, fp32_ms, fp32_ws_ms, fp32_lora_ms, bf16_ms, bf16_ws_ms, bf16_lora_ms,
+                fp32_ms / std::max(bf16_ms, 1e-6));
+        }
+
+        sycl::free(d_ma, q);
+        sycl::free(d_mm, q);
+        sycl::free(d_mx, q);
+        sycl::free(d_mo, q);
+        sycl::free(d_mq, q);
+        sycl::free(d_mab, q);
+        sycl::free(d_mgo, q);
+        sycl::free(d_mf16, q);
+        sycl::free(d_b1, q);
+        sycl::free(d_b2, q);
+        sycl::free(d_b3, q);
+        sycl::free(d_bf, q);
+    }
 
     sycl::free(d_ra, q);
     sycl::free(d_rm, q);

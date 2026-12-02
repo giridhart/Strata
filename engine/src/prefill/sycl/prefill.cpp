@@ -1375,7 +1375,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     if (strata::kernels::loop_adapter().loaded()) {
         m.R_anchor = o.take<float>(T * D, ok);
         m.R_mprev = o.take<float>(T * D, ok);
-        m.R_m0 = o.take<float>(T * D, ok);
+        m.R_m0 = strata::kernels::loop_adapter().needs_m0() ? o.take<float>(T * D, ok) : nullptr;
     } else {
         m.R_anchor = m.R_mprev = m.R_m0 = nullptr;
     }
@@ -1755,7 +1755,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     if (strata::kernels::loop_adapter().loaded()) {
         f(T * D);
         f(T * D);
-        f(T * D);
+        if (strata::kernels::loop_adapter().needs_m0()) f(T * D);
     }
     f(T * D);
     o.take<uint16_t>(T * D, ok);
@@ -3835,7 +3835,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         m.cs->memcpy(m.R_anchor, m.R, (size_t)T * D * sizeof(float));
                     }
                     if (stp.save_mprev_after) {
-                        if (pass == 0 && strata::kernels::loop_adapter().cd_omega != 0.0f) {
+                        if (pass == 0 && strata::kernels::loop_adapter().needs_m0()) {
                             m.cs->memcpy(m.R_m0, m.R, (size_t)T * D * sizeof(float));
                         }
                         if (pass == strata::kernels::loop_adapter().num_passes - 1 &&
