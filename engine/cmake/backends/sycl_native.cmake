@@ -117,6 +117,7 @@ if(STRATA_BUILD_PERF)
       perf_numerics
       perf_hc_mix_split
       perf_q8_quant_multi
+      perf_loop_adapter
     )
       if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/perf/sycl/${_bm}.cpp")
         add_executable(${_bm} perf/sycl/${_bm}.cpp)

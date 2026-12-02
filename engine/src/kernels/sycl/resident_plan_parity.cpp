@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
     const long long blob = 1337;
     uint8_t* const cache_base = reinterpret_cast<uint8_t*>(uintptr_t(0x40000000));  // never dereferenced
 
-    int32_t* d_ids = dalloc<int32_t>(128, q);
+    int32_t* d_ids = dalloc<int32_t>(256, q);
     int32_t* d_res = dalloc<int32_t>(NE, q);
     unsigned long long* d_off = dalloc<unsigned long long>(1024, q);
     int32_t* d_plan = dalloc<int32_t>(plan_words, q);
@@ -330,6 +330,137 @@ int main(int argc, char** argv) {
         sycl::free(d_src, q);
     }
 
+    // v0.2.24: allow_partial=true contract (narrow <=128 and wide <=256, mixed resident/miss, all-miss, all-resident)
+    {
+        const long long w_capx = 256;
+        const long long w_ptr_off = ((4 + (w_capx + 1) + 2 * w_capx) + 1) & ~1ll;
+        const size_t w_plan_words = (size_t)(w_ptr_off + 4 * w_capx + w_capx + 16);
+        int32_t* d_wplan = dalloc<int32_t>(w_plan_words, q);
+
+        auto host_partial_plan = [&](const std::vector<int32_t>& ids, const std::vector<int32_t>& res,
+                                     const std::vector<unsigned long long>& off, bool use_off,
+                                     std::vector<int32_t>& start_out, std::vector<int32_t>& dst_out,
+                                     std::vector<int32_t>& tok_out, std::vector<unsigned long long>& ptr_out) {
+            start_out.clear();
+            dst_out.clear();
+            tok_out.clear();
+            ptr_out.clear();
+            const int n = (int)ids.size();
+            std::vector<int32_t> order;
+            std::vector<std::vector<int>> members;
+            for (int i = 0; i < n; ++i) {
+                const int32_t e = ids[i];
+                const int32_t slot = (e >= 0 && e < NE) ? res[e] : -1;
+                if (slot < 0) continue;
+                int g = -1;
+                for (int j = 0; j < (int)order.size(); ++j)
+                    if (order[j] == e) { g = j; break; }
+                if (g < 0) {
+                    g = (int)order.size();
+                    order.push_back(e);
+                    members.emplace_back();
+                }
+                members[g].push_back(i);
+            }
+            int pos = 0;
+            for (size_t g = 0; g < order.size(); ++g) {
+                const int32_t slot = res[order[g]];
+                start_out.push_back(pos);
+                ptr_out.push_back((unsigned long long)(cache_base + (use_off ? (size_t)off[slot] : (size_t)slot * (size_t)blob)));
+                for (int idx : members[g]) {
+                    dst_out.push_back(idx);
+                    tok_out.push_back(idx / K);
+                    ++pos;
+                }
+            }
+            start_out.push_back(pos);
+        };
+
+        for (int n : {10, 40, 128, 160, 240}) {
+            for (int mode = 0; mode < 3; ++mode) {  // 0=mixed (~50% hit), 1=all-miss, 2=all-hit
+                std::vector<int32_t> ids(n);
+                for (int i = 0; i < n; ++i) ids[i] = (int32_t)(rng() % 64);
+                std::vector<int32_t> res(NE, -1);
+                if (mode == 0) {
+                    for (int e = 0; e < 64; ++e) if ((e % 2) == 0) res[e] = e * 3 + 1;
+                } else if (mode == 2) {
+                    for (int e = 0; e < 64; ++e) res[e] = e * 2;
+                }
+                const bool use_off = (mode == 0);
+                std::vector<unsigned long long> off(1024);
+                for (size_t i = 0; i < off.size(); ++i) off[i] = (unsigned long long)i * (unsigned long long)blob;
+
+                q.memcpy(d_ids, ids.data(), n * sizeof(int32_t)).wait();
+                q.memcpy(d_res, res.data(), NE * sizeof(int32_t)).wait();
+                q.memcpy(d_off, off.data(), off.size() * sizeof(unsigned long long)).wait();
+                uint32_t zero = 0;
+                q.memcpy(d_skip, &zero, sizeof(uint32_t)).wait();
+                q.memcpy(d_err, &zero, sizeof(uint32_t)).wait();
+
+                // First confirm allow_partial=false rejects when there is any miss
+                if (mode != 2) {
+                    k::resident_plan(d_ids, n, K, d_res, NE, cache_base, use_off ? d_off : nullptr, blob,
+                                     d_wplan, w_capx, d_skip, 99u, &q, d_err, false);
+                    q.wait();
+                    uint32_t got_skip = 1;
+                    q.memcpy(&got_skip, d_skip, sizeof(uint32_t)).wait();
+                    ++cases;
+                    if (got_skip != 0u) {
+                        std::printf("    *** allow_partial=false n=%d mode=%d: expected skip=0, got %u ***\n",
+                                    n, mode, got_skip);
+                        ++bad;
+                    }
+                }
+
+                // Now run allow_partial=true
+                q.memcpy(d_skip, &zero, sizeof(uint32_t)).wait();
+                q.memcpy(d_err, &zero, sizeof(uint32_t)).wait();
+                k::resident_plan(d_ids, n, K, d_res, NE, cache_base, use_off ? d_off : nullptr, blob,
+                                 d_wplan, w_capx, d_skip, 77u, &q, d_err, true);
+                q.wait();
+
+                std::vector<int32_t> plan(w_plan_words);
+                uint32_t got_skip = 0, got_err = 0;
+                q.memcpy(plan.data(), d_wplan, w_plan_words * sizeof(int32_t)).wait();
+                q.memcpy(&got_skip, d_skip, sizeof(uint32_t)).wait();
+                q.memcpy(&got_err, d_err, sizeof(uint32_t)).wait();
+
+                std::vector<int32_t> ref_start, ref_dst, ref_tok;
+                std::vector<unsigned long long> ref_ptr;
+                host_partial_plan(ids, res, off, use_off, ref_start, ref_dst, ref_tok, ref_ptr);
+
+                const int32_t* start = plan.data() + 4;
+                const int32_t* dst = start + w_capx + 1;
+                const int32_t* tok = dst + w_capx;
+                const unsigned long long* ptr = (const unsigned long long*)(plan.data() + w_ptr_off);
+
+                bool ok = (got_skip == 77u && got_err == 0u &&
+                           plan[0] == (int32_t)ref_ptr.size() &&
+                           plan[1] == (int32_t)ref_dst.size());
+                if (ok) {
+                    for (size_t i = 0; i < ref_start.size(); ++i)
+                        if (start[i] != ref_start[i]) { ok = false; break; }
+                }
+                if (ok) {
+                    for (size_t i = 0; i < ref_ptr.size(); ++i)
+                        if (ptr[i] != ref_ptr[i]) { ok = false; break; }
+                }
+                if (ok) {
+                    for (size_t i = 0; i < ref_dst.size(); ++i)
+                        if (dst[i] != ref_dst[i] || tok[i] != ref_tok[i]) { ok = false; break; }
+                }
+                ++cases;
+                if (!ok) {
+                    std::printf("    *** allow_partial=true n=%d mode=%d mismatch (got grp=%d ent=%d skip=%u err=%u, want grp=%zu ent=%zu) ***\n",
+                                n, mode, plan[0], plan[1], got_skip, got_err, ref_ptr.size(), ref_dst.size());
+                    ++bad;
+                }
+            }
+        }
+        sycl::free(d_wplan, q);
+        std::printf("allow_partial: tested narrow+wide mixed/all-miss/all-hit cases\n");
+    }
+
     if (run_bench) {
         std::printf("\n--- Mirror Staging & Ring Microbenchmarks (Xe2) ---\n");
         // 1. mirror_stage Bandwidth: test with real host-pinned memory and device VRAM
@@ -417,6 +548,42 @@ int main(int argc, char** argv) {
             k::resident_plan_set_mirror(nullptr, nullptr, nullptr, 0);
             sycl::free(d_tab, q);
             sycl::free(d_src, q);
+        }
+
+        // 3. resident_plan latency: full vs allow_partial (narrow n=40 & wide n=240)
+        {
+            const long long b_capx = 256;
+            const long long b_ptr_off = ((4 + (b_capx + 1) + 2 * b_capx) + 1) & ~1ll;
+            const size_t b_plan_words = (size_t)(b_ptr_off + 4 * b_capx + b_capx + 16);
+            int32_t* d_bplan2 = dalloc<int32_t>(b_plan_words, q);
+            for (int n : {40, 240}) {
+                std::vector<int32_t> ids(n);
+                for (int i = 0; i < n; ++i) ids[i] = i % 32;
+                std::vector<int32_t> res_all(NE, -1), res_half(NE, -1);
+                for (int e = 0; e < 32; ++e) {
+                    res_all[e] = e;
+                    if ((e & 1) == 0) res_half[e] = e;
+                }
+                q.memcpy(d_ids, ids.data(), n * sizeof(int32_t)).wait();
+
+                auto time_mode = [&](const std::vector<int32_t>& res_vec, bool partial) -> double {
+                    q.memcpy(d_res, res_vec.data(), NE * sizeof(int32_t)).wait();
+                    for (int w = 0; w < 20; ++w)
+                        k::resident_plan(d_ids, n, K, d_res, NE, cache_base, nullptr, blob, d_bplan2, b_capx, d_skip, 1u, &q, d_err, partial);
+                    q.wait();
+                    const int iters = 500;
+                    auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < iters; ++i)
+                        k::resident_plan(d_ids, n, K, d_res, NE, cache_base, nullptr, blob, d_bplan2, b_capx, d_skip, 1u, &q, d_err, partial);
+                    q.wait();
+                    auto t1 = std::chrono::steady_clock::now();
+                    return std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+                };
+                const double us_full = time_mode(res_all, false);
+                const double us_part = time_mode(res_half, true);
+                std::printf("resident_plan n=%3d: full=%.2f us, allow_partial(50%% hit)=%.2f us\n", n, us_full, us_part);
+            }
+            sycl::free(d_bplan2, q);
         }
         std::printf("---------------------------------------------------\n\n");
     }

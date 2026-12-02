@@ -1194,6 +1194,77 @@ void BM_Unembed_MX8_Decode(benchmark::State& state) {
     sycl::free(d_val, Q()); sycl::free(d_idx, Q()); sycl::free(d_fin, Q()); sycl::free(d_argmax, Q());
 }
 
+// =========================================================================
+// 11. PR #7153 Checkpoint D2H Save + H2D Restore Round-Trip (v0.2.24)
+//     mode=0: FP16 SWA KV + FP32 ShortConv (~168 MiB for 40 SWA visits, 1024 win)
+//     mode=1: FP8  SWA KV (+scales) + BF16 ShortConv (~86 MiB)
+// =========================================================================
+static void BM_Inkling_Checkpoint_RoundTrip(benchmark::State& state) {
+    const int mode = (int)state.range(0);
+    const bool fp8_kv = (mode == 1);
+    const bool bf16_sc = (mode == 1);
+    constexpr int kVisits = 48;
+    constexpr int kSwaVisits = 40;
+    constexpr int kSwaWin = 1024;
+    constexpr int kNKv = 8;
+    constexpr int kHeadDim = 128;
+    constexpr size_t kRow = (size_t)kNKv * kHeadDim;  // 1024
+    constexpr size_t kScKv = 3ul * 1024;
+    constexpr size_t kScD = 3ul * 2304;
+
+    const size_t sc_bytes_per_visit = (2 * kScKv + 2 * kScD) * (bf16_sc ? 2 : 4);
+    const size_t swa_bytes_per_visit = fp8_kv
+        ? (2 * (size_t)kSwaWin * kRow * 1 + 2 * (size_t)kSwaWin * kNKv * 2)
+        : (2 * (size_t)kSwaWin * kRow * 2);
+    const size_t total_ckpt_bytes = (size_t)kVisits * sc_bytes_per_visit + (size_t)kSwaVisits * swa_bytes_per_visit;
+
+    uint8_t* d_buf = sycl::malloc_device<uint8_t>(total_ckpt_bytes, Q());
+    std::vector<uint8_t> h_buf(total_ckpt_bytes, 0x33);
+    if (!d_buf) {
+        state.SkipWithError("device USM allocation failed");
+        return;
+    }
+    Q().memcpy(d_buf, h_buf.data(), total_ckpt_bytes).wait();
+
+    // Warmup one D2H + H2D round-trip across per-visit transfers (mirrors save_checkpoint + restore_checkpoint)
+    auto do_roundtrip = [&]() {
+        size_t off = 0;
+        for (int v = 0; v < kVisits; ++v) {
+            ink_sycl::d2h(h_buf.data() + off, d_buf + off, sc_bytes_per_visit);
+            off += sc_bytes_per_visit;
+            if (v < kSwaVisits) {
+                ink_sycl::d2h(h_buf.data() + off, d_buf + off, swa_bytes_per_visit);
+                off += swa_bytes_per_visit;
+            }
+        }
+        ink_sycl::wait();
+        off = 0;
+        for (int v = 0; v < kVisits; ++v) {
+            ink_sycl::h2d(d_buf + off, h_buf.data() + off, sc_bytes_per_visit);
+            off += sc_bytes_per_visit;
+            if (v < kSwaVisits) {
+                ink_sycl::h2d(d_buf + off, h_buf.data() + off, swa_bytes_per_visit);
+                off += swa_bytes_per_visit;
+            }
+        }
+        ink_sycl::wait();
+    };
+    do_roundtrip();
+
+    for (auto _ : state) {
+        auto t0 = std::chrono::steady_clock::now();
+        do_roundtrip();
+        auto t1 = std::chrono::steady_clock::now();
+        state.SetIterationTime(std::chrono::duration<double>(t1 - t0).count());
+    }
+    const double xfer_bytes = 2.0 * (double)total_ckpt_bytes;  // D2H + H2D
+    state.SetBytesProcessed((int64_t)state.iterations() * (int64_t)xfer_bytes);
+    state.counters["ckpt_MiB"] = (double)total_ckpt_bytes / (1024.0 * 1024.0);
+    state.counters["PCIe_GB/s"] = benchmark::Counter((double)state.iterations() * xfer_bytes / 1e9,
+                                                     benchmark::Counter::kIsRate);
+    sycl::free(d_buf, Q());
+}
+
 BENCHMARK(BM_MoE_W13_SF4)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MoE_W2_SF4)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MoE_W13_MX8)->Arg(1)->Arg(4)->Arg(16)->UseManualTime()->Unit(benchmark::kMicrosecond);
@@ -1251,6 +1322,7 @@ BENCHMARK(BM_Visit_FusedOps)->Arg(0)->Arg(1)->UseManualTime()->Unit(benchmark::k
 BENCHMARK(BM_Unembed_Decode)->Args({200058, 0})->Args({200058, 1})->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Unembed_MX8_Decode)->Args({200058, 0})->Args({200058, 1})->UseManualTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Router_TailSkip)->Args({1, 0})->Args({1, 1})->Args({1, 2})->Args({16, 0})->Args({16, 1})->Args({16, 2})->UseManualTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_Inkling_Checkpoint_RoundTrip)->Arg(0)->Arg(1)->UseManualTime()->Unit(benchmark::kMicrosecond);
 
 }  // namespace
 
