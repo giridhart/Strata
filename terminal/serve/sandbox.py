@@ -56,6 +56,7 @@ except ImportError:
 DEFAULT_SESSION_TTL_S = 900.0  # 15 minutes
 MAX_SESSIONS = 100
 DEFAULT_MAX_LOOP_ITERS = 500_000
+MAX_PY_OUTPUT_CHARS = 16_000
 
 _ACTIVE_PLOT_TLS = threading.local()
 
@@ -173,13 +174,102 @@ def attempt_syntax_repair(code: str) -> str:
 
 BANNED_MODULES = {
     "os", "sys", "subprocess", "socket", "urllib", "requests", "http",
-    "shutil", "ctypes", "pathlib", "pty", "platform", "psutil", "winreg",
-    "posix", "importlib", "builtins", "__builtin__"
+    "shutil", "ctypes", "pathlib", "pty", "tty", "termios", "platform",
+    "psutil", "winreg", "posix", "nt", "importlib", "builtins", "__builtin__",
+    "io", "codecs", "tempfile", "glob", "fnmatch", "pickle", "marshal",
+    "inspect", "gc", "threading", "multiprocessing", "signal", "fcntl",
+    "mmap", "webbrowser", "ftplib", "smtplib", "ssl", "asyncio", "concurrent",
+    "pkgutil", "runpy", "code", "codeop", "pdb", "bdb", "resource",
+    "syslog", "pwd", "grp", "spwd", "venv", "ensurepip", "pip",
 }
 BANNED_ATTRIBUTES = {
     "__subclasses__", "__globals__", "__code__", "__bases__", "__builtins__",
-    "__import__", "__loader__", "__spec__"
+    "__import__", "__loader__", "__spec__", "__mro__", "__closure__",
+    "__func__", "__self__", "__reduce__", "__reduce_ex__",
+    "__getattribute__", "__setattr__", "__delattr__",
+    "f_globals", "f_locals", "f_builtins", "f_back", "f_code",
+    "gi_frame", "cr_frame", "ag_frame",
 }
+_SAFE_DUNDER_ATTRS = frozenset({
+    "__name__", "__doc__", "__len__", "__iter__", "__next__", "__str__",
+    "__repr__", "__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__",
+    "__add__", "__sub__", "__mul__", "__truediv__", "__floordiv__", "__mod__",
+    "__pow__", "__abs__", "__neg__", "__pos__", "__round__", "__bool__",
+    "__int__", "__float__", "__complex__", "__contains__", "__getitem__",
+    "__setitem__", "__call__", "__array__", "__array_interface__",
+})
+
+
+def _cap_py_output(text: str, max_chars: int = MAX_PY_OUTPUT_CHARS) -> str:
+    """Caps large non-plot outputs with a head+tail preview."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    head_n = int(max_chars * 0.65)
+    tail_n = max_chars - head_n - 96
+    omitted = len(text) - head_n - tail_n
+    return f"{text[:head_n].rstrip()}\n\n[... {omitted:,} chars omitted in sandbox preview ...]\n\n{text[-tail_n:].lstrip()}"
+
+
+def _create_safe_builtins(jailed_open, blocked_input) -> dict[str, Any]:
+    """Builds a runtime-hardened `__builtins__` dict that blocks reflection and dynamic import escapes."""
+    raw_import = builtins.__import__
+    raw_getattr = builtins.getattr
+
+    def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+        root = str(name).split(".", 1)[0]
+        if root in BANNED_MODULES:
+            raise PermissionError(
+                f"Direct access to module '{root}' is restricted in Code Mode sandbox for host protection. "
+                f"Use mcp tools for host or external operations."
+            )
+        if root in ImportAliasTransformer.MODULE_REWRITES:
+            parts = str(name).split(".", 1)
+            rest = f".{parts[1]}" if len(parts) > 1 else ""
+            name = ImportAliasTransformer.MODULE_REWRITES[root] + rest
+        return raw_import(name, globals, locals, fromlist, level)
+
+    def _safe_getattr(obj, name, *default):
+        if isinstance(name, str):
+            if name in BANNED_ATTRIBUTES or (
+                name.startswith("__") and name.endswith("__") and name not in _SAFE_DUNDER_ATTRS
+            ):
+                raise PermissionError(f"Access to attribute '{name}' is restricted in Code Mode sandbox.")
+        return raw_getattr(obj, name, *default)
+
+    safe = dict(vars(builtins))
+    for removed in ("eval", "exec", "compile", "breakpoint", "help", "__build_class__"):
+        if removed != "__build_class__":  # keep __build_class__ so user `class Foo:` works
+            safe.pop(removed, None)
+    safe["__import__"] = _safe_import
+    safe["getattr"] = _safe_getattr
+    safe["open"] = jailed_open
+    safe["input"] = blocked_input
+    return safe
+
+
+def _summarize_session_vars(state: dict[str, Any], base_keys: set[str]) -> list[str]:
+    """Returns compact summaries of user-defined variables persisted in the session."""
+    out: list[str] = []
+    for k, v in state.items():
+        if k in base_keys or k.startswith("_") or k == "result":
+            continue
+        tname = type(v).__name__
+        if tname == "DataFrame" and hasattr(v, "shape"):
+            desc = f"DataFrame{tuple(v.shape)}"
+        elif tname == "ndarray" and hasattr(v, "shape"):
+            desc = f"ndarray{tuple(v.shape)}"
+        elif isinstance(v, (list, tuple, set)):
+            desc = f"{tname}[{len(v)}]"
+        elif isinstance(v, dict):
+            desc = f"dict{{{len(v)}}}"
+        elif callable(v):
+            desc = "fn"
+        else:
+            desc = tname
+        out.append(f"{k}:{desc}")
+        if len(out) >= 12:
+            break
+    return out
 
 
 class SecurityVisitor(ast.NodeVisitor):
@@ -502,9 +592,11 @@ def create_base_globals(custom_tools: dict[str, Any] | None = None) -> dict[str,
     def _blocked_input(*a, **kw):
         raise RuntimeError("Interactive input() is not permitted in Code Mode.")
 
+    jailed_open = create_jailed_open(WORKSPACE_DIR)
+    env["__builtins__"] = _create_safe_builtins(jailed_open, _blocked_input)
     env["input"] = _blocked_input
     env["getpass"] = _blocked_input
-    env["open"] = create_jailed_open(WORKSPACE_DIR)
+    env["open"] = jailed_open
     env["WORKSPACE_DIR"] = str(WORKSPACE_DIR)
 
     def _list_workspace_files() -> list[str]:
@@ -538,6 +630,7 @@ def create_base_globals(custom_tools: dict[str, Any] | None = None) -> dict[str,
     if custom_tools:
         env.update(custom_tools)
 
+    env["_st_base_keys"] = frozenset(env.keys()) | {"_st_base_keys", "_st_loop_tick", "_last_plot", "result"}
     return env
 
 
@@ -613,6 +706,15 @@ class LLMSandbox:
         clean_code = attempt_syntax_repair(clean_code)
 
         state = self.get_session_state(session_id, custom_tools)
+        # Keep newly injected custom tool keys out of user session_vars summary
+        if custom_tools and isinstance(state.get("_st_base_keys"), frozenset):
+            state["_st_base_keys"] = state["_st_base_keys"] | frozenset(custom_tools.keys())
+        # Enforce safe int->str conversion bound against 10**10**7 DoS
+        if hasattr(sys, "set_int_max_str_digits"):
+            try:
+                sys.set_int_max_str_digits(4300)
+            except Exception:
+                pass
         # Clear previous run's result and plot variables so each turn evaluates fresh
         state["result"] = None
         state["_last_plot"] = None
@@ -699,35 +801,44 @@ class LLMSandbox:
                     return json.dumps(v, ensure_ascii=False)
                 if isinstance(v, (dict, list)):
                     try:
-                        return json.dumps(v, indent=2, ensure_ascii=False)
+                        return _cap_py_output(json.dumps(v, indent=2, ensure_ascii=False))
                     except Exception:
-                        return str(v)
-                return str(v)
+                        return _cap_py_output(str(v))
+                return _cap_py_output(str(v))
 
-            if stdout_val and ret is not None:
+            is_plot_stdout = stdout_val.startswith('{"type": "application/vnd.plotly.v1+json"')
+            capped_stdout = stdout_val if is_plot_stdout else _cap_py_output(stdout_val)
+
+            if capped_stdout and ret is not None:
                 formatted_ret = _format_val(ret)
                 # Avoid duplicating output if stdout already contains the JSON plot payload
                 if isinstance(ret, dict) and ret.get("type") == "application/vnd.plotly.v1+json" and (
-                    formatted_ret in stdout_val or stdout_val.startswith('{"type": "application/vnd.plotly.v1+json"')
+                    formatted_ret in capped_stdout or is_plot_stdout
                 ):
-                    output_text = stdout_val
+                    output_text = capped_stdout
                 else:
-                    output_text = f"{stdout_val}\n\nResult: {formatted_ret}"
-            elif stdout_val:
-                output_text = stdout_val
+                    output_text = f"{capped_stdout}\n\nResult: {formatted_ret}"
+            elif capped_stdout:
+                output_text = capped_stdout
             elif ret is not None:
                 output_text = _format_val(ret)
             elif stderr_val:
-                output_text = stderr_val
+                output_text = _cap_py_output(stderr_val)
             else:
                 output_text = "(completed with no output)"
 
-            return {
+            base_keys = set(state.get("_st_base_keys") or ())
+            sess_vars = _summarize_session_vars(state, base_keys)
+
+            out_dict: dict[str, Any] = {
                 "ok": True,
                 "output": output_text,
                 "result": ret,
                 "error": None,
             }
+            if sess_vars:
+                out_dict["session_vars"] = sess_vars
+            return out_dict
         except SystemExit as exc:
             stdout_val = user_stdout.getvalue().strip()
             if exc.code == 0 or exc.code is None:

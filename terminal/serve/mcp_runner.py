@@ -91,12 +91,16 @@ def get_sandboxed_env() -> dict[str, str]:
 
 
 def _apply_rlimits():
-    """Applies POSIX resource limits (CPU time, memory) to prevent runaway execution and memory bombs."""
+    """Applies POSIX resource limits (CPU time, virtual memory, file size) to prevent runaway execution."""
     try:
         import resource
-        resource.setrlimit(resource.RLIMIT_CPU, (35, 40))
-        mem_limit = 2 * 1024 * 1024 * 1024  # 2 GiB virtual address space
-        resource.setrlimit(resource.RLIMIT_AS, (mem_limit, mem_limit))
+        resource.setrlimit(resource.RLIMIT_CPU, (55, 60))
+        # Virtual address space != RSS on Linux; 6 GiB avoids spurious OpenBLAS/NumPy/Z3 mmap crashes
+        # while still blocking memory-bomb allocations (override with STRATA_SANDBOX_MAX_AS_MIB).
+        as_mib = int(os.environ.get("STRATA_SANDBOX_MAX_AS_MIB") or "6144")
+        if as_mib > 0:
+            mem_limit = as_mib * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (mem_limit, mem_limit))
         max_fsize = 50 * 1024 * 1024  # 50 MiB max file write
         resource.setrlimit(resource.RLIMIT_FSIZE, (max_fsize, max_fsize))
     except Exception:
@@ -142,7 +146,7 @@ def _is_bwrap_supported() -> bool:
     return _BWRAP_SUPPORTED
 
 
-def _wrap_with_bwrap_if_available(cmd: list[str], scratch_dir: str) -> list[str]:
+def _wrap_with_bwrap_if_available(cmd: list[str], scratch_dir: str, extra_ro_binds: list[str] | None = None) -> list[str]:
     """Wraps runner execution with Bubblewrap container isolation if available and permitted on Linux."""
     if not _is_bwrap_supported():
         return cmd
@@ -155,12 +159,6 @@ def _wrap_with_bwrap_if_available(cmd: list[str], scratch_dir: str) -> list[str]
         "--ro-bind", "/usr", "/usr",
         "--ro-bind", "/lib", "/lib",
         "--tmpfs", "/tmp",
-        "--bind", scratch_dir, scratch_dir,
-        "--chdir", scratch_dir,
-        "--unshare-all",
-        "--unshare-net",
-        "--proc", "/proc",
-        "--dev", "/dev",
     ]
     if os.path.exists("/lib64"):
         bwrap_cmd += ["--ro-bind", "/lib64", "/lib64"]
@@ -170,7 +168,19 @@ def _wrap_with_bwrap_if_available(cmd: list[str], scratch_dir: str) -> list[str]
         bwrap_cmd += ["--ro-bind-try", "/etc/alternatives", "/etc/alternatives"]
     if sys.prefix:
         bwrap_cmd += ["--ro-bind-try", sys.prefix, sys.prefix]
+    # Mount ROOT read-only BEFORE binding scratch_dir read-write so workspace inside ROOT stays writable.
     bwrap_cmd += ["--ro-bind", str(ROOT), str(ROOT)]
+    for ro_path in (extra_ro_binds or ()):
+        if ro_path and os.path.exists(ro_path):
+            bwrap_cmd += ["--ro-bind-try", ro_path, ro_path]
+    bwrap_cmd += [
+        "--bind", scratch_dir, scratch_dir,
+        "--chdir", scratch_dir,
+        "--unshare-all",
+        "--unshare-net",
+        "--proc", "/proc",
+        "--dev", "/dev",
+    ]
     return bwrap_cmd + cmd
 
 
@@ -342,13 +352,16 @@ def _run_child():
         res_dict = sandbox.execute(code, session_id=session_id, custom_tools={"mcp": mcp_root})
         raw_res = res_dict.get("result")
         serializable_res = raw_res if isinstance(raw_res, (int, float, str, bool, list, dict)) else None
-        ipc_out.write(json.dumps({
+        done_msg = {
             "type": "done",
             "ok": res_dict["ok"],
             "output": res_dict["output"],
             "result": serializable_res,
-            "error": res_dict.get("error")
-        }, ensure_ascii=False).encode("utf-8") + b"\n")
+            "error": res_dict.get("error"),
+        }
+        if res_dict.get("session_vars"):
+            done_msg["session_vars"] = res_dict["session_vars"]
+        ipc_out.write(json.dumps(done_msg, ensure_ascii=False).encode("utf-8") + b"\n")
         ipc_out.flush()
 
 
@@ -474,13 +487,33 @@ def execute_in_runner(code: str, hub: McpHub, timeout_s: float, cancel: threadin
                 extra["preexec_fn"] = _apply_rlimits
 
             uv_bin = shutil.which("uv") if clean_deps else None
+            extra_ro_binds: list[str] = []
             if uv_bin:
-                cmd = [uv_bin, "run", "--python", sys.executable, "-q", "--with", ",".join(clean_deps),
-                       "python", "-m", "serve.mcp_runner"]
+                use_bwrap = _is_bwrap_supported()
+                if use_bwrap:
+                    # Pre-resolve packages on the host before entering network-isolated bwrap (--unshare-net)
+                    uv_cache = os.environ.get("UV_CACHE_DIR") or str(Path.home() / ".cache" / "uv")
+                    sandboxed_env["UV_CACHE_DIR"] = uv_cache
+                    try:
+                        subprocess.run(
+                            [uv_bin, "run", "--python", sys.executable, "-q", "--with", ",".join(clean_deps),
+                             "python", "-c", "pass"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=min(30.0, float(timeout_s)),
+                        )
+                    except Exception:
+                        pass
+                    extra_ro_binds.append(uv_cache)
+                    cmd = [uv_bin, "run", "--offline", "--python", sys.executable, "-q", "--with", ",".join(clean_deps),
+                           "python", "-m", "serve.mcp_runner"]
+                else:
+                    cmd = [uv_bin, "run", "--python", sys.executable, "-q", "--with", ",".join(clean_deps),
+                           "python", "-m", "serve.mcp_runner"]
             else:
                 cmd = [sys.executable, "-m", "serve.mcp_runner"]
 
-            cmd = _wrap_with_bwrap_if_available(cmd, scratch_dir)
+            cmd = _wrap_with_bwrap_if_available(cmd, scratch_dir, extra_ro_binds=extra_ro_binds)
 
             try:
                 proc = lifeline.popen(
@@ -549,6 +582,7 @@ def execute_in_runner(code: str, hub: McpHub, timeout_s: float, cancel: threadin
         deadline = time.monotonic() + timeout_s
         done = False
         output = None
+        captured_images: list[dict] = []
 
         try:
             while time.monotonic() < deadline and not done:
@@ -576,6 +610,8 @@ def execute_in_runner(code: str, hub: McpHub, timeout_s: float, cancel: threadin
                     tool_args = msg.get("arguments") or {}
                     try:
                         r = hub.call(tool_name, tool_args, cancel)
+                        if isinstance(r, dict) and isinstance(r.get("images"), list) and r["images"]:
+                            captured_images.extend(r["images"])
                         ans = {"ok": r.get("ok", False), "text": r.get("text", "")}
                     except McpCancelled:
                         with _RUNNER_LOCK:
@@ -616,7 +652,12 @@ def execute_in_runner(code: str, hub: McpHub, timeout_s: float, cancel: threadin
         return {"ok": False, "text": f"error: Code Mode Python runner exited unexpectedly (code {code})", "ms": ms}
 
     if output.get("ok"):
-        return {"ok": True, "text": output.get("output", ""), "ms": ms, "result": output.get("result")}
+        res_out: dict = {"ok": True, "text": output.get("output", ""), "ms": ms, "result": output.get("result")}
+        if captured_images:
+            res_out["images"] = captured_images
+        if output.get("session_vars"):
+            res_out["session_vars"] = output["session_vars"]
+        return res_out
     else:
         err = output.get("error", "unknown error")
         return {"ok": False, "text": f"error: {err}", "ms": ms}
