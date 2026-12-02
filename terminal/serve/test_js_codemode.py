@@ -16,13 +16,39 @@ from serve.mcp import McpHub
 
 
 class MockMcpHub:
-    """Mock McpHub providing a simple test tool."""
+    """Mock McpHub providing simple test tools, schemas, cancel tracking, and image results."""
     def __init__(self):
         self.settings = {"codemode": True, "codemode_lang": "javascript", "timeout_s": 5.0, "max_result_chars": 20000}
         self.call_log = []
+        self.cancel_seen = []
+
+    def template_tools(self) -> list[dict]:
+        return [
+            {
+                "name": "math__add",
+                "description": "Add two numbers a and b",
+                "parameters": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}},
+            },
+            {
+                "name": "string__greet",
+                "description": "Greet a person by name",
+                "parameters": {"type": "object", "properties": {"name": {"type": "string"}}},
+            },
+            {
+                "name": "json__payload",
+                "description": "Return a JSON object payload",
+                "parameters": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "vision__snap",
+                "description": "Capture a test image",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        ]
 
     def call(self, name: str, arguments: dict, cancel=None) -> dict:
         self.call_log.append((name, arguments))
+        self.cancel_seen.append(cancel)
         if name == "math__add":
             a = arguments.get("a", 0)
             b = arguments.get("b", 0)
@@ -30,6 +56,10 @@ class MockMcpHub:
         elif name == "string__greet":
             name_val = arguments.get("name", "world")
             return {"ok": True, "text": f"Hello, {name_val}!"}
+        elif name == "json__payload":
+            return {"ok": True, "text": '{"items": [1, 2, 3], "active": true}'}
+        elif name == "vision__snap":
+            return {"ok": True, "text": "snapshot captured", "images": [{"url": "/media/test.png", "mime": "image/png"}]}
         return {"ok": False, "text": f"Unknown tool: {name}"}
 
 
@@ -121,6 +151,115 @@ class TestQuickJSCodeMode(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("SyntaxError", res["text"])
 
+    def test_do_while_and_nested_paren_timeout(self):
+        """Native QuickJS time limit must terminate do-while and nested-paren infinite loops."""
+        res1 = execute_js_in_sandbox("do {} while (true);", self.hub, timeout_s=0.08, session_id="test_do_timeout")
+        self.assertFalse(res1["ok"])
+        self.assertIn("timed out", res1["text"])
+
+        res2 = execute_js_in_sandbox("let x = 0; while ((x = 1) === 1) {}", self.hub, timeout_s=0.08, session_id="test_nested_timeout")
+        self.assertFalse(res2["ok"])
+        self.assertIn("timed out", res2["text"])
+
+        # Context must remain usable after timeout reset
+        res3 = execute_js_in_sandbox("21 * 2", self.hub, timeout_s=1.0, session_id="test_do_timeout")
+        self.assertTrue(res3["ok"], res3.get("text"))
+        self.assertEqual(res3["result"], 42)
+
+    def test_cancel_forwarded_to_mcp_hub(self):
+        """Cancellation event must be forwarded to hub.call() and respected mid-script."""
+        import threading
+        ev = threading.Event()
+        res = execute_js_in_sandbox("mcp.math.add({a: 2, b: 3}).data", self.hub, cancel=ev, session_id="test_cancel_fwd")
+        self.assertTrue(res["ok"], res.get("text"))
+        self.assertEqual(res["result"], 5)
+        self.assertIs(self.hub.cancel_seen[-1], ev)
+
+        ev.set()
+        res_stopped = execute_js_in_sandbox("1 + 1", self.hub, cancel=ev, session_id="test_cancel_fwd")
+        self.assertFalse(res_stopped["ok"])
+        self.assertIn("stopped", res_stopped["text"])
+
+    def test_concurrent_same_session_thread_safety(self):
+        """Concurrent calls on the same QuickJS session_id must serialize cleanly without racing."""
+        import threading
+        errors = []
+        results = []
+
+        def worker(i: int):
+            try:
+                r = execute_js_in_sandbox(f"const v = {i}; v * 10;", self.hub, session_id="concurrent_js")
+                if not r["ok"] or r["result"] != i * 10:
+                    errors.append((i, r))
+                else:
+                    results.append(r["result"])
+            except Exception as exc:
+                errors.append((i, exc))
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(results), [0, 10, 20, 30, 40, 50])
+
+    def test_console_log_formats_objects_and_arrays(self):
+        """console.log must serialize objects and arrays instead of printing [object Object]."""
+        res = execute_js_in_sandbox("console.log({a: 1, b: 'ok'}, [10, 20]);", self.hub, session_id="test_console_obj")
+        self.assertTrue(res["ok"], res.get("text"))
+        self.assertNotIn("[object Object]", res["text"])
+        self.assertIn('{"a":1,"b":"ok"}', res["text"])
+        self.assertIn("[10,20]", res["text"])
+
+    def test_const_let_redeclaration_across_turns(self):
+        """Top-level const/let redeclarations across turns must persist cleanly without SyntaxError."""
+        sess = "test_redecl_js"
+        r1 = execute_js_in_sandbox("const x = 10; let y = 20; x + y", self.hub, session_id=sess)
+        self.assertTrue(r1["ok"], r1.get("text"))
+        self.assertEqual(r1["result"], 30)
+
+        r2 = execute_js_in_sandbox("const x = x + 5; let y = y * 2; x + y", self.hub, session_id=sess)
+        self.assertTrue(r2["ok"], r2.get("text"))
+        self.assertEqual(r2["result"], 55)
+        self.assertIn("x:number", r2.get("session_vars", []))
+        self.assertIn("y:number", r2.get("session_vars", []))
+
+    def test_mcp_parity_data_errors_search_positional_and_images(self):
+        """JS mcp proxy supports positional args, .data JSON auto-parsing, error throwing, search/list, and image passthrough."""
+        code = """
+        const pos = mcp.math.add(18, 24);
+        const payload = mcp.json.payload();
+        const found = mcp.search("add").map(t => t.name);
+        const allCount = mcp.list_tools().length;
+        let caughtErr = "";
+        try {
+            mcp.missing.tool({});
+        } catch (e) {
+            caughtErr = e.message;
+        }
+        mcp.vision.snap({});
+        ({ posData: pos.data, itemsLen: payload.data.items.length, active: payload.data.active, found, allCount, caughtErr })
+        """
+        res = execute_js_in_sandbox(code, self.hub, session_id="test_mcp_parity")
+        self.assertTrue(res["ok"], res.get("text"))
+        r = res["result"]
+        self.assertEqual(r["posData"], 42)
+        self.assertEqual(r["itemsLen"], 3)
+        self.assertTrue(r["active"])
+        self.assertIn("math__add", r["found"])
+        self.assertEqual(r["allCount"], 4)
+        self.assertIn("Unknown tool", r["caughtErr"])
+        self.assertEqual(len(res.get("images", [])), 1)
+        self.assertEqual(res["images"][0]["url"], "/media/test.png")
+
+    def test_js_output_bounding(self):
+        """Large non-plot JS outputs must be head+tail bounded inside the sandbox."""
+        res = execute_js_in_sandbox("'A'.repeat(40000)", self.hub, session_id="test_js_cap")
+        self.assertTrue(res["ok"])
+        self.assertIn("chars omitted in sandbox preview", res["text"])
+        self.assertLess(len(res["text"]), 20000)
+
 
 class TestLanguageSelection(unittest.TestCase):
     def setUp(self):
@@ -170,6 +309,31 @@ class TestLanguageSelection(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertIn("T", res["text"])
         self.assertIn("Z", res["text"])
+
+    def test_codemode_lang_both_offers_js_and_python_without_steering(self):
+        """codemode_lang='both' offers both run_javascript and run_python and skips fallback scolding."""
+        from serve.server import steer_codemode_history
+        tools = self.hub.codemode_tools(lang="both")
+        self.assertEqual([t["name"] for t in tools], ["run_javascript", "run_python"])
+
+        messages = [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "42"},
+        ]
+        steered = steer_codemode_history(messages, req_lang="both")
+        self.assertEqual(steered[1]["content"], "42")
+
+        # Opt-in codemode_show_vars appends compact session var footer to model text
+        self.hub.settings["codemode_show_vars"] = True
+        try:
+            r = self.hub.call("run_javascript", {"code": "const total = 99; total", "session_id": "show_vars_test"})
+            self.assertTrue(r["ok"])
+            self.assertIn("[session vars:", r["text"])
+            self.assertIn("total:number", r["text"])
+        finally:
+            self.hub.settings["codemode_show_vars"] = False
 
 
 class TestCodeModeFallbackIsolation(unittest.TestCase):

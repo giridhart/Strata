@@ -45,7 +45,7 @@ PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the se
 # image_results: None = not set in the config, which means on when the loaded model has a picture reader (#2343, the owner's rule
 # that every picture-capable model reads pictures by default); true / false in the config decide it (resolve_image_results)
 DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_error_chars": 1200, "max_rounds": 8, "start_timeout_s": 120.0,
-            "image_results": None, "codemode": False, "codemode_lang": "javascript"}
+            "image_results": None, "codemode": False, "codemode_lang": "javascript", "codemode_show_vars": False}
 
 CODEMODE_PYTHON_NAMES = ("run_python", "python", "py")
 CODEMODE_JS_NAMES = ("run_javascript", "javascript", "js", "run_js")
@@ -723,57 +723,64 @@ class McpHub:
             sigs.append(f"  - mcp.{_clean(s.name)}.{_clean(tool)}({call_args}){desc}")
         return "\n".join(sigs) if sigs else "  (no MCP tools currently registered)"
 
-    def codemode_tools(self, exclude=(), lang: str | None = None) -> list[dict]:
-        """A single execution tool for Code Mode with compact signatures of all MCP tools."""
-        effective_lang = (lang or self.settings.get("codemode_lang") or "javascript").lower()
-        if effective_lang in ("javascript", "js"):
-            tool_name = "run_javascript"
-            if tool_name in exclude:
-                return []
-            tools_list_text = self._codemode_signatures(js=True)
-            desc = (
-                "Execute JavaScript (ES6) code in an isolated QuickJS sandbox to interact with MCP tools, perform calculations, or process data.\n\n"
-                "CRITICAL INSTRUCTIONS:\n"
-                "1. `run_javascript` is the ONLY valid function name for tool calls. You MUST call `run_javascript`.\n"
-                "2. NEVER emit `<function=mcp...>` or invoke MCP functions directly as tool names.\n"
-                "3. Variables defined in global scope persist across turns within the same conversation session.\n"
-                "4. Expressions at the end of the script auto-return their value. `console.log(...)` is also captured.\n"
-                "5. MCP tools are callable via `mcp.<server>.<tool>({ arg1: value, ... })`.\n"
-                "6. Native JavaScript builtins available:\n"
-                "   - Date and time: `new Date().toISOString()`, `new Date().toLocaleString()`, etc.\n"
-                "   - Math: `Math.sqrt()`, `Math.sin()`, `Math.PI`, `Math.round()`, etc.\n"
-                "   - Standard ES6: Object, Array, String, Number, JSON, RegExp, Map, Set.\n"
-                "7. To render interactive plots, pass a Plotly figure object to `render_interactive_plot(fig)`.\n\n"
-                "EXAMPLES:\n"
-                "# Date and time:\n"
-                "run_javascript(code='new Date().toLocaleString()')\n\n"
-                "# Interactive Plotting:\n"
-                "run_javascript(code='render_interactive_plot({ data: [{ x: [\"A\", \"B\", \"C\"], y: [10, 25, 15], type: \"bar\" }], layout: { title: \"Sample Bar Chart\" } })')\n\n"
-                "# Chaining MCP tools and calculating in JS:\n"
-                "run_javascript(code='const data = mcp.filesystem.read_file({ path: \"data.json\" });\\nconst parsed = JSON.parse(data.text);\\nparsed.filter(x => x.active).length;')\n\n"
-                f"MCP server tools callable via `mcp.<server>.<tool>({{...}})`:\n{tools_list_text}"
-            )
-            return [{
-                "name": "run_javascript",
-                "description": desc,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "code": {
-                            "type": "string",
-                            "description": "Self-contained JavaScript (ES6) code to execute."
-                        }
-                    },
-                    "required": ["code"]
-                }
-            }]
+    def _js_codemode_tool(self, both_mode: bool = False) -> dict:
+        tools_list_text = self._codemode_signatures(js=True)
+        rule1 = (
+            "1. Use `run_javascript` for fast JSON processing, data wrangling, date/time, and MCP tool orchestration "
+            "(or `run_python` for SymPy/Z3/NumPy/Pandas/Plotly).\n"
+            if both_mode else
+            "1. `run_javascript` is the ONLY valid function name for tool calls. You MUST call `run_javascript`.\n"
+        )
+        desc = (
+            "Execute JavaScript (ES6) code in an isolated QuickJS sandbox to interact with MCP tools, perform calculations, or process data.\n\n"
+            "CRITICAL INSTRUCTIONS:\n"
+            f"{rule1}"
+            "2. NEVER emit `<function=mcp...>` or invoke MCP functions directly as tool names.\n"
+            "3. Top-level variables (`var`, `let`, `const`) persist across turns within the same conversation session and can be updated safely.\n"
+            "4. Expressions at the end of the script auto-return their value. `console.log(...)` formats objects/arrays automatically.\n"
+            "5. MCP tools are callable via `mcp.<server>.<tool>({ arg1: value, ... })` (or positional args). "
+            "Results include `.data` (auto-parsed JSON when applicable) and `.text`; failed MCP calls throw an `Error`. "
+            "Use `mcp.list_tools()` / `mcp.search(query)` to inspect available tools.\n"
+            "6. Native JavaScript builtins available:\n"
+            "   - Date and time: `new Date().toISOString()`, `new Date().toLocaleString()`, etc.\n"
+            "   - Math: `Math.sqrt()`, `Math.sin()`, `Math.PI`, `Math.round()`, etc.\n"
+            "   - Standard ES6: Object, Array, String, Number, JSON, RegExp, Map, Set.\n"
+            "7. To render interactive plots, pass a Plotly figure object to `render_interactive_plot(fig)`.\n\n"
+            "EXAMPLES:\n"
+            "# Date and time:\n"
+            "run_javascript(code='new Date().toLocaleString()')\n\n"
+            "# Interactive Plotting:\n"
+            "run_javascript(code='render_interactive_plot({ data: [{ x: [\"A\", \"B\", \"C\"], y: [10, 25, 15], type: \"bar\" }], layout: { title: \"Sample Bar Chart\" } })')\n\n"
+            "# Chaining MCP tools and calculating in JS:\n"
+            "run_javascript(code='const res = mcp.filesystem.read_file({ path: \"data.json\" });\\nres.data.filter(x => x.active).length;')\n\n"
+            f"MCP server tools callable via `mcp.<server>.<tool>({{...}})`:\n{tools_list_text}"
+        )
+        return {
+            "name": "run_javascript",
+            "description": desc,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Self-contained JavaScript (ES6) code to execute."
+                    }
+                },
+                "required": ["code"]
+            }
+        }
 
-        if "run_python" in exclude:
-            return []
+    def _py_codemode_tool(self, both_mode: bool = False) -> dict:
         tools_list_text = self._codemode_signatures(js=False)
+        rule1 = (
+            "1. Use `run_python` for symbolic math (SymPy), constraint solving (Z3), scientific computing (NumPy/Pandas), "
+            "or Plotly charts (or `run_javascript` for lightweight JSON/MCP orchestration).\n"
+            if both_mode else
+            "1. Call `run_python` directly (never emit MCP tool names as top-level tool calls).\n"
+        )
         desc = (
             "Execute Python code to interact with MCP tools, run calculations, or process data.\n\n"
-            "1. Call `run_python` directly (never emit MCP tool names as top-level tool calls).\n"
+            f"{rule1}"
             "2. Variables and symbols persist across turns within the same session.\n"
             "3. Final expressions auto-return (REPL style); `print(...)` and `result = ...` also work.\n"
             "4. Pre-imported in the sandbox:\n"
@@ -789,7 +796,7 @@ class McpHub:
             "run_python(code='x = sp.Symbol(\"x\")\\nsp.diff(sp.sin(x) * sp.exp(x), x)')\n\n"
             f"MCP server tools callable via `mcp.<server>.<tool>(...)`:\n{tools_list_text}"
         )
-        return [{
+        return {
             "name": "run_python",
             "description": desc,
             "parameters": {
@@ -807,7 +814,22 @@ class McpHub:
                 },
                 "required": ["code"]
             }
-        }]
+        }
+
+    def codemode_tools(self, exclude=(), lang: str | None = None) -> list[dict]:
+        """Code Mode execution tool(s) with compact signatures of all MCP tools.
+        Supports `lang` = `'javascript'` (default), `'python'`, or `'both'` (hybrid JS + Python)."""
+        effective_lang = (lang or self.settings.get("codemode_lang") or "javascript").lower()
+        if effective_lang in ("both", "auto", "all", "hybrid"):
+            out = []
+            if "run_javascript" not in exclude:
+                out.append(self._js_codemode_tool(both_mode=True))
+            if "run_python" not in exclude:
+                out.append(self._py_codemode_tool(both_mode=True))
+            return out
+        if effective_lang in ("javascript", "js"):
+            return [] if "run_javascript" in exclude else [self._js_codemode_tool(both_mode=False)]
+        return [] if "run_python" in exclude else [self._py_codemode_tool(both_mode=False)]
 
     def call_codemode(self, arguments: dict | str, cancel: threading.Event | None = None,
                       timeout_s: float | None = None, lang: str | None = None) -> dict:
@@ -866,10 +888,26 @@ class McpHub:
         out = {"server": "codemode", "tool": tool_name, "ok": ok, "text": text, "chars": full,
                "truncated": truncated, "ms": r["ms"]}
         res = r.get("result")
+        has_plot = False
         if isinstance(res, dict) and res.get("type") == "application/vnd.plotly.v1+json":
             out["plot"] = res
+            has_plot = True
         elif isinstance(r.get("plot"), dict):
             out["plot"] = r["plot"]
+            has_plot = True
+        if r.get("session_vars"):
+            out["session_vars"] = r["session_vars"]
+            if ok and not has_plot and self.settings.get("codemode_show_vars", False):
+                vars_line = ", ".join(r["session_vars"])
+                out["text"] = f"{out['text']}\n[session vars: {vars_line}]"
+        if ok and r.get("images"):
+            out["images"] = r["images"]
+            if self.media_dir is not None:
+                out["model_content"] = [{"type": "text", "text": out["text"]}] + [
+                    {"type": "image", "source": str(Path(self.media_dir) / im["url"].split("/")[-1])}
+                    for im in r["images"]
+                    if isinstance(im, dict) and im.get("url")
+                ]
         return out
 
     def call(self, name: str, arguments: dict, cancel: threading.Event | None = None,

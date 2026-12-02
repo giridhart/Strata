@@ -7000,31 +7000,36 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 def compact_superseded_tool_rounds(messages: list[dict], default_lang: str = "javascript") -> list[dict]:
     """Compacts older failed tool attempts in the live multi-round loop so failed scripts
-    and stack traces don't accumulate in context. Only the most recent round is kept in full."""
+    and stack traces don't accumulate in context. Only the most recent round is kept in full.
+    Returns a new list without mutating caller message or tool_call dicts in place."""
     asst_indices = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
     if len(asst_indices) <= 1:
-        return messages
+        return list(messages)
 
+    out = list(messages)
     for idx in asst_indices[:-1]:
-        asst = messages[idx]
+        asst = out[idx]
         calls = asst.get("tool_calls") or []
         j = idx + 1
-        tool_results = []
-        while j < len(messages) and messages[j].get("role") == "tool":
-            tool_results.append(messages[j])
+        tool_indices = []
+        while j < len(out) and out[j].get("role") == "tool":
+            tool_indices.append(j)
             j += 1
 
         all_failed = all(
-            (isinstance(tr.get("content"), str) and tr.get("content", "").startswith("error:")) or
-            (isinstance(tr.get("content"), list) and any(
-                isinstance(p, dict) and str(p.get("text", "")).startswith("error:") for p in tr["content"]
+            (isinstance(out[ti].get("content"), str) and out[ti].get("content", "").startswith("error:")) or
+            (isinstance(out[ti].get("content"), list) and any(
+                isinstance(p, dict) and str(p.get("text", "")).startswith("error:") for p in out[ti]["content"]
             ))
-            for tr in tool_results
-        ) if tool_results else False
+            for ti in tool_indices
+        ) if tool_indices else False
 
         if all_failed:
+            new_calls = []
+            calls_changed = False
             for c in calls:
-                fn = c.get("function") or {}
+                c_copy = dict(c)
+                fn = dict(c.get("function") or {})
                 fn_name = fn.get("name") or c.get("name") or ""
                 args = fn.get("arguments")
                 is_python = (fn_name in CODEMODE_PYTHON_NAMES or
@@ -7034,7 +7039,11 @@ def compact_superseded_tool_rounds(messages: list[dict], default_lang: str = "ja
                         "// [Superseded failed attempt omitted to conserve context]")
                 if isinstance(args, dict) and "code" in args:
                     if len(str(args.get("code", ""))) > 100:
-                        args["code"] = stub
+                        args_copy = dict(args)
+                        args_copy["code"] = stub
+                        fn["arguments"] = args_copy
+                        c_copy["function"] = fn
+                        calls_changed = True
                 elif isinstance(args, str) and '"code"' in args:
                     try:
                         parsed = json.loads(args)
@@ -7043,15 +7052,25 @@ def compact_superseded_tool_rounds(messages: list[dict], default_lang: str = "ja
                                 stub = "# [Superseded failed attempt omitted to conserve context]"
                             parsed["code"] = stub
                             fn["arguments"] = json.dumps(parsed)
+                            c_copy["function"] = fn
+                            calls_changed = True
                     except Exception:
                         pass
-            for tr in tool_results:
+                new_calls.append(c_copy)
+            if calls_changed:
+                new_asst = dict(asst)
+                new_asst["tool_calls"] = new_calls
+                out[idx] = new_asst
+            for ti in tool_indices:
+                tr = out[ti]
                 txt = tr.get("content", "")
                 if isinstance(txt, str) and len(txt) > 160:
                     first_line = txt.splitlines()[0]
-                    tr["content"] = f"{first_line} [... full traceback omitted for superseded round]"
+                    new_tr = dict(tr)
+                    new_tr["content"] = f"{first_line} [... full traceback omitted for superseded round]"
+                    out[ti] = new_tr
 
-    return messages
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
@@ -7075,10 +7094,16 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     finalizing = False
     messages = list(messages)
     run_tools = parser_tools if parser_tools is not None else tools
-    req_lang = (sampling.get("codemode_lang") or sampling.get("codemode_language") or
-                sampling.get("strata_codemode_lang") or hub.settings.get("codemode_lang", "javascript")
-                if isinstance(sampling, dict) else "javascript")
-    req_lang = "javascript" if str(req_lang).lower() in ("javascript", "js") else "python"
+    req_lang_raw = (sampling.get("codemode_lang") or sampling.get("codemode_language") or
+                    sampling.get("strata_codemode_lang") or hub.settings.get("codemode_lang", "javascript")
+                    if isinstance(sampling, dict) else "javascript")
+    req_lang_low = str(req_lang_raw).lower()
+    if req_lang_low in ("both", "auto", "all", "hybrid"):
+        req_lang = "both"
+    elif req_lang_low in ("javascript", "js"):
+        req_lang = "javascript"
+    else:
+        req_lang = "python"
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
         started_mcp_ids = set()
@@ -9563,7 +9588,10 @@ def steer_codemode_history(messages: list[dict], req_lang: str) -> list[dict]:
     globally. Injects a steering note into the tool response if one is not already present."""
     if not messages or not isinstance(messages, list):
         return messages
-    req_lang_norm = "javascript" if str(req_lang).lower() in ("javascript", "js") else "python"
+    low = str(req_lang).lower()
+    if low in ("both", "auto", "all", "hybrid"):
+        return messages
+    req_lang_norm = "javascript" if low in ("javascript", "js") else "python"
     target_fn = "run_javascript" if req_lang_norm == "javascript" else "run_python"
     fallback_names = CODEMODE_PYTHON_NAMES if req_lang_norm == "javascript" else CODEMODE_JS_NAMES
     fallback_lang = "Python" if req_lang_norm == "javascript" else "JavaScript"

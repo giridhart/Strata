@@ -190,6 +190,97 @@ class TestCodeModeSandboxing(unittest.TestCase):
         finally:
             runner_mod._BWRAP_SUPPORTED = old_cached
 
+    def test_layer2_runtime_import_and_dunder_bypass_blocked(self):
+        """Runtime __builtins__ hooks must block io/codecs/inspect/pickle and dynamic getattr dunder escapes."""
+        bypasses = [
+            "import io\nio.open('/etc/passwd')",
+            "import codecs",
+            "import inspect",
+            "import pickle",
+            "import multiprocessing",
+            "getattr((), '__cl' + 'ass__')",
+            "getattr(lambda: 0, '__gl' + 'obals__')",
+            "getattr(math, '__lo' + 'ader__')",
+        ]
+        for snippet in bypasses:
+            res = self.sandbox.execute(snippet)
+            self.assertFalse(res["ok"], f"Expected runtime bypass '{snippet}' to be blocked")
+            self.assertIn("PermissionError", res["output"])
+
+        # eval/exec/compile removed from __builtins__ and runtime __import__ rejects banned modules
+        res_ev = self.sandbox.execute("__builtins__['eval']('1+1')")
+        self.assertFalse(res_ev["ok"])
+        res_imp = self.sandbox.execute("__builtins__['__import__']('os')")
+        self.assertFalse(res_imp["ok"])
+        self.assertIn("PermissionError", res_imp["output"])
+
+    def test_layer3_bwrap_bind_order_workspace_writable(self):
+        """--ro-bind ROOT must precede --bind scratch_dir so a workspace inside ROOT stays writable."""
+        from unittest.mock import patch
+        import serve.mcp_runner as runner_mod
+
+        old_cached = runner_mod._BWRAP_SUPPORTED
+        try:
+            runner_mod._BWRAP_SUPPORTED = True
+            with patch("shutil.which", return_value="/usr/bin/bwrap"):
+                scratch = str(runner_mod.ROOT / "workspace")
+                wrapped = _wrap_with_bwrap_if_available(["python", "-m", "serve.mcp_runner"], scratch)
+                ro_root_idx = None
+                rw_scratch_idx = None
+                for i in range(len(wrapped) - 2):
+                    if wrapped[i] == "--ro-bind" and wrapped[i + 1] == str(runner_mod.ROOT):
+                        ro_root_idx = i
+                    if wrapped[i] == "--bind" and wrapped[i + 1] == scratch:
+                        rw_scratch_idx = i
+                self.assertIsNotNone(ro_root_idx)
+                self.assertIsNotNone(rw_scratch_idx)
+                self.assertLess(ro_root_idx, rw_scratch_idx)
+        finally:
+            runner_mod._BWRAP_SUPPORTED = old_cached
+
+    def test_python_output_bounding_and_session_vars(self):
+        """Huge Python outputs must be bounded and session_vars must report persisted user variables."""
+        res = self.sandbox.execute("big = 'X' * 40000\nnums = [1, 2, 3]\nbig", session_id="py_cap_sess")
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertIn("chars omitted in sandbox preview", res["output"])
+        self.assertLess(len(res["output"]), 20000)
+        self.assertIn("big:str", res.get("session_vars", []))
+        self.assertIn("nums:list[3]", res.get("session_vars", []))
+
+    def test_compact_superseded_tool_rounds_non_mutating(self):
+        """compact_superseded_tool_rounds must not mutate caller message/tool_call dicts in place."""
+        from serve.server import compact_superseded_tool_rounds
+        long_code = "x = 1\n" * 40
+        long_err = "error: Boom\n" + ("traceback line\n" * 30)
+        orig_args = {"code": long_code}
+        orig_msgs = [
+            {"role": "assistant", "tool_calls": [{"function": {"name": "run_python", "arguments": orig_args}}]},
+            {"role": "tool", "content": long_err},
+            {"role": "assistant", "tool_calls": [{"function": {"name": "run_python", "arguments": {"code": "1+1"}}}]},
+            {"role": "tool", "content": "2"},
+        ]
+        compacted = compact_superseded_tool_rounds(orig_msgs, default_lang="python")
+        self.assertIn("Superseded failed attempt", compacted[0]["tool_calls"][0]["function"]["arguments"]["code"])
+        self.assertIn("full traceback omitted", compacted[1]["content"])
+        self.assertEqual(orig_args["code"], long_code)
+        self.assertEqual(orig_msgs[1]["content"], long_err)
+
+    def test_python_runner_image_passthrough(self):
+        """Images returned by MCP tools invoked inside Python Code Mode must pass through in result['images']."""
+        class ImageMockHub:
+            def template_tools(self):
+                return [{"name": "vis__snap", "description": "snap", "parameters": {"type": "object", "properties": {}}}]
+            def call(self, name, arguments, cancel=None):
+                return {"ok": True, "text": "captured", "images": [{"url": "/media/py_snap.png", "mime": "image/png"}]}
+
+        try:
+            r = execute_in_runner("mcp.vis.snap()", ImageMockHub(), timeout_s=10.0, session_id="py_img_test")
+            self.assertTrue(r["ok"], r.get("text"))
+            self.assertEqual(len(r.get("images", [])), 1)
+            self.assertEqual(r["images"][0]["url"], "/media/py_snap.png")
+        finally:
+            close_all_runners()
+
 
 if __name__ == "__main__":
     unittest.main()
