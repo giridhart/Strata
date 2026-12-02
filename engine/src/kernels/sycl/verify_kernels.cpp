@@ -550,7 +550,7 @@ bool in_mirror_table(const int32_t* res_layer) {
     return g_mirror_entries <= 0 || res_layer - g_mirror_res < g_mirror_entries;
 }
 
-template <int NT>
+template <int NT, bool AllowPartial = false>
 void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
                           const int32_t* __restrict__ res, int n_expert,
                           const uint8_t* cache_base,
@@ -584,21 +584,25 @@ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
         if (usage != nullptr && eid >= 0 && eid < n_expert)
             sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
                              sycl::access::address_space::global_space>(usage[eid]).fetch_add(1);
-        if (slot < 0 && maddr == 0)
-            sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
-                             sycl::access::address_space::local_space>(s_bad).fetch_or(1);
+        if constexpr (!AllowPartial) {
+            if (slot < 0 && maddr == 0)
+                sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>(s_bad).fetch_or(1);
+        }
     }
     item.barrier(sycl::access::fence_space::local_space);
-    if (s_bad) {
-        if (tid == 0 && skip != nullptr) *skip = 0;
-        if (tid == 0 && skip == nullptr) {
-            pl[0] = 0; pl[1] = 0; pl[2] = 0; pl[3] = 0;
-            if (plan_err != nullptr) {
-                *plan_err = 1;
-                sycl::atomic_fence(sycl::memory_order::seq_cst, sycl::memory_scope::system);
+    if constexpr (!AllowPartial) {
+        if (s_bad) {
+            if (tid == 0 && skip != nullptr) *skip = 0;
+            if (tid == 0 && skip == nullptr) {
+                pl[0] = 0; pl[1] = 0; pl[2] = 0; pl[3] = 0;
+                if (plan_err != nullptr) {
+                    *plan_err = 1;
+                    sycl::atomic_fence(sycl::memory_order::seq_cst, sycl::memory_scope::system);
+                }
             }
+            return;
         }
-        return;
     }
 
     int first_j = tid;
@@ -730,7 +734,7 @@ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
             msrc[mj] = (rslot >= 0 && !rnew) ? 0ull : maddr;
         }
     }
-    if (tid < n) {
+    if (tid < n && (!AllowPartial || slot >= 0 || maddr != 0)) {
         const int fj_warp = first_j >> 5;
         int fj_tot = in_m ? s_exclm[first_j] + off_m : s_excl[first_j] + off_v;
 #pragma unroll
@@ -742,19 +746,16 @@ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
         tok[out_idx] = tid / k;
     }
     if (tid == 0) {
-        int groups;
-        if constexpr (NW == 4) groups = (s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3] + mtot) & 0xffff;
-        else {
-            groups = mtot;
+        int tot_pack = mtot;
 #pragma unroll
-            for (int w = 0; w < NW; ++w) groups += s_wsum[w];
-            groups &= 0xffff;
-        }
-        start[groups] = n;
+        for (int w = 0; w < NW; ++w) tot_pack += s_wsum[w];
+        const int groups = tot_pack & 0xffff;
+        const int entries = AllowPartial ? (tot_pack >> 16) : n;
+        start[groups] = entries;
         const int gm = stage != nullptr ? (mtot & 0xffff) : 0;
-        start2[gm] = n;
+        start2[gm] = entries;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = entries;
         counts[2] = gm;
         counts[3] = stage != nullptr ? (vtot & 0xffff) : groups;
         if (skip != nullptr) {
@@ -1250,7 +1251,8 @@ bool mirror_stats_read(uint32_t* out, int n_layers, bool reset) {
 
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err) {
+                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err,
+                   bool allow_partial) {
     const unsigned long long* mir = nullptr;   // SYCL port: the layer's slice of the host-mirror table, if any
     int32_t* use = nullptr;                    // the layer's slice of the device routing counts, if on
     if (g_mirror_table != nullptr && in_mirror_table(res_layer)) mir = g_mirror_table + (res_layer - g_mirror_res);
@@ -1274,29 +1276,29 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     uint32_t* mst = g_mstat != nullptr && mir != nullptr ? g_mstat + (size_t)(kb / n_expert) * 8 : nullptr;
 
     sycl::queue* q = stream ? static_cast<sycl::queue*>(stream) : &default_queue();
+    auto launch = [&](auto nt_tag, auto partial_tag) {
+        constexpr int NT = decltype(nt_tag)::value;
+        constexpr bool AP = decltype(partial_tag)::value;
+        q->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(NT), sycl::range<1>(NT)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+                resident_plan_kernel<NT, AP>(
+                    ids, n_entries, k, res_layer, n_expert,
+                    cache_base, slot_off, blob, plan, capx, skip,
+                    ring, mir, plan_err, use, mfirst, stg, sstr, ssrc, rng, rof, rofg, rtg, rrf, rhd, rn, kb, mst, item);
+            });
+    };
     if (n_entries > kResidentPlanNarrow) {
         if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax) {
-            q->parallel_for(
-                sycl::nd_range<1>(sycl::range<1>(kResidentPlanMax), sycl::range<1>(kResidentPlanMax)),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
-                    resident_plan_kernel<kResidentPlanMax>(
-                        ids, n_entries, k, res_layer, n_expert,
-                        cache_base, slot_off, blob, plan, capx, skip,
-                        ring, mir, plan_err, use, mfirst, stg, sstr, ssrc, rng, rof, rofg, rtg, rrf, rhd, rn, kb, mst, item);
-                });
+            if (allow_partial) launch(std::integral_constant<int, kResidentPlanMax>{}, std::true_type{});
+            else launch(std::integral_constant<int, kResidentPlanMax>{}, std::false_type{});
         } else {
             std::fprintf(stderr, "resident_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
             std::exit(1);
         }
     } else {
-        q->parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(kResidentPlanNarrow), sycl::range<1>(kResidentPlanNarrow)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
-                resident_plan_kernel<kResidentPlanNarrow>(
-                    ids, n_entries, k, res_layer, n_expert,
-                    cache_base, slot_off, blob, plan, capx, skip,
-                    ring, mir, plan_err, use, mfirst, stg, sstr, ssrc, rng, rof, rofg, rtg, rrf, rhd, rn, kb, mst, item);
-            });
+        if (allow_partial) launch(std::integral_constant<int, kResidentPlanNarrow>{}, std::true_type{});
+        else launch(std::integral_constant<int, kResidentPlanNarrow>{}, std::false_type{});
     }
 }
 

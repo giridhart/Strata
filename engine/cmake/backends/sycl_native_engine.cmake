@@ -1748,7 +1748,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_ENABLE_SYCL)
     add_test(NAME sycl_spec_tree COMMAND sycl_spec_tree)
   endif()
 
-  if(STRATA_ENABLE_SYCL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl/draft_head_test.cpp")
+  if(STRATA_ENABLE_SYCL AND TARGET ggml-cpu AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl/draft_head_test.cpp")
     add_executable(sycl_draft_head tests/sycl/draft_head_test.cpp)
     target_include_directories(sycl_draft_head PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(sycl_draft_head PRIVATE strata_core strata_engine strata_kernels strata_kernels_cpu ggml-cpu ggml-base ${_strata_gpu_runtime_target})
@@ -1967,7 +1967,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_ENABLE_SYCL)
     add_test(NAME prefill_mmq_tab_parity COMMAND prefill_mmq_tab_parity)
   endif()
 
-  if(STRATA_ENABLE_SYCL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl/iq_mmq_parity.cpp")
+  if(STRATA_ENABLE_SYCL AND TARGET ggml-base AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl/iq_mmq_parity.cpp")
     add_executable(sycl_iq_mmq_parity tests/sycl/iq_mmq_parity.cpp)
     target_include_directories(sycl_iq_mmq_parity PRIVATE
       ${_strata_gpu_include_directories}

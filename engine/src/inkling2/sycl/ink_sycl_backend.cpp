@@ -3,6 +3,7 @@
 // MIT License - Copyright (c) 2026 Strata contributors
 #include "../ink_backend.h"
 #include "../ink_vision.h"
+#include "strata/core/ink_kv_rule.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -86,8 +87,22 @@ public:
         ink_sycl::apply_gpu_index(opts.gpu_index, opts.gpus);
         const auto& acfg = ink_sycl::arc_cfg();
         kv_dtype_ = opts.kv_dtype;
-        if (acfg.fast && acfg.use_fp8_kv_auto && opts.kv_dtype_auto) {
-            kv_dtype_ = KvDtype::FP8_E4M3;
+        {
+            // `--kv auto` (strata/core/ink_kv_rule.hpp, the one rule). SYCL has FP8 K/V pages (use_fp8_kv). The default stays what it was: FP16, FP8 from 16 slots, and FP8 in the Intel Arc fast set
+            // (this was the 16-slot FP8 that ink_main used to set for every backend). Whether FP8 should be the default here is the A750 measurement in phaseA-tests/rel0224/ink-kv/RESULTS.md.
+            std::string kv_why = "--kv given";
+            if (opts.kv_dtype_auto) {
+                strata::core::InkKvAutoIn ai;
+                ai.parallel = opts.parallel;
+                ai.fp8_by_default = acfg.fast && acfg.use_fp8_kv_auto;
+                ai.fp8_from_slots = strata::core::kKvManySlots;
+                ai.fp16_why = "Intel default: FP16 (FP8 from 16 slots; --kv fp8 asks for it)";
+                const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(ai);
+                kv_dtype_ = ao.kind == strata::core::InkKvKind::FP8 ? KvDtype::FP8_E4M3 : KvDtype::FP16;
+                kv_why = ai.fp8_by_default ? std::string("the Intel Arc fast set stores FP8 K/V") : ao.why;
+            }
+            std::fprintf(stderr, "%s\n", strata::core::ink_kv_choice_line("sycl", kv_dtype_ == KvDtype::FP8_E4M3 ? strata::core::InkKvKind::FP8 : strata::core::InkKvKind::FP16,
+                                                                          !opts.kv_dtype_auto, kv_why).c_str());
         }
         const bool want_fp8_kv = (kv_dtype_ == KvDtype::FP8_E4M3);
         const int par = std::max(1, std::min(64, opts.parallel));
@@ -167,12 +182,16 @@ public:
             if (!runner_.vis.load(opts.vision_path, err)) return false;
         }
         slot_used_.assign((size_t)par, 0);
+        const size_t ckpt_cap = (size_t)std::min(par, kMaxCkptSlots);
+        prompt_ckpts_.assign(ckpt_cap, PromptCkpt{});
+        shared_ckpts_.assign(ckpt_cap, PromptCkpt{});
         return true;
     }
 
     bool alloc_slot(int slot, int /*max_ctx*/, KvDtype /*kv_dtype*/, std::string& err) override {
         if (slot < 0 || slot >= runner_.max_slots) { err = "sycl slot out of range"; return false; }
         if (!slot_used_[slot]) { slot_used_[slot] = 1; ++active_slots_; }
+        clear_slot_ckpts(slot);
         runner_.reset_slot(slot);
         return true;
     }
@@ -181,11 +200,215 @@ public:
         if (slot >= 0 && slot < runner_.max_slots && slot_used_[slot]) {
             slot_used_[slot] = 0;
             --active_slots_;
+            clear_slot_ckpts(slot);
             runner_.reset_slot(slot);
         }
     }
 
-    void reset_slot(int slot) override { runner_.reset_slot(slot); }
+    void reset_slot(int slot) override {
+        clear_slot_ckpts(slot);
+        runner_.reset_slot(slot);
+    }
+
+    // Prompt-end & shared-prefix conversation checkpoints (#6627 parity with CUDA/HIP/Metal/CPU):
+    // Global KV at [0..seq_len-1] is append-only and never overwritten by generation; save/restore
+    // only the ShortConv histories (~3.7 MiB), 40 SWA KV rings (<=164 MiB host RAM), and DSpark f_rnn.
+    // Bounded to at most kMaxCkptSlots slots and kMaxHostCkptBytes per slot; reset/free releases host RAM.
+    bool save_prompt_checkpoint(int slot, int seq_len) override {
+        return save_checkpoint(slot, seq_len, false);
+    }
+    bool restore_prompt_checkpoint(int slot, int seq_len) override {
+        return restore_checkpoint(slot, seq_len, false);
+    }
+    bool supports_shared_checkpoint() const override {
+        const bool has_sc = runner_.use_bf16_sc ? !runner_.sc_hist_k16.empty() : !runner_.sc_hist_k.empty();
+        return runner_.mod != nullptr && has_sc && runner_.max_slots <= kMaxCkptSlots;
+    }
+    bool save_shared_checkpoint(int slot, int seq_len) override {
+        return save_checkpoint(slot, seq_len, true);
+    }
+    bool restore_shared_checkpoint(int slot, int seq_len) override {
+        return restore_checkpoint(slot, seq_len, true);
+    }
+
+    void clear_slot_ckpts(int slot) {
+        if (slot >= 0 && slot < (int)prompt_ckpts_.size()) prompt_ckpts_[slot].clear();
+        if (slot >= 0 && slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].clear();
+    }
+
+    bool save_checkpoint(int slot, int seq_len, bool shared) {
+        auto& ckpts = shared ? shared_ckpts_ : prompt_ckpts_;
+        const bool bf16_sc = runner_.use_bf16_sc;
+        const bool fp8_kv = runner_.use_fp8_kv;
+        const bool has_sc = bf16_sc ? !runner_.sc_hist_k16.empty() : !runner_.sc_hist_k.empty();
+        if (slot < 0 || slot >= (int)ckpts.size() || seq_len <= 0 || seq_len > runner_.max_ctx ||
+            runner_.mod == nullptr || !has_sc) return false;
+        const auto& c = mod_.man.c;
+        const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
+        const size_t sc_kv_elems = 3ul * 1024;
+        const size_t sc_d_elems = 3ul * (size_t)c.hidden;
+        const size_t sc_elem_bytes = bf16_sc ? sizeof(uint16_t) : sizeof(float);
+
+        // Enforce strict per-slot host memory ceiling before allocating.
+        size_t need_bytes = (size_t)c.n_visits * (2 * sc_kv_elems + 2 * sc_d_elems) * sc_elem_bytes;
+        for (int v = 0; v < c.n_visits; ++v) {
+            if (!c.is_swa[c.phys_for_visit(v)]) continue;
+            const size_t stride = (size_t)runner_.visit_kv_stride[v];
+            const size_t t_cnt = std::min<size_t>((size_t)seq_len, stride);
+            const size_t n = t_cnt * row;
+            if (fp8_kv) {
+                const size_t n_sc = t_cnt * (size_t)c.n_kv;
+                need_bytes += 2 * n * sizeof(uint8_t) + 2 * n_sc * sizeof(uint16_t);
+            } else {
+                need_bytes += 2 * n * sizeof(uint16_t);
+            }
+        }
+        if (runner_.use_dspark && runner_.dsp_frnn_slot != nullptr) {
+            need_bytes += (size_t)c.hidden * sizeof(float);
+        }
+        if (need_bytes > kMaxHostCkptBytes) return false;
+
+        PromptCkpt& ck = ckpts[slot];
+        ck.clear();
+        ck.bf16_sc = bf16_sc;
+        ck.fp8_kv = fp8_kv;
+        if (bf16_sc) {
+            ck.sc_k16.resize((size_t)c.n_visits);
+            ck.sc_v16.resize((size_t)c.n_visits);
+            ck.sc_attn16.resize((size_t)c.n_visits);
+            ck.sc_mlp16.resize((size_t)c.n_visits);
+        } else {
+            ck.sc_k.resize((size_t)c.n_visits);
+            ck.sc_v.resize((size_t)c.n_visits);
+            ck.sc_attn.resize((size_t)c.n_visits);
+            ck.sc_mlp.resize((size_t)c.n_visits);
+        }
+        if (fp8_kv) {
+            ck.swa_k_fp8.resize((size_t)c.n_visits);
+            ck.swa_v_fp8.resize((size_t)c.n_visits);
+            ck.swa_k_sc.resize((size_t)c.n_visits);
+            ck.swa_v_sc.resize((size_t)c.n_visits);
+        } else {
+            ck.swa_k.resize((size_t)c.n_visits);
+            ck.swa_v.resize((size_t)c.n_visits);
+        }
+        for (int v = 0; v < c.n_visits; ++v) {
+            if (bf16_sc) {
+                if (!runner_.sc_hist_k16[v] || !runner_.sc_hist_v16[v] ||
+                    !runner_.sc_hist_attn16[v] || !runner_.sc_hist_mlp16[v]) {
+                    ck.clear();
+                    return false;
+                }
+                ck.sc_k16[v].resize(sc_kv_elems);
+                ck.sc_v16[v].resize(sc_kv_elems);
+                ck.sc_attn16[v].resize(sc_d_elems);
+                ck.sc_mlp16[v].resize(sc_d_elems);
+                ink_sycl::d2h(ck.sc_k16[v].data(), runner_.sc_hist_k16[v] + (size_t)slot * sc_kv_elems, sc_kv_elems * sizeof(uint16_t));
+                ink_sycl::d2h(ck.sc_v16[v].data(), runner_.sc_hist_v16[v] + (size_t)slot * sc_kv_elems, sc_kv_elems * sizeof(uint16_t));
+                ink_sycl::d2h(ck.sc_attn16[v].data(), runner_.sc_hist_attn16[v] + (size_t)slot * sc_d_elems, sc_d_elems * sizeof(uint16_t));
+                ink_sycl::d2h(ck.sc_mlp16[v].data(), runner_.sc_hist_mlp16[v] + (size_t)slot * sc_d_elems, sc_d_elems * sizeof(uint16_t));
+            } else {
+                if (!runner_.sc_hist_k[v] || !runner_.sc_hist_v[v] ||
+                    !runner_.sc_hist_attn[v] || !runner_.sc_hist_mlp[v]) {
+                    ck.clear();
+                    return false;
+                }
+                ck.sc_k[v].resize(sc_kv_elems);
+                ck.sc_v[v].resize(sc_kv_elems);
+                ck.sc_attn[v].resize(sc_d_elems);
+                ck.sc_mlp[v].resize(sc_d_elems);
+                ink_sycl::d2h(ck.sc_k[v].data(), runner_.sc_hist_k[v] + (size_t)slot * sc_kv_elems, sc_kv_elems * sizeof(float));
+                ink_sycl::d2h(ck.sc_v[v].data(), runner_.sc_hist_v[v] + (size_t)slot * sc_kv_elems, sc_kv_elems * sizeof(float));
+                ink_sycl::d2h(ck.sc_attn[v].data(), runner_.sc_hist_attn[v] + (size_t)slot * sc_d_elems, sc_d_elems * sizeof(float));
+                ink_sycl::d2h(ck.sc_mlp[v].data(), runner_.sc_hist_mlp[v] + (size_t)slot * sc_d_elems, sc_d_elems * sizeof(float));
+            }
+            if (!c.is_swa[c.phys_for_visit(v)]) continue;
+            const size_t stride = (size_t)runner_.visit_kv_stride[v];
+            const size_t t_cnt = std::min<size_t>((size_t)seq_len, stride);
+            const size_t n = t_cnt * row;
+            if (fp8_kv) {
+                if (!runner_.kv_k_fp8[v] || !runner_.kv_v_fp8[v] ||
+                    !runner_.kv_k_sc[v] || !runner_.kv_v_sc[v]) {
+                    ck.clear();
+                    return false;
+                }
+                const size_t n_sc = t_cnt * (size_t)c.n_kv;
+                ck.swa_k_fp8[v].resize(n);
+                ck.swa_v_fp8[v].resize(n);
+                ck.swa_k_sc[v].resize(n_sc);
+                ck.swa_v_sc[v].resize(n_sc);
+                ink_sycl::d2h(ck.swa_k_fp8[v].data(), runner_.kv_k_fp8[v] + (size_t)slot * stride * row, n * sizeof(uint8_t));
+                ink_sycl::d2h(ck.swa_v_fp8[v].data(), runner_.kv_v_fp8[v] + (size_t)slot * stride * row, n * sizeof(uint8_t));
+                ink_sycl::d2h(ck.swa_k_sc[v].data(), runner_.kv_k_sc[v] + (size_t)slot * stride * (size_t)c.n_kv, n_sc * sizeof(uint16_t));
+                ink_sycl::d2h(ck.swa_v_sc[v].data(), runner_.kv_v_sc[v] + (size_t)slot * stride * (size_t)c.n_kv, n_sc * sizeof(uint16_t));
+            } else {
+                if (!runner_.kv_k[v] || !runner_.kv_v[v]) {
+                    ck.clear();
+                    return false;
+                }
+                ck.swa_k[v].resize(n);
+                ck.swa_v[v].resize(n);
+                ink_sycl::d2h(ck.swa_k[v].data(), runner_.kv_k[v] + (size_t)slot * stride * row, n * sizeof(uint16_t));
+                ink_sycl::d2h(ck.swa_v[v].data(), runner_.kv_v[v] + (size_t)slot * stride * row, n * sizeof(uint16_t));
+            }
+        }
+        if (runner_.use_dspark && runner_.dsp_frnn_slot != nullptr) {
+            ck.frnn.resize((size_t)c.hidden);
+            ink_sycl::d2h(ck.frnn.data(), runner_.dsp_frnn_slot + (size_t)slot * (size_t)c.hidden, (size_t)c.hidden * sizeof(float));
+        } else {
+            ck.frnn.clear();
+        }
+        ink_sycl::wait();
+        ck.seq_len = seq_len;
+        ck.valid = true;
+        return true;
+    }
+
+    bool restore_checkpoint(int slot, int seq_len, bool shared) {
+        auto& ckpts = shared ? shared_ckpts_ : prompt_ckpts_;
+        const bool bf16_sc = runner_.use_bf16_sc;
+        const bool fp8_kv = runner_.use_fp8_kv;
+        const bool has_sc = bf16_sc ? !runner_.sc_hist_k16.empty() : !runner_.sc_hist_k.empty();
+        if (slot < 0 || slot >= (int)ckpts.size() || runner_.mod == nullptr || !has_sc) return false;
+        const PromptCkpt& ck = ckpts[slot];
+        if (!ck.valid || ck.seq_len != seq_len || ck.bf16_sc != bf16_sc || ck.fp8_kv != fp8_kv) return false;
+        const auto& c = mod_.man.c;
+        const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
+        const size_t sc_kv_elems = 3ul * 1024;
+        const size_t sc_d_elems = 3ul * (size_t)c.hidden;
+        for (int v = 0; v < c.n_visits; ++v) {
+            if (bf16_sc) {
+                ink_sycl::h2d(runner_.sc_hist_k16[v] + (size_t)slot * sc_kv_elems, ck.sc_k16[v].data(), sc_kv_elems * sizeof(uint16_t));
+                ink_sycl::h2d(runner_.sc_hist_v16[v] + (size_t)slot * sc_kv_elems, ck.sc_v16[v].data(), sc_kv_elems * sizeof(uint16_t));
+                ink_sycl::h2d(runner_.sc_hist_attn16[v] + (size_t)slot * sc_d_elems, ck.sc_attn16[v].data(), sc_d_elems * sizeof(uint16_t));
+                ink_sycl::h2d(runner_.sc_hist_mlp16[v] + (size_t)slot * sc_d_elems, ck.sc_mlp16[v].data(), sc_d_elems * sizeof(uint16_t));
+            } else {
+                ink_sycl::h2d(runner_.sc_hist_k[v] + (size_t)slot * sc_kv_elems, ck.sc_k[v].data(), sc_kv_elems * sizeof(float));
+                ink_sycl::h2d(runner_.sc_hist_v[v] + (size_t)slot * sc_kv_elems, ck.sc_v[v].data(), sc_kv_elems * sizeof(float));
+                ink_sycl::h2d(runner_.sc_hist_attn[v] + (size_t)slot * sc_d_elems, ck.sc_attn[v].data(), sc_d_elems * sizeof(float));
+                ink_sycl::h2d(runner_.sc_hist_mlp[v] + (size_t)slot * sc_d_elems, ck.sc_mlp[v].data(), sc_d_elems * sizeof(float));
+            }
+            const size_t stride = (size_t)runner_.visit_kv_stride[v];
+            if (fp8_kv) {
+                if (ck.swa_k_fp8[v].empty()) continue;
+                ink_sycl::h2d(runner_.kv_k_fp8[v] + (size_t)slot * stride * row, ck.swa_k_fp8[v].data(), ck.swa_k_fp8[v].size() * sizeof(uint8_t));
+                ink_sycl::h2d(runner_.kv_v_fp8[v] + (size_t)slot * stride * row, ck.swa_v_fp8[v].data(), ck.swa_v_fp8[v].size() * sizeof(uint8_t));
+                ink_sycl::h2d(runner_.kv_k_sc[v] + (size_t)slot * stride * (size_t)c.n_kv, ck.swa_k_sc[v].data(), ck.swa_k_sc[v].size() * sizeof(uint16_t));
+                ink_sycl::h2d(runner_.kv_v_sc[v] + (size_t)slot * stride * (size_t)c.n_kv, ck.swa_v_sc[v].data(), ck.swa_v_sc[v].size() * sizeof(uint16_t));
+            } else {
+                if (ck.swa_k[v].empty()) continue;
+                ink_sycl::h2d(runner_.kv_k[v] + (size_t)slot * stride * row, ck.swa_k[v].data(), ck.swa_k[v].size() * sizeof(uint16_t));
+                ink_sycl::h2d(runner_.kv_v[v] + (size_t)slot * stride * row, ck.swa_v[v].data(), ck.swa_v[v].size() * sizeof(uint16_t));
+            }
+        }
+        if (runner_.use_dspark && runner_.dsp_frnn_slot != nullptr && !ck.frnn.empty()) {
+            ink_sycl::h2d(runner_.dsp_frnn_slot + (size_t)slot * (size_t)c.hidden, ck.frnn.data(), ck.frnn.size() * sizeof(float));
+        }
+        runner_.snapshot_slot(slot);
+        if (runner_.last_ver_slot == slot) runner_.last_ver_slot = -1;
+        ink_sycl::wait();
+        return true;
+    }
     void snapshot_slot(int slot) override { runner_.snapshot_slot(slot); }
     void rollback_slot(int slot, int keep_len) override { runner_.rollback_slot(slot, keep_len); }
 
@@ -200,7 +423,7 @@ public:
             return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
         }();
         bool single_slot_prompt = df2_skip_old && taps_out == nullptr && batch.capture_taps &&
-                                  runner_.use_dflash2 && !runner_.use_dspark && M_tot > df2_cfg::kWindow;
+                                  runner_.use_dflash2 && !runner_.use_dspark && M_tot > ink_sycl::df2_cfg::kWindow;
         if (single_slot_prompt) {
             const int s0 = batch.slot_ids[0];
             for (int m = 1; m < M_tot; ++m) {
@@ -216,7 +439,7 @@ public:
         for (int off = 0; off < M_tot; off += cap) {
             const int M = std::min(cap, M_tot - off);
             const bool chunk_capture = batch.capture_taps &&
-                                       (!single_slot_prompt || (off + M > M_tot - df2_cfg::kWindow));
+                                       (!single_slot_prompt || (off + M > M_tot - ink_sycl::df2_cfg::kWindow));
             if (taps_out != nullptr) chunk_taps.resize((size_t)4 * M * D);
             std::vector<uint8_t> is_img;
             std::vector<float> img_emb;
@@ -284,7 +507,7 @@ public:
             return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
         }();
         bool single_slot_prompt = df2_skip_old && batch.capture_taps &&
-                                  runner_.use_dflash2 && !runner_.use_dspark && M_tot > df2_cfg::kWindow;
+                                  runner_.use_dflash2 && !runner_.use_dspark && M_tot > ink_sycl::df2_cfg::kWindow;
         if (single_slot_prompt) {
             const int s0 = batch.slot_ids[0];
             for (int m = 1; m < M_tot; ++m) {
@@ -296,7 +519,7 @@ public:
         for (int off = 0; off < M_tot; off += cap) {
             const int M = std::min(cap, M_tot - off);
             const bool chunk_capture = batch.capture_taps &&
-                                       (!single_slot_prompt || (off + M > M_tot - df2_cfg::kWindow));
+                                       (!single_slot_prompt || (off + M > M_tot - ink_sycl::df2_cfg::kWindow));
             std::vector<uint8_t> is_img;
             std::vector<float> img_emb;
             bool any_img = false;
@@ -434,9 +657,47 @@ public:
 
 private:
     friend std::unique_ptr<InkBackend> make_sycl_backend(const BackendOpts* opts);
+    friend struct SyclInkBackendTestAccess;
     ink_sycl::InkSyModel mod_;
     ink_sycl::InkSyRunner runner_;
+    static constexpr int kMaxCkptSlots = 8;
+    static constexpr size_t kMaxHostCkptBytes = 256ULL * 1024ULL * 1024ULL;
+    struct PromptCkpt {
+        bool valid = false;
+        bool bf16_sc = false;
+        bool fp8_kv = false;
+        int seq_len = 0;
+        std::vector<std::vector<float>> sc_k, sc_v, sc_attn, sc_mlp;
+        std::vector<std::vector<uint16_t>> sc_k16, sc_v16, sc_attn16, sc_mlp16;
+        std::vector<std::vector<uint16_t>> swa_k, swa_v;
+        std::vector<std::vector<uint8_t>> swa_k_fp8, swa_v_fp8;
+        std::vector<std::vector<uint16_t>> swa_k_sc, swa_v_sc;
+        std::vector<float> frnn;
+        void clear() {
+            valid = false;
+            bf16_sc = false;
+            fp8_kv = false;
+            seq_len = 0;
+            sc_k.clear(); sc_k.shrink_to_fit();
+            sc_v.clear(); sc_v.shrink_to_fit();
+            sc_attn.clear(); sc_attn.shrink_to_fit();
+            sc_mlp.clear(); sc_mlp.shrink_to_fit();
+            sc_k16.clear(); sc_k16.shrink_to_fit();
+            sc_v16.clear(); sc_v16.shrink_to_fit();
+            sc_attn16.clear(); sc_attn16.shrink_to_fit();
+            sc_mlp16.clear(); sc_mlp16.shrink_to_fit();
+            swa_k.clear(); swa_k.shrink_to_fit();
+            swa_v.clear(); swa_v.shrink_to_fit();
+            swa_k_fp8.clear(); swa_k_fp8.shrink_to_fit();
+            swa_v_fp8.clear(); swa_v_fp8.shrink_to_fit();
+            swa_k_sc.clear(); swa_k_sc.shrink_to_fit();
+            swa_v_sc.clear(); swa_v_sc.shrink_to_fit();
+            frnn.clear(); frnn.shrink_to_fit();
+        }
+    };
     std::vector<uint8_t> slot_used_;
+    std::vector<PromptCkpt> prompt_ckpts_;
+    std::vector<PromptCkpt> shared_ckpts_;
     int active_slots_ = 0;
     int effective_chunk_ = 0;
     bool draft_user_on_ = false;   // --draft on / STRATA_INK_DRAFTER=dflash2

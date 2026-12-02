@@ -775,6 +775,10 @@ void usage() {
         "  --gpu-only-full      MEASURE: replay pre+post for all 48 layers plus the LM head, no pool.\n"
         "                       THE TRUE PER-TOKEN GPU FLOOR.  Quote this one, not --graph-only.\n"
         "  --stats              print the per-stage breakdown\n"
+        "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
+        "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
+        "                       when you give none) and the prompt does not use CPU experts\n"
+        "                       (STRATA_PREFILL_CPU_SHARE=0)\n"
         "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
         "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
         "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -1313,6 +1317,8 @@ double probe_pcie_h2d_gbps() try {
 
 }  // namespace
 
+static bool g_deterministic = false;
+
 int main(int argc, char** argv) try {
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
@@ -1346,6 +1352,37 @@ int main(int argc, char** argv) try {
 #else
         setenv("CUDA_MODULE_LOADING", "EAGER", 0);
 #endif
+    }
+    {   // --deterministic / STRATA_DETERMINISTIC=1: opt-in reproducible mode (mirrors CUDA/HIP generate.cpp).
+        bool det = false;
+        for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--deterministic") det = true;
+        if (const char* dv = std::getenv("STRATA_DETERMINISTIC")) det = det || (dv[0] != '\0' && dv[0] != '0');
+        if (det) {
+            g_deterministic = true;
+            const char* sh = std::getenv("STRATA_PREFILL_CPU_SHARE");
+            std::string share_note;
+            if (sh == nullptr) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_PREFILL_CPU_SHARE", "0");
+#else
+                setenv("STRATA_PREFILL_CPU_SHARE", "0", 0);
+#endif
+                share_note = "the prompt does not use CPU experts (STRATA_PREFILL_CPU_SHARE=0)";
+            } else {
+                share_note = std::string("STRATA_PREFILL_CPU_SHARE=") + sh + " is kept, so the prompt may not repeat exactly";
+            }
+            if (std::getenv("STRATA_SPEC_FIXED") == nullptr) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_SPEC_FIXED", "1");
+#else
+                setenv("STRATA_SPEC_FIXED", "1", 0);
+#endif
+                share_note += " and the window sizes follow a fixed cost table, not the round times (STRATA_SPEC_FIXED=1)";
+            }
+            std::fprintf(stderr, "strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every missed expert is computed on the GPU "
+                                 "(--pcie-frac 1 unless you give one) and %s, so the same prompt and settings give the same answer on every run.\n",
+                         share_note.c_str());
+        }
     }
     Options o;
     bool have_tokens = false;
@@ -1610,6 +1647,8 @@ int main(int argc, char** argv) try {
                 o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
             else if (a == "--pcie-frac")
                 o.pcie_frac = std::atof(next("--pcie-frac"));
+            else if (a == "--deterministic")
+                { /* handled at startup in main(): g_deterministic */ }
             else if (a == "--adapt-every")
                 o.adapt_every = std::atoi(next("--adapt-every"));
             else if (a == "--spec-min-p")
@@ -1814,6 +1853,10 @@ int main(int argc, char** argv) try {
     // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  Across
     // GPUs, not yet: KV streaming, images, control vectors, the helper caches (--expert-cache-remote), and lending
     // cache slots to the prompt path (each stage's prompt path has its own buffers).
+    if (g_deterministic) {
+        if (o.pcie_frac < 0.0) o.pcie_frac = 1.0;
+        else if (o.pcie_frac < 1.0) std::fprintf(stderr, "strata: deterministic mode: --pcie-frac %.2f is kept, so a missed expert may still run on the CPU and the answers may not repeat exactly\n", o.pcie_frac);
+    }
     const bool pcie_given = o.pcie_frac >= 0.0;
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
@@ -2338,8 +2381,8 @@ int main(int argc, char** argv) try {
                 std::fprintf(stderr,
                              "strata generate: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
                              "engine has no GPU kernels for\n",
-                             (long long)l, strata::ggml_type_name((uint32_t)f.gu_type),
-                             strata::ggml_type_name((uint32_t)f.d_type), f.gu_type, f.d_type);
+                             (long long)l, strata::gguf_type_name((uint32_t)f.gu_type),
+                             strata::gguf_type_name((uint32_t)f.d_type), f.gu_type, f.d_type);
                 return 1;
             }
         }
@@ -2533,7 +2576,7 @@ int main(int argc, char** argv) try {
                      "strata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
                      "%s in mapped host memory (%.0f MiB)\n",
                      o.pack.c_str(), (double)strata::kernels::cpu::expert_layout().max_blob / 1e6,
-                     strata::ggml_type_name((uint32_t)native_embed.type()), (double)native_embed.bytes() / 1048576.0);
+                     strata::gguf_type_name((uint32_t)native_embed.type()), (double)native_embed.bytes() / 1048576.0);
     }
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
     // to the expert cache with --native).  `--keep-canonical` loads both, as before.
