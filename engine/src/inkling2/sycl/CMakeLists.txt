@@ -80,3 +80,27 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_ink_eng_root}/tests/sycl/inkling2_v0224_syc
   add_test(NAME sycl_inkling2_v0224_test COMMAND sycl_inkling2_v0224_test)
   set_tests_properties(sycl_inkling2_v0224_test PROPERTIES RESOURCE_LOCK gpu TIMEOUT 120)
 endif()
+
+if(STRATA_BUILD_TESTS AND EXISTS "${_ink_eng_root}/tests/sycl/inkling2_v0225_sycl_test.cpp")
+  add_executable(sycl_inkling2_v0225_test "${_ink_eng_root}/tests/sycl/inkling2_v0225_sycl_test.cpp")
+  target_include_directories(sycl_inkling2_v0225_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_ink_eng_root}/include"
+    "${_ink_eng_root}/src/inkling2"
+    "${_ink_eng_root}/third_party/zstd-dec"
+    "${_ink_eng_root}/third_party/stb"
+  )
+  if(MSVC OR WIN32)
+    target_compile_options(sycl_inkling2_v0225_test PRIVATE /fsycl /O2 /clang:-fno-fast-math "-fsycl-targets=${STRATA_SYCL_TARGETS}")
+    target_link_options(sycl_inkling2_v0225_test PRIVATE /fsycl "-fsycl-targets=${STRATA_SYCL_TARGETS}")
+  else()
+    target_compile_options(sycl_inkling2_v0225_test PRIVATE -fsycl -O3 -fno-fast-math "-fsycl-targets=${STRATA_SYCL_TARGETS}")
+    target_link_options(sycl_inkling2_v0225_test PRIVATE -fsycl "-fsycl-targets=${STRATA_SYCL_TARGETS}")
+  endif()
+  target_link_libraries(sycl_inkling2_v0225_test PRIVATE strata_inkling_core strata_zstd_dec)
+  if(ZE_LOADER)
+    target_link_libraries(sycl_inkling2_v0225_test PRIVATE ${ZE_LOADER})
+  endif()
+  add_test(NAME sycl_inkling2_v0225_test COMMAND sycl_inkling2_v0225_test)
+  set_tests_properties(sycl_inkling2_v0225_test PROPERTIES RESOURCE_LOCK gpu TIMEOUT 180)
+endif()
