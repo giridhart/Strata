@@ -1,11 +1,28 @@
 // engine/perf/sycl/perf_esimd_dense_gemm.cpp
-// Head-to-head parity & throughput benchmark comparing:
-//   1. Our native SYCL Qwen dense GEMM (strata::kernels::xmx_gemm: joint_matrix 32x64/SG, GM=2, GRF256, no SLM)
-//   2. Upstream v0.2.25 ESIMD dense GEMM (launch_esimd from engine/sycl/src/prefill/xmx_dense_gemm.dp.cpp:
-//      ESIMD 2D block loads with hardware transposed VNNI-2 B, 16x32 tile, 2-step prefetch_2d, 4x4 swizzle, GRF256)
-//   3. Upstream v0.2.25 Packed-B SLM BM=128 GEMM (launch_pk from engine/sycl/src/prefill/xmx_dense_gemm.dp.cpp)
+// Qwen3.8-Flash-Next dense GEMM parity & throughput selector benchmark comparing:
+//   1. Ours xmx_gemm    : native SYCL joint_matrix 32x64/SG, GM=2, GRF256, no SLM (src/kernels/sycl/xmx_gemm.cpp)
+//   2. Upstr ESIMD16x32 : upstream v0.2.25 launch_esimd (2D block loads, transposed VNNI-2 B, 16x32 tile, PF=2, GRF256)
+//   3. Cand  ESIMD32x32 : 32x32 ESIMD variant (MT=4, NT=2, PF=2, GRF256; 2x B reuse per thread)
+//   4. Upstr Packed-B   : upstream v0.2.25 launch_pk (SLM-staged packed-B BM=128 joint_matrix)
 //
-// Usage: perf_esimd_dense_gemm [bf16|f16|both] [iters]
+// Covers EVERY dense GEMM shape used by Qwen3.8-Flash-Next (flash_next, 36 GDN + 12 QSA = 48 layers):
+//   - QSA gated Q       (12288 x 2560)  x12
+//   - GDN attn_qkv      (10240 x 2560)  x36
+//   - GDN attn_gate z   ( 6144 x 2560)  x36
+//   - GDN/QSA out proj  ( 2560 x 6144)  x48
+//   - HC down           (  320 x 10240) x96
+//   - HC up             (10240 x  320)  x96
+//   - Shexp gate + up   (  640 x 2560)  x96
+//   - Shexp down        ( 2560 x  640)  x48
+//   - Router/QSA kv/iq  (  512 x 2560)  x84  (48 router + 24 QSA k/v + 12 QSA idx_q)
+//   - QSA idx_k         (  128 x 2560)  x12
+//   - GDN alpha + beta  (   48 x 2560)  x72  (narrow N)
+//   - PLE value         ( 2560 x 2560)  x48
+//   - PLE key           (  256 x 2560)  x48
+// Plus beta=1.0 (accumulate=true) parity & speed checks (lo-plane split precision / loop adapters).
+//
+// Usage:
+//   perf_esimd_dense_gemm [bf16|f16|both] [iters] [quick|standard|full|T1,T2,...]
 // MIT License - Copyright (c) 2026 Strata contributors
 
 #include <sycl/sycl.hpp>
@@ -29,6 +46,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -58,7 +77,7 @@ constexpr int kSbLd = 136;
 
 template <class T, class Name>
 void launch_upstream_pk(sycl::queue& q, const T* W, int lda, const T* X, int ldx,
-                        float* Y, int ldy, int N, int Tn, int K) {
+                        float* Y, int ldy, int N, int Tn, int K, float beta) {
     constexpr int KS = 32, KP = KS / 2, NK16 = KS / 16;
     const int nbm = (Tn + 127) / 128, nbn = (N + 63) / 64;
     q.submit([&](sycl::handler& h) {
@@ -136,7 +155,10 @@ void launch_upstream_pk(sycl::queue& q, const T* W, int lda, const T* X, int ldx
                     if (col < N) {
                         for (int r = 0; r < 8; ++r) {
                             const int g = m_base + m_off + sg_m * 8 + r;
-                            if (g < Tn) Y[(size_t)g * ldy + col] = hv[r];
+                            if (g < Tn) {
+                                float* y = Y + (size_t)g * ldy + col;
+                                *y = (beta == 0.0f) ? hv[r] : (hv[r] + beta * *y);
+                            }
                         }
                     }
                 };
@@ -152,12 +174,12 @@ class BenchPkF16;
 class BenchPkBf16;
 
 // -----------------------------------------------------------------------------
-// Upstream v0.2.25 ESIMD 2D-Block-Load GEMM (16x32 tile, 2-step prefetch, 4x4 swizzle)
+// Upstream v0.2.25 ESIMD 2D-Block-Load GEMM (16x32 and 32x32 variants, PF=2, 4x4 swizzle)
 // -----------------------------------------------------------------------------
 #if BENCH_HAS_ESIMD
 template <bool BF16, int MT, int NT, int PF, class Name>
 void launch_upstream_esimd(sycl::queue& q, const uint16_t* W, int lda, const uint16_t* X, int ldx,
-                           float* Y, int ldy, int N, int Tn, int K) {
+                           float* Y, int ldy, int N, int Tn, int K, float beta) {
     namespace es = sycl::ext::intel::esimd;
     constexpr int TM = MT * 8, TN = NT * 16;
     constexpr auto PA = BF16 ? es::xmx::dpas_argument_type::bf16 : es::xmx::dpas_argument_type::fp16;
@@ -214,10 +236,16 @@ void launch_upstream_esimd(sycl::queue& q, const uint16_t* W, int lda, const uin
                     }
                 }
 #pragma unroll
-                for (int i = 0; i < MT; ++i)
+                for (int i = 0; i < MT; ++i) {
 #pragma unroll
-                    for (int j = 0; j < NT; ++j)
+                    for (int j = 0; j < NT; ++j) {
+                        if (beta != 0.0f) {
+                            simd<float, 128> cur = load_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i);
+                            acc[i][j] = acc[i][j] + beta * cur;
+                        }
                         store_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i, acc[i][j]);
+                    }
+                }
             });
     });
 }
@@ -229,12 +257,12 @@ class BenchEs32x32Bf16;
 #endif
 
 static double check_err(const std::vector<float>& y, const std::vector<uint16_t>& x, const std::vector<uint16_t>& w,
-                        int T, int N, int K, bool bf, std::mt19937& rng) {
+                        int T, int N, int K, bool bf, float beta, float init_y, std::mt19937& rng) {
     double maxrel = 0.0;
     for (int s = 0; s < 64; ++s) {
         const int t = (int)(rng() % (unsigned)T);
         const int n = (int)(rng() % (unsigned)N);
-        double ref = 0.0;
+        double ref = (double)beta * (double)init_y;
         for (int kk = 0; kk < K; ++kk) {
             const double xv = bf ? bf2f(x[(size_t)t * K + kk]) : h2f(x[(size_t)t * K + kk]);
             const double wv = bf ? bf2f(w[(size_t)n * K + kk]) : h2f(w[(size_t)n * K + kk]);
@@ -246,103 +274,233 @@ static double check_err(const std::vector<float>& y, const std::vector<uint16_t>
     return maxrel;
 }
 
-int run_dtype(sycl::queue& q, bool bf, int iters) {
-    const auto xmx_t = bf ? strata::kernels::XmxType::bf16 : strata::kernels::XmxType::f16;
-    std::printf("\n=== Dtype: %s | native xmx_gemm path: %s | iters=%d ===\n",
-                bf ? "BF16" : "FP16", strata::kernels::gemm_path(xmx_t), iters);
-    std::printf("%-16s %5s %5s %5s | %15s | %15s | %15s | %8s | %s\n",
-                "Shape", "T", "N", "K",
-                "Ours xmx_gemm", "Upstr ESIMD16x32", "Upstr Packed-B",
-                "ES/Ours", "MaxErr(O/E/P)");
-    std::printf("%s\n", std::string(118, '-').c_str());
+struct ModelShape {
+    const char* name;
+    int N;
+    int K;
+    int calls_per_model;  // total calls across 48 layers of Qwen3.8-Flash-Next (36 GDN + 12 QSA)
+};
 
-    struct Shape { const char* name; int T, N, K; };
-    const Shape shapes[] = {
-        {"T=64  8192x2560",   64,  8192, 2560},
-        {"T=256 8192x2560",  256,  8192, 2560},
-        {"T=512 8192x2560",  512,  8192, 2560},
-        {"gdn qkv-like",    2048,  8192, 2560},
-        {"gdn qkv 4K",      4096,  8192, 2560},
-        {"gdn z 4K",        4096,  4096, 2560},
-        {"out proj 4K",     4096,  2560, 4096},
-        {"hc down 4K",      4096,   320, 10240},
-        {"hc up 4K",        4096, 10240,  320},
-        {"square 4K",       4096,  4096, 4096},
-    };
+// Complete set of xmx_gemm-eligible dense GEMM shapes for Qwen3.8-Flash-Next (flash_next)
+static const ModelShape kFlashNextShapes[] = {
+    {"qsa_q (gated)",  12288,  2560, 12},
+    {"gdn_qkv",        10240,  2560, 36},
+    {"gdn_z (gate)",    6144,  2560, 36},
+    {"gdn/qsa_out",     2560,  6144, 48},
+    {"hc_down",          320, 10240, 96},
+    {"hc_up",          10240,   320, 96},
+    {"shexp_gate/up",    640,  2560, 96},
+    {"shexp_down",      2560,   640, 48},
+    {"rtr/kv/idx_q",     512,  2560, 84},  // 48 moe router + 24 QSA k/v + 12 QSA idx_q
+    {"qsa_idx_k",        128,  2560, 12},
+    {"gdn_ab (narrow)",   48,  2560, 72},  // 36 alpha + 36 beta
+    {"ple_val",         2560,  2560, 48},
+    {"ple_key",          256,  2560, 48},
+};
+
+struct KernelStats {
+    double ms = 0.0;
+    double err = 0.0;
+};
+
+int run_dtype(sycl::queue& q, bool bf, int iters, const std::vector<int>& t_list) {
+    const auto xmx_t = bf ? strata::kernels::XmxType::bf16 : strata::kernels::XmxType::f16;
+    std::printf("\n========================================================================================================================================\n");
+    std::printf("Qwen3.8-Flash-Next Dense GEMM Selector | Dtype: %s | native xmx_gemm path: %s | iters=%d\n",
+                bf ? "BF16" : "FP16", strata::kernels::gemm_path(xmx_t), iters);
+    std::printf("========================================================================================================================================\n");
 
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> U(-1.0f, 1.0f);
     int bad = 0;
 
-    for (const Shape& s : shapes) {
-        const size_t nw = (size_t)s.N * s.K;
-        const size_t nx = (size_t)s.T * s.K;
-        const size_t ny = (size_t)s.T * s.N;
+    for (int T : t_list) {
+        std::printf("\n--- Prompt / Chunk Length T = %d (beta = 0.0) ---\n", T);
+        std::printf("%-16s %5s %5s %4s | %14s | %14s | %14s | %14s | %-10s | %s\n",
+                    "Projection", "N", "K", "x48L",
+                    "Ours xmx_gemm", "ESIMD 16x32", "ESIMD 32x32", "Packed-B 128",
+                    "Winner", "MaxErr(O/16/32/P)");
+        std::printf("%s\n", std::string(136, '-').c_str());
+
+        double sum_ours = 0.0, sum_e16 = 0.0, sum_e32 = 0.0, sum_pk = 0.0, sum_oracle = 0.0;
+
+        for (const ModelShape& s : kFlashNextShapes) {
+            const size_t nw = (size_t)s.N * s.K;
+            const size_t nx = (size_t)T * s.K;
+            const size_t ny = (size_t)T * s.N;
+
+            std::vector<uint16_t> hw(nw), hx(nx);
+            for (auto& v : hw) { const float f = U(rng) * 0.1f; v = bf ? f2bf(f) : f2h(f); }
+            for (auto& v : hx) { const float f = U(rng);        v = bf ? f2bf(f) : f2h(f); }
+
+            uint16_t* dw = sycl::aligned_alloc_device<uint16_t>(64, nw, q);
+            uint16_t* dx = sycl::aligned_alloc_device<uint16_t>(64, nx, q);
+            float* dy = sycl::aligned_alloc_device<float>(64, ny, q);
+            q.memcpy(dw, hw.data(), nw * 2);
+            q.memcpy(dx, hx.data(), nx * 2);
+            q.memset(dy, 0, ny * 4).wait();
+
+            const double flops = 2.0 * (double)T * (double)s.N * (double)s.K;
+            std::vector<float> hy(ny);
+
+            auto bench_fn = [&](auto fn) -> KernelStats {
+                for (int i = 0; i < 3; ++i) fn();
+                q.wait();
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) fn();
+                q.wait();
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+                q.memcpy(hy.data(), dy, ny * 4).wait();
+                std::mt19937 check_rng(12345);
+                const double err = check_err(hy, hx, hw, T, s.N, s.K, bf, 0.0f, 0.0f, check_rng);
+                return {ms, err};
+            };
+
+            auto st_ours = bench_fn([&]() {
+                strata::kernels::xmx_gemm(xmx_t, dx, dw, dy, T, s.N, s.K, s.N, &q, false);
+            });
+
+            KernelStats st_e16{0.0, 0.0}, st_e32{0.0, 0.0};
+#if BENCH_HAS_ESIMD
+            st_e16 = bench_fn([&]() {
+                if (bf) launch_upstream_esimd<true, 2, 2, 2, BenchEs16x32Bf16>(q, dw, s.K, dx, s.K, dy, s.N, s.N, T, s.K, 0.0f);
+                else    launch_upstream_esimd<false, 2, 2, 2, BenchEs16x32F16>(q, dw, s.K, dx, s.K, dy, s.N, s.N, T, s.K, 0.0f);
+            });
+            st_e32 = bench_fn([&]() {
+                if (bf) launch_upstream_esimd<true, 4, 2, 2, BenchEs32x32Bf16>(q, dw, s.K, dx, s.K, dy, s.N, s.N, T, s.K, 0.0f);
+                else    launch_upstream_esimd<false, 4, 2, 2, BenchEs32x32F16>(q, dw, s.K, dx, s.K, dy, s.N, s.N, T, s.K, 0.0f);
+            });
+#endif
+            auto st_pk = bench_fn([&]() {
+                if (bf) launch_upstream_pk<bf16, BenchPkBf16>(q, reinterpret_cast<const bf16*>(dw), s.K,
+                                                              reinterpret_cast<const bf16*>(dx), s.K, dy, s.N, s.N, T, s.K, 0.0f);
+                else    launch_upstream_pk<sycl::half, BenchPkF16>(q, reinterpret_cast<const sycl::half*>(dw), s.K,
+                                                                    reinterpret_cast<const sycl::half*>(dx), s.K, dy, s.N, s.N, T, s.K, 0.0f);
+            });
+
+            const double tf_o   = flops / (st_ours.ms * 1e-3) / 1e12;
+            const double tf_e16 = (st_e16.ms > 0.0) ? flops / (st_e16.ms * 1e-3) / 1e12 : 0.0;
+            const double tf_e32 = (st_e32.ms > 0.0) ? flops / (st_e32.ms * 1e-3) / 1e12 : 0.0;
+            const double tf_pk  = flops / (st_pk.ms * 1e-3) / 1e12;
+
+            double best_ms = st_ours.ms;
+            const char* winner = "Ours";
+            if (st_e16.ms > 0.0 && st_e16.ms < best_ms) { best_ms = st_e16.ms; winner = "ESIMD16x32"; }
+            if (st_e32.ms > 0.0 && st_e32.ms < best_ms) { best_ms = st_e32.ms; winner = "ESIMD32x32"; }
+            if (st_pk.ms < best_ms)                     { best_ms = st_pk.ms;  winner = "Packed-B"; }
+
+            sum_ours   += st_ours.ms * s.calls_per_model;
+            sum_e16    += st_e16.ms * s.calls_per_model;
+            sum_e32    += st_e32.ms * s.calls_per_model;
+            sum_pk     += st_pk.ms * s.calls_per_model;
+            sum_oracle += best_ms * s.calls_per_model;
+
+            const bool is_bad = (st_ours.err > 2e-3 || st_e16.err > 2e-3 || st_e32.err > 2e-3 || st_pk.err > 2e-3);
+            if (is_bad) ++bad;
+            std::printf("%-16s %5d %5d %4d | %5.2fms %4.1fTF | %5.2fms %4.1fTF | %5.2fms %4.1fTF | %5.2fms %4.1fTF | %-10s | %.0e/%.0e/%.0e/%.0e%s\n",
+                        s.name, s.N, s.K, s.calls_per_model,
+                        st_ours.ms, tf_o, st_e16.ms, tf_e16, st_e32.ms, tf_e32, st_pk.ms, tf_pk,
+                        winner, st_ours.err, st_e16.err, st_e32.err, st_pk.err,
+                        is_bad ? " <-- ERR" : "");
+
+            sycl::free(dw, q);
+            sycl::free(dx, q);
+            sycl::free(dy, q);
+        }
+
+        std::printf("%s\n", std::string(136, '-').c_str());
+        std::printf("48-LAYER WEIGHTED TOTAL (T=%d): Ours=%7.1fms | ESIMD16x32=%7.1fms (%.2fx) | ESIMD32x32=%7.1fms (%.2fx) | Packed-B=%7.1fms (%.2fx) | OracleHybrid=%7.1fms (%.2fx)\n",
+                    T, sum_ours,
+                    sum_e16, (sum_e16 > 0.0 ? sum_ours / sum_e16 : 0.0),
+                    sum_e32, (sum_e32 > 0.0 ? sum_ours / sum_e32 : 0.0),
+                    sum_pk,  sum_ours / sum_pk,
+                    sum_oracle, sum_ours / sum_oracle);
+    }
+
+    // Also verify beta = 1.0 (accumulate = true) on representative shapes (used by lo-plane / loop_adapter)
+    std::printf("\n--- Accumulate (beta = 1.0) Parity & Speed Check (T = 512) ---\n");
+    const ModelShape acc_shapes[] = {
+        {"hc_up (acc)",       10240,  320, 1},
+        {"gdn/qsa_out (acc)",  2560, 6144, 1},
+        {"ple_val (acc)",      2560, 2560, 1},
+    };
+    const int Tacc = 512;
+    const float kInitY = 1.25f;
+    for (const ModelShape& s : acc_shapes) {
+        const size_t nw = (size_t)s.N * s.K, nx = (size_t)Tacc * s.K, ny = (size_t)Tacc * s.N;
         std::vector<uint16_t> hw(nw), hx(nx);
         for (auto& v : hw) { const float f = U(rng) * 0.1f; v = bf ? f2bf(f) : f2h(f); }
         for (auto& v : hx) { const float f = U(rng);        v = bf ? f2bf(f) : f2h(f); }
+        std::vector<float> hy_init(ny, kInitY), hy(ny);
 
         uint16_t* dw = sycl::aligned_alloc_device<uint16_t>(64, nw, q);
         uint16_t* dx = sycl::aligned_alloc_device<uint16_t>(64, nx, q);
         float* dy = sycl::aligned_alloc_device<float>(64, ny, q);
         q.memcpy(dw, hw.data(), nw * 2);
-        q.memcpy(dx, hx.data(), nx * 2);
-        q.memset(dy, 0, ny * 4).wait();
+        q.memcpy(dx, hx.data(), nx * 2).wait();
 
-        const double flops = 2.0 * (double)s.T * (double)s.N * (double)s.K;
-        std::vector<float> hy(ny);
-
-        auto bench_fn = [&](auto fn) -> std::pair<double, double> {
+        auto check_acc = [&](auto fn) -> KernelStats {
+            // Single parity run from clean kInitY
+            q.memcpy(dy, hy_init.data(), ny * 4).wait();
+            fn();
+            q.memcpy(hy.data(), dy, ny * 4).wait();
+            std::mt19937 check_rng(54321);
+            const double err = check_err(hy, hx, hw, Tacc, s.N, s.K, bf, 1.0f, kInitY, check_rng);
+            // Timed run
             for (int i = 0; i < 3; ++i) fn();
             q.wait();
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < iters; ++i) fn();
             q.wait();
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
-            q.memcpy(hy.data(), dy, ny * 4).wait();
-            std::mt19937 check_rng(12345);
-            const double err = check_err(hy, hx, hw, s.T, s.N, s.K, bf, check_rng);
             return {ms, err};
         };
 
-        auto [ms_ours, err_ours] = bench_fn([&]() {
-            strata::kernels::xmx_gemm(xmx_t, dx, dw, dy, s.T, s.N, s.K, s.N, &q, false);
-        });
-
-        double ms_es = 0.0, err_es = 0.0;
+        auto st_o = check_acc([&]() { strata::kernels::xmx_gemm(xmx_t, dx, dw, dy, Tacc, s.N, s.K, s.N, &q, true); });
+        KernelStats st_e16{0.0, 0.0}, st_e32{0.0, 0.0};
 #if BENCH_HAS_ESIMD
-        auto es_res = bench_fn([&]() {
-            if (bf) launch_upstream_esimd<true, 2, 2, 2, BenchEs16x32Bf16>(q, dw, s.K, dx, s.K, dy, s.N, s.N, s.T, s.K);
-            else    launch_upstream_esimd<false, 2, 2, 2, BenchEs16x32F16>(q, dw, s.K, dx, s.K, dy, s.N, s.N, s.T, s.K);
+        st_e16 = check_acc([&]() {
+            if (bf) launch_upstream_esimd<true, 2, 2, 2, BenchEs16x32Bf16>(q, dw, s.K, dx, s.K, dy, s.N, s.N, Tacc, s.K, 1.0f);
+            else    launch_upstream_esimd<false, 2, 2, 2, BenchEs16x32F16>(q, dw, s.K, dx, s.K, dy, s.N, s.N, Tacc, s.K, 1.0f);
         });
-        ms_es = es_res.first;
-        err_es = es_res.second;
+        st_e32 = check_acc([&]() {
+            if (bf) launch_upstream_esimd<true, 4, 2, 2, BenchEs32x32Bf16>(q, dw, s.K, dx, s.K, dy, s.N, s.N, Tacc, s.K, 1.0f);
+            else    launch_upstream_esimd<false, 4, 2, 2, BenchEs32x32F16>(q, dw, s.K, dx, s.K, dy, s.N, s.N, Tacc, s.K, 1.0f);
+        });
 #endif
-
-        auto [ms_pk, err_pk] = bench_fn([&]() {
+        auto st_pk = check_acc([&]() {
             if (bf) launch_upstream_pk<bf16, BenchPkBf16>(q, reinterpret_cast<const bf16*>(dw), s.K,
-                                                          reinterpret_cast<const bf16*>(dx), s.K, dy, s.N, s.N, s.T, s.K);
+                                                          reinterpret_cast<const bf16*>(dx), s.K, dy, s.N, s.N, Tacc, s.K, 1.0f);
             else    launch_upstream_pk<sycl::half, BenchPkF16>(q, reinterpret_cast<const sycl::half*>(dw), s.K,
-                                                                reinterpret_cast<const sycl::half*>(dx), s.K, dy, s.N, s.N, s.T, s.K);
+                                                                reinterpret_cast<const sycl::half*>(dx), s.K, dy, s.N, s.N, Tacc, s.K, 1.0f);
         });
 
-        const double tf_ours = flops / (ms_ours * 1e-3) / 1e12;
-        const double tf_es = (ms_es > 0.0) ? (flops / (ms_es * 1e-3) / 1e12) : 0.0;
-        const double tf_pk = flops / (ms_pk * 1e-3) / 1e12;
-        const double ratio = (ms_es > 0.0) ? (ms_ours / ms_es) : 0.0;
-
-        if (err_ours > 2e-3 || err_es > 2e-3 || err_pk > 2e-3) ++bad;
-        std::printf("%-16s %5d %5d %5d | %6.2fms %5.1fTF | %6.2fms %5.1fTF | %6.2fms %5.1fTF | %7.2fx | %.1e/%.1e/%.1e%s\n",
-                    s.name, s.T, s.N, s.K,
-                    ms_ours, tf_ours, ms_es, tf_es, ms_pk, tf_pk, ratio,
-                    err_ours, err_es, err_pk,
-                    (err_ours > 2e-3 || err_es > 2e-3 || err_pk > 2e-3) ? " <-- ERR" : "");
+        const bool is_bad = (st_o.err > 2e-3 || st_e16.err > 2e-3 || st_e32.err > 2e-3 || st_pk.err > 2e-3);
+        if (is_bad) ++bad;
+        std::printf("%-18s %5d %5d | Ours=%5.2fms | ES16x32=%5.2fms | ES32x32=%5.2fms | PkB=%5.2fms | MaxErr=%.0e/%.0e/%.0e/%.0e%s\n",
+                    s.name, s.N, s.K, st_o.ms, st_e16.ms, st_e32.ms, st_pk.ms,
+                    st_o.err, st_e16.err, st_e32.err, st_pk.err, is_bad ? " <-- ERR" : "");
 
         sycl::free(dw, q);
         sycl::free(dx, q);
         sycl::free(dy, q);
     }
+
     return bad;
+}
+
+static std::vector<int> parse_t_list(const char* arg) {
+    if (!arg || std::strcmp(arg, "standard") == 0) return {32, 100, 512, 2048, 4096};
+    if (std::strcmp(arg, "quick") == 0)            return {512, 4096};
+    if (std::strcmp(arg, "full") == 0)             return {16, 32, 64, 100, 256, 512, 2048, 4096};
+    std::vector<int> out;
+    std::stringstream ss(arg);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        const int v = std::atoi(tok.c_str());
+        if (v > 0) out.push_back(v);
+    }
+    return out.empty() ? std::vector<int>{512, 4096} : out;
 }
 
 }  // namespace
@@ -350,17 +508,19 @@ int run_dtype(sycl::queue& q, bool bf, int iters) {
 int main(int argc, char** argv) {
     const char* mode = (argc > 1) ? argv[1] : "both";
     const int iters = (argc > 2) ? std::max(1, std::atoi(argv[2])) : 10;
+    const char* t_arg = (argc > 3) ? argv[3] : "standard";
+    const std::vector<int> t_list = parse_t_list(t_arg);
 
     sycl::queue q{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order{}}};
-    std::printf("perf_esimd_dense_gemm: device = %s\n",
-                q.get_device().get_info<sycl::info::device::name>().c_str());
+    std::printf("perf_esimd_dense_gemm: device = %s | preset = %s\n",
+                q.get_device().get_info<sycl::info::device::name>().c_str(), t_arg);
 
     int bad = 0;
     if (std::strcmp(mode, "bf16") == 0 || std::strcmp(mode, "both") == 0) {
-        bad += run_dtype(q, true, iters);
+        bad += run_dtype(q, true, iters, t_list);
     }
     if (std::strcmp(mode, "f16") == 0 || std::strcmp(mode, "both") == 0) {
-        bad += run_dtype(q, false, iters);
+        bad += run_dtype(q, false, iters, t_list);
     }
     std::printf("\nRESULT: %s (%d bad shapes)\n", bad == 0 ? "ALL OK" : "FAILED", bad);
     return bad == 0 ? 0 : 1;
