@@ -216,8 +216,60 @@ inline void k_sconv4_multi_sg16(
     const float* x_in, const float* static_w, const float* dyn_taps, float* hist_pool,
     const int* active_slots, const int* slot_tok_off, const int* slot_tok_cnt, const int* slot_tok_idx,
     float* y_out, int n_active_slots, int C, int has_dyn,
-    float* ring_out = nullptr, int save_ring = 0, int ring_cap = 16) {
+    float* ring_out = nullptr, int save_ring = 0, int M_max = 1) {
     if (n_active_slots <= 0 || C <= 0) return;
+    if (M_max > 16) {
+        constexpr int TB = 64;
+        const int n_tb = (M_max + TB - 1) / TB;
+        Q().parallel_for(NR2((C + 255) / 256, (size_t)n_active_slots * (size_t)n_tb, 256), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
+            const int g0 = (int)it.get_group(0);
+            const int si = g0 / n_tb, tb = g0 % n_tb;
+            const int c = (int)it.get_group(1) * 256 + (int)it.get_local_id(1);
+            if (c >= C) return;
+            const int slot = active_slots[si], off = slot_tok_off[si], cnt = slot_tok_cnt[si];
+            const int k0 = tb * TB;
+            if (k0 >= cnt) return;
+            const int k_end = sycl::min(cnt, k0 + TB);
+            float* h = hist_pool + (size_t)slot * 3 * C;
+            float h0, h1, h2;
+            if (tb == 0) {
+                h0 = h[0 * C + c]; h1 = h[1 * C + c]; h2 = h[2 * C + c];
+            } else {
+                h0 = x_in[(size_t)slot_tok_idx[off + k0 - 3] * C + c];
+                h1 = x_in[(size_t)slot_tok_idx[off + k0 - 2] * C + c];
+                h2 = x_in[(size_t)slot_tok_idx[off + k0 - 1] * C + c];
+            }
+            const float* sw = static_w + (size_t)c * 4;
+            const float sw0 = sw[0], sw1 = sw[1], sw2 = sw[2], sw3 = sw[3];
+            const float scale = has_dyn ? (1.0f / 3.0f) : 0.4472135954999579f;
+            const int hd_idx = c >> 7;
+            for (int k = k0; k < k_end; ++k) {
+                const int m = slot_tok_idx[off + k];
+                const float cur = x_in[(size_t)m * C + c];
+                float acc = h0 * sw0 + h1 * sw1 + h2 * sw2 + cur * sw3;
+                if (has_dyn) {
+                    const float* dt = dyn_taps + ((size_t)m * 8 + hd_idx) * 4;
+                    acc += cur * dt[0] + h2 * dt[1] + h1 * dt[2] + h0 * dt[3];
+                }
+                y_out[(size_t)m * C + c] = (cur + acc) * scale;
+                h0 = h1; h1 = h2; h2 = cur;
+                if (save_ring && ring_out && si == 0 && k < 16) {
+                    float* rdst = ring_out + (size_t)k * 3 * C;
+                    rdst[0 * C + c] = h0; rdst[1 * C + c] = h1; rdst[2 * C + c] = h2;
+                }
+            }
+            if (tb == 0) {
+                if (k_end == cnt) {
+                    h[0 * C + c] = h0; h[1 * C + c] = h1; h[2 * C + c] = h2;
+                } else {
+                    h[0 * C + c] = x_in[(size_t)slot_tok_idx[off + cnt - 3] * C + c];
+                    h[1 * C + c] = x_in[(size_t)slot_tok_idx[off + cnt - 2] * C + c];
+                    h[2 * C + c] = x_in[(size_t)slot_tok_idx[off + cnt - 1] * C + c];
+                }
+            }
+        });
+        return;
+    }
     Q().parallel_for(NR2((C + 255) / 256, (size_t)n_active_slots, 256), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
         const int si = (int)it.get_group(0);
         const int c = (int)it.get_group(1) * 256 + (int)it.get_local_id(1);
@@ -239,7 +291,7 @@ inline void k_sconv4_multi_sg16(
             }
             y_out[(size_t)m * C + c] = (cur + acc) * scale;
             h0 = h1; h1 = h2; h2 = cur;
-            if (save_ring && ring_out && si == 0 && k < ring_cap) {
+            if (save_ring && ring_out && si == 0 && k < 16) {
                 float* rdst = ring_out + (size_t)k * 3 * C;
                 rdst[0 * C + c] = h0; rdst[1 * C + c] = h1; rdst[2 * C + c] = h2;
             }
@@ -276,12 +328,12 @@ inline void k_kv_norm_store_f16_sg16(const float* k_in, const float* v_in, half*
                                      const int* slot_ids, const int* pos_buf, int M, int is_swa, int kv_stride,
                                      int swa_win = 1024) {
     if (M <= 0) return;
-    const int swa_mask = (swa_win > 0) ? (swa_win - 1) : 1023;
+    const int swa_mask = (kv_stride > 0) ? (kv_stride - 1) : 1023;
     Q().parallel_for(NR2(INK_NKV, (size_t)M, 128), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
         float* sh = lmem<float, 16>(it);
         const int m = (int)it.get_group(0), kh = (int)it.get_group(1), tid = (int)it.get_local_id(1);
         const int slot = slot_ids[m], pos = pos_buf[m];
-        const int kpos = is_swa ? (pos & swa_mask) : pos;
+        const int kpos = is_swa ? (pos & (kv_stride - 1)) : pos;
 
         const float kv = k_in[((size_t)m * INK_NKV + kh) * INK_HD + tid];
         const float kss = wg_sum16(it, kv * kv, sh);
@@ -433,7 +485,7 @@ inline void k_qkv_post_m1_sg16(
     half* k_cache, half* v_cache, const int* slot_ids, const int* pos_buf,
     int is_swa, int kv_stride, int swa_win = 1024) {
     const int has_dyn = is_swa ? 0 : 1;
-    const int swa_mask = (swa_win > 0) ? (swa_win - 1) : 1023;
+    const int swa_mask = (kv_stride > 0) ? (kv_stride - 1) : 1023;
     const float sc_scale = has_dyn ? (1.0f / 3.0f) : 0.4472135954999579f;
     Q().parallel_for(NR(INK_NH + INK_NKV, 128), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
         float* sh = lmem<float, 16>(it);
@@ -576,7 +628,7 @@ inline void k_relpos_sink_gqa_grouped_sg16(
     int M, int is_swa, int swa_win, int rel_extent, int kv_stride) {
     if (M <= 0) return;
     const float scale = 1.0f / std::sqrt((float)INK_HD);
-    const int swa_mask = (swa_win > 0) ? (swa_win - 1) : 1023;
+    const int swa_mask = (kv_stride > 0) ? (kv_stride - 1) : 1023;
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh_m(3 * 8, h);
         sycl::local_accessor<float, 1> sh_l(3 * 8, h);
@@ -723,7 +775,7 @@ inline void k_relpos_sink_gqa_splitk_sg16(
     float* part_l = sc.part_l;
     float* part_o = sc.part_o;
     const float scale = 1.0f / std::sqrt((float)INK_HD);
-    const int swa_mask = (swa_win > 0) ? (swa_win - 1) : 1023;
+    const int swa_mask = (kv_stride > 0) ? (kv_stride - 1) : 1023;
 
     // Pass 1: 8 KV heads x S splits = up to 64 WGs, 3:1 GQA grouped + 16B vectorized KV loads
     Q().submit([&](sycl::handler& h) {
@@ -891,7 +943,7 @@ inline void k_relpos_sink_gqa_splitk_v2_sg16(
     float* part = sc.part;
     constexpr int kMaxC = InkSplitKV2Scratch::kMaxChunks;
     const float scale = 1.0f / std::sqrt((float)INK_HD);
-    const int swa_mask = (swa_win > 0) ? (swa_win - 1) : 1023;
+    const int swa_mask = (kv_stride > 0) ? (kv_stride - 1) : 1023;
     const int eff_ctx = is_swa ? ((swa_win > 0) ? swa_win : 1024)
                                : ((max_ctx_hint > 0) ? max_ctx_hint : kv_stride);
     const int chunk_sz = is_swa ? 64 : 256;
@@ -1145,7 +1197,7 @@ inline void k_relpos_sink_gqa_sg16(
         return;
     }
     const float scale = 1.0f / std::sqrt((float)INK_HD);
-    const int swa_mask = (swa_win > 0) ? (swa_win - 1) : 1023;
+    const int swa_mask = (kv_stride > 0) ? (kv_stride - 1) : 1023;
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh_m(8, h);
         sycl::local_accessor<float, 1> sh_l(8, h);
@@ -1173,7 +1225,7 @@ inline void k_relpos_sink_gqa_sg16(
             const size_t slot_base = (size_t)slot * kv_stride;
 
             for (int k = k_start + sg; k < k_end; k += 8) {
-                const int kidx = is_swa ? (k & swa_mask) : k;
+                const int kidx = is_swa ? (k & (kv_stride - 1)) : k;
                 const size_t kv_off = ((slot_base + kidx) * INK_NKV + kh) * INK_HD + lane * 8;
                 float dt = 0.0f;
                 for (int u = 0; u < 8; ++u) dt += qv[u] * (float)k_cache[kv_off + u];

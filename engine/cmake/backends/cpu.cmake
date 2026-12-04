@@ -128,13 +128,15 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   target_include_directories(conversation_spill_test PRIVATE include)
   target_link_libraries(conversation_spill_test PRIVATE Threads::Threads)
   add_test(NAME conversation_spill_test COMMAND conversation_spill_test)
-  add_executable(bench_delta_spill
-                 tools/bench_delta_spill.cpp
-                 src/core/conversation_file.cpp
-                 src/core/conversation_kv_store.cpp
-                 src/platform/direct_file.cpp)
-  target_include_directories(bench_delta_spill PRIVATE include)
-  target_link_libraries(bench_delta_spill PRIVATE Threads::Threads)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_delta_spill.cpp")
+    add_executable(bench_delta_spill
+                   tools/bench_delta_spill.cpp
+                   src/core/conversation_file.cpp
+                   src/core/conversation_kv_store.cpp
+                   src/platform/direct_file.cpp)
+    target_include_directories(bench_delta_spill PRIVATE include)
+    target_link_libraries(bench_delta_spill PRIVATE Threads::Threads)
+  endif()
   # --adapt-decay outside 0..1 falls back to 0.7 with a line (#1284; header-only, CPU)
   add_executable(adapt_decay_test src/program/adapt_decay_test.cpp)
   target_include_directories(adapt_decay_test PRIVATE include)
