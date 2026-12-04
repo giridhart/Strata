@@ -1,10 +1,14 @@
 // tests/sycl/xmx_joint_matrix_test.cpp - Standalone test for Intel XMX systolic matrix acceleration.
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/matrix/matrix-unified.hpp>
+#include "strata/kernels/xmx_gemm.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
 #include <vector>
 
 using namespace sycl::ext::oneapi::experimental::matrix;
@@ -166,6 +170,126 @@ int main() {
             printf("XMX Joint Matrix test FAILED on tiled multiply!\n");
             return 1;
         }
+    }
+
+    // Test 3: strata::kernels::xmx_gemm hybrid dispatch (jm, esimd16, esimd32, hybrid, STRATA_XMX_GEMM_TABLE)
+    // Covers small/tail T (1, 17, 100, 256, 384), narrow N (16, 48 with strided ldy=96 sentinel, 320, 640),
+    // both BF16 & FP16, and accumulate = false / true.
+    {
+        auto f2bf = [](float f) -> uint16_t {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            u += 0x7fffu + ((u >> 16) & 1u);
+            return (uint16_t)(u >> 16);
+        };
+        auto bf2f = [](uint16_t h) -> float {
+            uint32_t u = (uint32_t)h << 16;
+            float f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+        auto f2h = [](float f) -> uint16_t { return sycl::bit_cast<uint16_t>(sycl::half(f)); };
+        auto h2f = [](uint16_t h) -> float { return (float)sycl::bit_cast<sycl::half>(h); };
+
+        struct Case { int64_t T, N, K, ldy; bool acc; };
+        const Case cases[] = {
+            {  1,  16,  64,  16, false},
+            { 17,  48, 128,  96, false},  // strided ldy > N (like gdn_ab alpha/beta)
+            { 17,  48, 128,  96, true },  // strided + accumulate
+            {100, 320, 256, 320, false},
+            {256, 640, 128, 640, true },
+            {384, 320, 128, 320, false},
+            {384, 768, 128, 768, false},
+        };
+
+        // Write a temporary dispatch table exercising all 3 variants
+        const std::string tbl_path = "/tmp/strata_xmx_gemm_test_table.txt";
+        {
+            std::ofstream tf(tbl_path);
+            tf << "# test table\n"
+               << "bf16   48  128    1  256 esimd16\n"
+               << "bf16  320  128  257  999 esimd32\n"
+               << "bf16  768  128  257  999 jm\n"
+               << "f16    48  128    1  256 esimd16\n"
+               << "f16   320  128  257  999 esimd32\n";
+        }
+
+        const char* modes[] = {"jm", "esimd16", "esimd32", "hybrid", "table"};
+        for (const char* mode : modes) {
+            if (std::strcmp(mode, "table") == 0) {
+                setenv("STRATA_XMX_GEMM_MODE", "auto", 1);
+                setenv("STRATA_XMX_GEMM_TABLE", tbl_path.c_str(), 1);
+            } else {
+                unsetenv("STRATA_XMX_GEMM_TABLE");
+                setenv("STRATA_XMX_GEMM_MODE", mode, 1);
+            }
+            for (bool bf : {true, false}) {
+                const auto dt = bf ? strata::kernels::XmxType::bf16 : strata::kernels::XmxType::f16;
+                for (const Case& c : cases) {
+                    const size_t nx = (size_t)c.T * c.K;
+                    const size_t nw = (size_t)c.N * c.K;
+                    const size_t ny = (size_t)c.T * c.ldy;
+                    std::vector<uint16_t> hx(nx), hw(nw);
+                    for (size_t i = 0; i < nx; ++i) {
+                        const float v = (float)((int)(i % 19) - 9) * 0.05f;
+                        hx[i] = bf ? f2bf(v) : f2h(v);
+                    }
+                    for (size_t i = 0; i < nw; ++i) {
+                        const float v = (float)((int)((i * 7) % 17) - 8) * 0.04f;
+                        hw[i] = bf ? f2bf(v) : f2h(v);
+                    }
+                    constexpr float kInit = 1.5f;
+                    constexpr float kSentinel = -77.25f;
+                    std::vector<float> hy(ny, kSentinel);
+                    for (int64_t t = 0; t < c.T; ++t) {
+                        for (int64_t n = 0; n < c.N; ++n) hy[(size_t)t * c.ldy + n] = kInit;
+                    }
+
+                    uint16_t* dx = sycl::aligned_alloc_device<uint16_t>(64, nx, q);
+                    uint16_t* dw = sycl::aligned_alloc_device<uint16_t>(64, nw, q);
+                    float* dy = sycl::aligned_alloc_device<float>(64, ny, q);
+                    q.memcpy(dx, hx.data(), nx * 2);
+                    q.memcpy(dw, hw.data(), nw * 2);
+                    q.memcpy(dy, hy.data(), ny * 4).wait();
+
+                    strata::kernels::xmx_gemm(dt, dx, dw, dy, c.T, c.N, c.K, c.ldy, &q, c.acc);
+                    q.memcpy(hy.data(), dy, ny * 4).wait();
+
+                    sycl::free(dx, q);
+                    sycl::free(dw, q);
+                    sycl::free(dy, q);
+
+                    double max_err = 0.0;
+                    int bad_sent = 0;
+                    for (int64_t t = 0; t < c.T; ++t) {
+                        for (int64_t n = 0; n < c.N; ++n) {
+                            double ref = c.acc ? (double)kInit : 0.0;
+                            for (int64_t k = 0; k < c.K; ++k) {
+                                const double xv = bf ? bf2f(hx[(size_t)t * c.K + k]) : h2f(hx[(size_t)t * c.K + k]);
+                                const double wv = bf ? bf2f(hw[(size_t)n * c.K + k]) : h2f(hw[(size_t)n * c.K + k]);
+                                ref += xv * wv;
+                            }
+                            const double got = hy[(size_t)t * c.ldy + n];
+                            max_err = std::max(max_err, std::abs(got - ref));
+                        }
+                        for (int64_t n = c.N; n < c.ldy; ++n) {
+                            if (hy[(size_t)t * c.ldy + n] != kSentinel) ++bad_sent;
+                        }
+                    }
+                    if (max_err > 2e-2 || bad_sent > 0) {
+                        printf("  FAIL xmx_gemm mode=%s %s T=%lld N=%lld K=%lld ldy=%lld acc=%d: max_err=%.3e bad_sent=%d\n",
+                               mode, bf ? "BF16" : "FP16", (long long)c.T, (long long)c.N, (long long)c.K,
+                               (long long)c.ldy, (int)c.acc, max_err, bad_sent);
+                        std::remove(tbl_path.c_str());
+                        return 1;
+                    }
+                }
+            }
+            printf("  PASS: xmx_gemm mode=%-8s (BF16+FP16, 7 shapes incl. T=1/17/384, strided ldy, acc)\n", mode);
+        }
+        unsetenv("STRATA_XMX_GEMM_MODE");
+        unsetenv("STRATA_XMX_GEMM_TABLE");
+        std::remove(tbl_path.c_str());
     }
 
     printf("XMX Joint Matrix test OK (0 failures)\n");

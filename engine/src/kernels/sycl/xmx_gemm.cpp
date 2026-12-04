@@ -1,9 +1,15 @@
 // src/kernels/sycl/xmx_gemm.cpp - see include/strata/kernels/xmx_gemm.hpp.
 //
-// 2D systolic XMX prefill GEMM with workgroup cache striping (GM=2) and GRF256.
-// Computes Y[T, N] = X[T, K] . W[N, K]^T with FP32 accumulation and FP16/BF16 inputs.
-// Each sub-group computes a 32x64 tile of Y using a 4x4 array of 8x16 hardware DPAS accumulators.
-// W is read directly column-major straight from rows in memory without conversion or pack overhead.
+// Hybrid Intel Xe2 XMX prefill GEMM:
+//   - Native joint_matrix 32x64/SG with GM=2 workgroup cache striping and GRF256 (T > 256, N > 640)
+//   - Battlemage ESIMD 2D-block-load 16x32 tile with 2-step prefetch (T <= 256; 1.5x faster on Arc B580)
+//   - Battlemage ESIMD 2D-block-load 32x32 tile with 2-step prefetch (T > 256, N <= 640; narrow-N winner on Arc B580)
+// Computes Y[T, N] = X[T, K] . W[N, K]^T (+ Y when accumulate=true) with FP32 accumulation and FP16/BF16 inputs.
+// Runtime overrides:
+//   STRATA_XMX_GEMM_MODE=auto|hybrid|jm|esimd16|esimd32  (or STRATA_DENSE_GEMM_ESIMD=0|1)
+//   STRATA_XMX_GEMM_TABLE=/path/to/xmx_tune.txt          (per-shape table from analyze_esimd_select.py --emit-table)
+//   STRATA_XMX_GEMM_ESIMD_MAX_T=256                      (T <= threshold uses ESIMD 16x32)
+//   STRATA_XMX_GEMM_ESIMD_NARROW_N=640                   (N <= threshold at T > MAX_T uses ESIMD 32x32)
 #include "strata/kernels/xmx_gemm.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/core/sycl_arch.hpp"
@@ -11,10 +17,18 @@
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/matrix/matrix-unified.hpp>
+#if __has_include(<sycl/ext/intel/esimd.hpp>)
+#include <sycl/ext/intel/esimd.hpp>
+#define STRATA_XMX_HAS_ESIMD 1
+#else
+#define STRATA_XMX_HAS_ESIMD 0
+#endif
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -229,24 +243,263 @@ bool large_grf_ok(const sycl::device& d, const sycl::context& ctx) {
 struct XmxUse {
     bool f16 = false;
     bool bf16 = false;
+    bool is_xe2 = false;
+    bool is_bmg = false;
 };
 
 std::mutex g_xmx_mutex;
 std::unordered_map<sycl::device, XmxUse> g_xmx_use;
 
-bool use_xmx(const sycl::device& dev, const sycl::context& ctx, XmxType t) {
+XmxUse get_xmx_use(const sycl::device& dev, const sycl::context& ctx) {
     std::lock_guard<std::mutex> lock(g_xmx_mutex);
     auto it = g_xmx_use.find(dev);
     if (it != g_xmx_use.end()) {
-        return t == XmxType::f16 ? it->second.f16 : it->second.bf16;
+        return it->second;
     }
     const bool f16_xmx = device_has_xmx(dev, mx::matrix_type::fp16);
     const bool bf16_xmx = device_has_xmx(dev, mx::matrix_type::bf16);
     const bool grf = (f16_xmx || bf16_xmx) && large_grf_ok(dev, ctx);
-    XmxUse u{grf && f16_xmx, grf && bf16_xmx};
+    bool is_bmg = false;
+    bool is_xe2 = false;
+    try {
+        const auto arch = dev.get_info<syclex::info::device::architecture>();
+        is_bmg = (arch == syclex::architecture::intel_gpu_bmg_g21 ||
+                  arch == syclex::architecture::intel_gpu_bmg_g31);
+        is_xe2 = is_bmg ||
+                 (arch == syclex::architecture::intel_gpu_lnl_m ||
+                  arch == syclex::architecture::intel_gpu_ptl_h ||
+                  arch == syclex::architecture::intel_gpu_ptl_u);
+    } catch (...) {
+        const uint32_t cu = dev.get_info<sycl::info::device::max_compute_units>();
+        const std::string name = dev.get_info<sycl::info::device::name>();
+        is_bmg = (cu >= 128) || (name.find("B580") != std::string::npos) ||
+                 (name.find("B570") != std::string::npos) || (name.find("B70") != std::string::npos) ||
+                 (name.find("BMG") != std::string::npos);
+        is_xe2 = is_bmg;
+    }
+    XmxUse u{grf && f16_xmx, grf && bf16_xmx, is_xe2, is_bmg};
     g_xmx_use[dev] = u;
+    return u;
+}
+
+bool use_xmx(const sycl::device& dev, const sycl::context& ctx, XmxType t) {
+    const XmxUse u = get_xmx_use(dev, ctx);
     return t == XmxType::f16 ? u.f16 : u.bf16;
 }
+
+#if STRATA_XMX_HAS_ESIMD
+template<bool BF16, int MT, int NT, int PF>
+struct EsimdGemmKernel {
+    const uint32_t* Au;
+    const uint32_t* Wu;
+    float* Y;
+    unsigned a_w, a_h, a_p;
+    unsigned b_w, b_h, b_p;
+    unsigned y_w, y_h, y_p;
+    int gmb, ntm, ntn, K;
+    float beta;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using namespace sycl::ext::intel::esimd;
+        constexpr int KTM = MT * 8, KTN = NT * 16;
+        constexpr auto PA = BF16 ? xmx::dpas_argument_type::bf16 : xmx::dpas_argument_type::fp16;
+        const int gid = (int)it.get_group(0);
+        const int grp = 4, per = grp * grp;
+        const int g = gid / per, r = gid % per;
+        const int mt = ((g % gmb) * grp + r / grp);
+        const int nt = ((g / gmb) * grp + r % grp);
+        if (mt >= ntm || nt >= ntn) return;
+        const int m0 = mt * KTM, n0 = nt * KTN;
+        simd<float, 128> acc[MT][NT];
+#pragma unroll
+        for (int i = 0; i < MT; ++i)
+#pragma unroll
+            for (int j = 0; j < NT; ++j) acc[i][j] = 0.0f;
+        for (int k = 0; k < K; k += 16) {
+            const int kd = k / 2;
+            simd<uint32_t, KTM * 8> a = load_2d<uint32_t, 8, KTM, 1, false, false>(Au, a_w, a_h, a_p, kd, m0);
+            simd<int, 128> b[NT];
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                simd<uint32_t, 128> bw = load_2d<uint32_t, 8, 16, 1, true, false>(Wu, b_w, b_h, b_p, kd, n0 + 16 * j);
+                b[j] = bw.template bit_cast_view<int>();
+            }
+            if constexpr (PF > 0) {
+                if (k + 16 * PF < K) {
+                    sycl::ext::oneapi::experimental::properties pfp{
+                        cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>};
+                    const int kp = (k + 16 * PF) / 2;
+                    prefetch_2d<uint32_t, 8, KTM, 1>(Au, a_w, a_h, a_p, kp, m0, pfp);
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) prefetch_2d<uint32_t, 8, 16, 1>(Wu, b_w, b_h, b_p, kp, n0 + 16 * j, pfp);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                simd<uint32_t, 64> au = a.template select<64, 1>(64 * i);
+                simd<int, 64> ai = au.template bit_cast_view<int>();
+#pragma unroll
+                for (int j = 0; j < NT; ++j)
+                    acc[i][j] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[i][j], b[j], ai);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                if (beta != 0.0f) {
+                    simd<float, 128> cur = load_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i);
+                    acc[i][j] = acc[i][j] + beta * cur;
+                }
+                store_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i, acc[i][j]);
+            }
+        }
+    }
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
+class Esimd16x32Bf16Tag;
+class Esimd16x32F16Tag;
+class Esimd32x32Bf16Tag;
+class Esimd32x32F16Tag;
+
+template<bool BF16, int MT, int NT, class Name>
+void launch_esimd(sycl::queue& q, const uint16_t* X, const uint16_t* W, float* Y,
+                  int64_t T, int64_t N, int64_t K, int64_t ldy, bool accumulate) {
+    constexpr int KTM = MT * 8, KTN = NT * 16;
+    const int ntm = (int)((T + KTM - 1) / KTM), ntn = (int)((N + KTN - 1) / KTN);
+    const int gmb = (ntm + 3) / 4, gnb = (ntn + 3) / 4;
+    const uint32_t* Au = reinterpret_cast<const uint32_t*>(X);
+    const uint32_t* Wu = reinterpret_cast<const uint32_t*>(W);
+    const unsigned a_w = (unsigned)K * 2u - 1u, a_h = (unsigned)T - 1u, a_p = (unsigned)K * 2u - 1u;
+    const unsigned b_w = (unsigned)K * 2u - 1u, b_h = (unsigned)N - 1u, b_p = (unsigned)K * 2u - 1u;
+    const unsigned y_w = (unsigned)N * 4u - 1u, y_h = (unsigned)T - 1u, y_p = (unsigned)ldy * 4u - 1u;
+    const float beta = accumulate ? 1.0f : 0.0f;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<Name>(
+            sycl::nd_range<1>((size_t)gmb * gnb * 16, 1),
+            EsimdGemmKernel<BF16, MT, NT, 2>{Au, Wu, Y, a_w, a_h, a_p, b_w, b_h, b_p, y_w, y_h, y_p, gmb, ntm, ntn, (int)K, beta});
+    });
+}
+
+struct TuneRule {
+    int dtype;      // -1 = any, 0 = f16, 1 = bf16
+    int64_t N;      // -1 = any
+    int64_t K;      // -1 = any
+    int64_t t_min;
+    int64_t t_max;
+    int variant;    // 0 = jm, 1 = esimd16, 2 = esimd32
+};
+
+struct TuneTableCache {
+    std::mutex mu;
+    std::string loaded_path;
+    std::vector<TuneRule> rules;
+};
+
+TuneTableCache& tune_table_cache() {
+    static TuneTableCache c;
+    return c;
+}
+
+// Lookup in STRATA_XMX_GEMM_TABLE (reloads automatically if env path changes).
+// Returns -1 if no rule matched (caller falls back to built-in policy).
+inline int lookup_tune_table(XmxType t, int64_t T, int64_t N, int64_t K) {
+    const char* path = std::getenv("STRATA_XMX_GEMM_TABLE");
+    if (!path || path[0] == '\0') return -1;
+
+    auto& cache = tune_table_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (cache.loaded_path != path) {
+        cache.loaded_path = path;
+        cache.rules.clear();
+        std::ifstream f(path);
+        if (f) {
+            std::string line;
+            while (std::getline(f, line)) {
+                size_t p = line.find_first_not_of(" \t\r\n");
+                if (p == std::string::npos || line[p] == '#') continue;
+                char dt_s[16] = {}, kern_s[32] = {};
+                long long rn = 0, rk = 0, t0 = 0, t1 = 0;
+                if (std::sscanf(line.c_str() + p, "%15s %lld %lld %lld %lld %31s",
+                                dt_s, &rn, &rk, &t0, &t1, kern_s) == 6) {
+                    int dt = -1;
+                    if (std::strcmp(dt_s, "f16") == 0 || std::strcmp(dt_s, "fp16") == 0) dt = 0;
+                    else if (std::strcmp(dt_s, "bf16") == 0) dt = 1;
+                    else if (std::strcmp(dt_s, "*") == 0 || std::strcmp(dt_s, "any") == 0) dt = -1;
+                    else continue;
+
+                    int var = -1;
+                    if (std::strcmp(kern_s, "jm") == 0 || std::strcmp(kern_s, "ours") == 0) var = 0;
+                    else if (std::strcmp(kern_s, "esimd16") == 0) var = 1;
+                    else if (std::strcmp(kern_s, "esimd32") == 0) var = 2;
+                    else continue;
+
+                    cache.rules.push_back(TuneRule{dt, (int64_t)rn, (int64_t)rk, (int64_t)t0, (int64_t)t1, var});
+                }
+            }
+            std::fprintf(stderr, "strata xmx_gemm: loaded %zu dispatch rules from %s\n",
+                         cache.rules.size(), path);
+        } else {
+            std::fprintf(stderr, "strata xmx_gemm: WARNING could not open STRATA_XMX_GEMM_TABLE=%s\n", path);
+        }
+    }
+
+    const int want_dt = (t == XmxType::bf16) ? 1 : 0;
+    for (const auto& r : cache.rules) {
+        if (r.dtype != -1 && r.dtype != want_dt) continue;
+        if (r.N != -1 && r.N != N) continue;
+        if (r.K != -1 && r.K != K) continue;
+        if (T >= r.t_min && T <= r.t_max) return r.variant;
+    }
+    return -1;
+}
+
+// Returns 0 = JM, 1 = ESIMD 16x32, 2 = ESIMD 32x32.
+inline int pick_esimd_variant(const XmxUse& u, XmxType t, int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    if (!u.is_xe2) return 0;
+    // Xe2 2D block-load hardware surface limits (width/pitch/height <= 2^24 bytes/rows)
+    if (K * 2 > (1LL << 24) || ldy * 4 > (1LL << 24) || T > (1LL << 24) || N > (1LL << 24)) return 0;
+
+    enum class Mode { Auto, Hybrid, Jm, Esimd16, Esimd32 };
+    Mode mode = Mode::Auto;
+    if (const char* v = std::getenv("STRATA_XMX_GEMM_MODE"); v && v[0] != '\0') {
+        if (std::strcmp(v, "jm") == 0)           mode = Mode::Jm;
+        else if (std::strcmp(v, "esimd16") == 0 || std::strcmp(v, "esimd") == 0) mode = Mode::Esimd16;
+        else if (std::strcmp(v, "esimd32") == 0) mode = Mode::Esimd32;
+        else if (std::strcmp(v, "hybrid") == 0)  mode = Mode::Hybrid;
+    } else if (const char* e = std::getenv("STRATA_DENSE_GEMM_ESIMD"); e && e[0] != '\0') {
+        if (e[0] == '0')      mode = Mode::Jm;
+        else if (e[0] == '1') mode = Mode::Esimd16;
+    }
+
+    if (mode == Mode::Jm)      return 0;
+    if (mode == Mode::Esimd16) return 1;
+    if (mode == Mode::Esimd32) return 2;
+
+    if (const int tbl = lookup_tune_table(t, T, N, K); tbl >= 0) {
+        return tbl;
+    }
+
+    if (mode == Mode::Auto && !u.is_bmg) return 0;
+
+    int64_t max_t = 256;
+    if (const char* v = std::getenv("STRATA_XMX_GEMM_ESIMD_MAX_T"); v && v[0] != '\0') {
+        max_t = std::strtoll(v, nullptr, 10);
+    }
+    int64_t narrow_n = 640;
+    if (const char* v = std::getenv("STRATA_XMX_GEMM_ESIMD_NARROW_N"); v && v[0] != '\0') {
+        narrow_n = std::strtoll(v, nullptr, 10);
+    }
+
+    if (T <= max_t)    return 1;  // ESIMD 16x32 (1.5x faster on B580 for T <= 256)
+    if (N <= narrow_n) return 2;  // ESIMD 32x32 (narrow-N winner on B580 for T > 256)
+    return 0;                     // Native joint_matrix 32x64/SG (1.4x faster on B580 for T >= 384, N > 640)
+}
+#endif
 
 template<int SG>
 sycl::event rows_kernel(sycl::queue& q, bool half, const uint16_t* X, const uint16_t* W, float* Y, int64_t T,
@@ -342,10 +595,24 @@ void xmx_gemm(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_t
         return;
     }
     sycl::queue* q = stream ? static_cast<sycl::queue*>(stream) : &default_queue();
-    if (!use_xmx(q->get_device(), q->get_context(), t)) {
+    const XmxUse u = get_xmx_use(q->get_device(), q->get_context());
+    if (!(t == XmxType::f16 ? u.f16 : u.bf16)) {
         gemm_rows(t, X, W, Y, T, N, K, ldy, stream, accumulate);
         return;
     }
+#if STRATA_XMX_HAS_ESIMD
+    const int es_var = pick_esimd_variant(u, t, T, N, K, ldy);
+    if (es_var == 1) {
+        if (t == XmxType::bf16) launch_esimd<true, 2, 2, Esimd16x32Bf16Tag>(*q, X, W, Y, T, N, K, ldy, accumulate);
+        else                    launch_esimd<false, 2, 2, Esimd16x32F16Tag>(*q, X, W, Y, T, N, K, ldy, accumulate);
+        return;
+    }
+    if (es_var == 2) {
+        if (t == XmxType::bf16) launch_esimd<true, 4, 2, Esimd32x32Bf16Tag>(*q, X, W, Y, T, N, K, ldy, accumulate);
+        else                    launch_esimd<false, 4, 2, Esimd32x32F16Tag>(*q, X, W, Y, T, N, K, ldy, accumulate);
+        return;
+    }
+#endif
     if (accumulate) {
         if (t == XmxType::bf16) {
             launch<bf16_t, 128, 256, true>(*q, reinterpret_cast<const bf16_t*>(X),

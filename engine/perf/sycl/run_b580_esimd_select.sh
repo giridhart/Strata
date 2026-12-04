@@ -208,8 +208,9 @@ log "SUMMARY OF 48-LAYER WEIGHTED TOTALS (from $OUT_LOG):"
 log "========================================================================"
 grep -E "^# BUILD & RUN:|Qwen3\.8-Flash-Next Dense GEMM Selector|48-LAYER WEIGHTED TOTAL|RESULT:" "$OUT_LOG" || true
 if command -v python3 >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/analyze_esimd_select.py" ]]; then
+  TUNE_TABLE="${OUT_LOG%.log}_xmx_tune.txt"
   echo ""
-  python3 "$SCRIPT_DIR/analyze_esimd_select.py" "$OUT_LOG" || true
+  python3 "$SCRIPT_DIR/analyze_esimd_select.py" "$OUT_LOG" --emit-table "$TUNE_TABLE" || true
 fi
 echo ""
 echo "Done. Full results saved to: $OUT_LOG"
