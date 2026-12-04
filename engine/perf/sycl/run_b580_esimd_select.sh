@@ -207,5 +207,9 @@ log "========================================================================"
 log "SUMMARY OF 48-LAYER WEIGHTED TOTALS (from $OUT_LOG):"
 log "========================================================================"
 grep -E "^# BUILD & RUN:|Qwen3\.8-Flash-Next Dense GEMM Selector|48-LAYER WEIGHTED TOTAL|RESULT:" "$OUT_LOG" || true
+if command -v python3 >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/analyze_esimd_select.py" ]]; then
+  echo ""
+  python3 "$SCRIPT_DIR/analyze_esimd_select.py" "$OUT_LOG" || true
+fi
 echo ""
 echo "Done. Full results saved to: $OUT_LOG"

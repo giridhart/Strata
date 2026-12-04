@@ -90,7 +90,7 @@ inline void rope_cs(double inv, int32_t pos, float& c, float& s) {
 }
 
 // ---- norm + rope of one (row, head), 128 work-items: out = rope(rmsnorm(in) * gamma)
-inline float head_norm(const nd_item<2>& it, const sycl::local_accessor<float, 1>& red, float x, float eps) {
+inline float head_norm(const nd_item<2>& it, const sycl::local_accessor<float, 1>& red, float x, float /*eps*/) {
     const sycl::sub_group sg = it.get_sub_group();
     const int d = (int) it.get_local_id(1);
     float ss = x * x;

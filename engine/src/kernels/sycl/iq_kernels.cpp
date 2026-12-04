@@ -3449,10 +3449,10 @@ inline sycl::int2 load8_a2v(const uint8_t* p) {
 
 struct MultiW { int w[8]; int a = 0, b = 0; float d = 0.f; };
 
-template <int TY> struct IqFast { static constexpr bool has = false; };
+template <int TY> struct IqFast { [[maybe_unused]] static constexpr bool has = false; };
 
 template <> struct IqFast<16> {   // iq2_xxs
-    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq2_xxs);
+    [[maybe_unused]] static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq2_xxs);
     inline static void prep(const uint8_t* blk, int iqs, MultiW& m) { prep_t<false>(blk, iqs, m, nullptr); }
     template <bool TS, bool V2 = false, bool SM = false>
     inline static void prep_t(const uint8_t* blk, int iqs, MultiW& m, const uint64_t* tab) {
@@ -3495,7 +3495,7 @@ template <> struct IqFast<16> {   // iq2_xxs
 };
 
 template <> struct IqFast<17> {   // iq2_xs
-    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq2_xs);
+    [[maybe_unused]] static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq2_xs);
     inline static void prep(const uint8_t* blk, int iqs, MultiW& m) {
         const block_iq2_xs* bq2 = (const block_iq2_xs*) blk;
         const sycl::int2 qq = load8_a2((const uint8_t*) bq2->qs + 4 * iqs);
@@ -3521,7 +3521,7 @@ template <> struct IqFast<17> {   // iq2_xs
 };
 
 template <> struct IqFast<18> {   // iq3_xxs
-    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq3_xxs);
+    [[maybe_unused]] static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq3_xxs);
     inline static void prep(const uint8_t* blk, int iqs, MultiW& m) {
         const block_iq3_xxs* bq3 = (const block_iq3_xxs*) blk;
         const sycl::int2 qq = load8_a2(bq3->qs + 4 * iqs);
@@ -3546,7 +3546,7 @@ template <> struct IqFast<18> {   // iq3_xxs
 };
 
 template <> struct IqFast<21> {   // iq3_s
-    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq3_s);
+    [[maybe_unused]] static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq3_s);
     inline static void prep(const uint8_t* blk, int iqs, MultiW& m) {
         const block_iq3_s* bq3 = (const block_iq3_s*) blk;
         const sycl::int2 qq = load8_a2(bq3->qs + 4 * iqs);
@@ -3574,7 +3574,7 @@ template <> struct IqFast<21> {   // iq3_s
 };
 
 template <> struct IqFast<22> {   // iq2_s
-    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq2_s);
+    [[maybe_unused]] static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq2_s);
     inline static void prep(const uint8_t* blk, int iqs, MultiW& m) { prep_t<false>(blk, iqs, m, nullptr); }
     template <bool TS>
     inline static void prep_t(const uint8_t* blk, int iqs, MultiW& m, const uint64_t* tab) {
@@ -3611,7 +3611,7 @@ template <> struct IqFast<22> {   // iq2_s
 };
 
 template <> struct IqFast<42> {   // q2_0 (down)
-    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_q2_0);
+    [[maybe_unused]] static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_q2_0);
     inline static void prep(const uint8_t* blk, int iqs, MultiW& m) {
         const block_q2_0* bq = (const block_q2_0*) blk;
         const sycl::int2 qq = load8_a2(bq->qs + 8 * iqs);
@@ -3638,7 +3638,7 @@ template <> struct IqFast<42> {   // q2_0 (down)
 };
 
 template <> struct IqFast<20> {   // iq4_nl (down)
-    static constexpr bool has = true; static constexpr int NW = 4, BS = sizeof(block_iq4_nl);
+    [[maybe_unused]] static constexpr bool has = true; static constexpr int NW = 4, BS = sizeof(block_iq4_nl);
     inline static void prep(const uint8_t* blk, int iqs, MultiW& m) {
         const block_iq4_nl* bq4 = (const block_iq4_nl*) blk;
         const sycl::int2 qq = load8_a2(bq4->qs + 4 * iqs);
@@ -4483,7 +4483,7 @@ struct GridOf<29> {
     static const T* src() { return reinterpret_cast<const T*>(iq1s_grid_gpu); }
 };
 
-inline int nib_mask(uint32_t n) {
+[[maybe_unused]] inline int nib_mask(uint32_t n) {
     const uint32_t b = ((n & 0xFu) * 0x204081u) & 0x01010101u;
     return (int)((b << 8) - b);
 }

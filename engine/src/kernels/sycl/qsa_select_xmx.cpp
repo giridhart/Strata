@@ -255,13 +255,28 @@ bool qsa_block_scores_xmx(const QsaSelectXmx& x, const float* dead, const float*
     const int nqi = (int) nq, act = (int) active_blocks;
     const int ntm = (int) ((active_blocks + TMv - 1) / TMv), ntn = (int) ((nq * IDX_HEADS + TNv - 1) / TNv);
     const size_t gm = (size_t) round_up(ntm, WMv), gn = (size_t) round_up(ntn, WNv);
-    auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    struct ScoreTileKernel {
+        const half* keys;
+        const float* kinv;
+        const half* qrows;
+        const float* qinv;
+        const int32_t* steps;
+        int nqi;
+        int act;
+        int64_t max_blocks;
+        float* scores;
+        void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+            score_tile<TMv, TNv>(keys, kinv, qrows, qinv, steps, nqi, act, max_blocks,
+                                 scores, (int) it.get_global_id(0), (int) it.get_global_id(1));
+        }
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+        }
+    };
     q->submit([&](sycl::handler& h) {
-        h.parallel_for<ScoreTileTag<TMv, TNv>>(sycl::nd_range<2>(sycl::range<2>(gm, gn), sycl::range<2>(WMv, WNv)), props,
-                                               [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-                                                   score_tile<TMv, TNv>(keys, kinv, qrows, qinv, steps, nqi, act, max_blocks,
-                                                                        scores, (int) it.get_global_id(0), (int) it.get_global_id(1));
-                                               });
+        h.parallel_for<ScoreTileTag<TMv, TNv>>(
+            sycl::nd_range<2>(sycl::range<2>(gm, gn), sycl::range<2>(WMv, WNv)),
+            ScoreTileKernel{keys, kinv, qrows, qinv, steps, nqi, act, max_blocks, scores});
     });
     return true;
 }

@@ -177,12 +177,83 @@ class BenchPkBf16;
 // Upstream v0.2.25 ESIMD 2D-Block-Load GEMM (16x32 and 32x32 variants, PF=2, 4x4 swizzle)
 // -----------------------------------------------------------------------------
 #if BENCH_HAS_ESIMD
+template <bool BF16, int MT, int NT, int PF>
+struct EsimdGemmKernel {
+    const uint32_t* Au;
+    const uint32_t* Wu;
+    float* Y;
+    unsigned a_w, a_h, a_p;
+    unsigned b_w, b_h, b_p;
+    unsigned y_w, y_h, y_p;
+    int gmb, ntm, ntn, K;
+    float beta;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using namespace sycl::ext::intel::esimd;
+        constexpr int TM = MT * 8, TN = NT * 16;
+        constexpr auto PA = BF16 ? xmx::dpas_argument_type::bf16 : xmx::dpas_argument_type::fp16;
+        const int gid = (int)it.get_group(0);
+        const int grp = 4, per = grp * grp;
+        const int g = gid / per, r = gid % per;
+        const int mt = ((g % gmb) * grp + r / grp);
+        const int nt = ((g / gmb) * grp + r % grp);
+        if (mt >= ntm || nt >= ntn) return;
+        const int m0 = mt * TM, n0 = nt * TN;
+        simd<float, 128> acc[MT][NT];
+#pragma unroll
+        for (int i = 0; i < MT; ++i)
+#pragma unroll
+            for (int j = 0; j < NT; ++j) acc[i][j] = 0.0f;
+        for (int k = 0; k < K; k += 16) {
+            const int kd = k / 2;
+            simd<uint32_t, TM * 8> a = load_2d<uint32_t, 8, TM, 1, false, false>(Au, a_w, a_h, a_p, kd, m0);
+            simd<int, 128> b[NT];
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                simd<uint32_t, 128> bw = load_2d<uint32_t, 8, 16, 1, true, false>(Wu, b_w, b_h, b_p, kd, n0 + 16 * j);
+                b[j] = bw.template bit_cast_view<int>();
+            }
+            if constexpr (PF > 0) {
+                if (k + 16 * PF < K) {
+                    sycl::ext::oneapi::experimental::properties pfp{
+                        cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>};
+                    const int kp = (k + 16 * PF) / 2;
+                    prefetch_2d<uint32_t, 8, TM, 1>(Au, a_w, a_h, a_p, kp, m0, pfp);
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) prefetch_2d<uint32_t, 8, 16, 1>(Wu, b_w, b_h, b_p, kp, n0 + 16 * j, pfp);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                simd<uint32_t, 64> au = a.template select<64, 1>(64 * i);
+                simd<int, 64> ai = au.template bit_cast_view<int>();
+#pragma unroll
+                for (int j = 0; j < NT; ++j)
+                    acc[i][j] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[i][j], b[j], ai);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                if (beta != 0.0f) {
+                    simd<float, 128> cur = load_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i);
+                    acc[i][j] = acc[i][j] + beta * cur;
+                }
+                store_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i, acc[i][j]);
+            }
+        }
+    }
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
 template <bool BF16, int MT, int NT, int PF, class Name>
 void launch_upstream_esimd(sycl::queue& q, const uint16_t* W, int lda, const uint16_t* X, int ldx,
                            float* Y, int ldy, int N, int Tn, int K, float beta) {
-    namespace es = sycl::ext::intel::esimd;
     constexpr int TM = MT * 8, TN = NT * 16;
-    constexpr auto PA = BF16 ? es::xmx::dpas_argument_type::bf16 : es::xmx::dpas_argument_type::fp16;
     const int ntm = (Tn + TM - 1) / TM, ntn = (N + TN - 1) / TN;
     const int gmb = (ntm + 3) / 4, gnb = (ntn + 3) / 4;
     const uint32_t* Au = reinterpret_cast<const uint32_t*>(X);
@@ -190,63 +261,10 @@ void launch_upstream_esimd(sycl::queue& q, const uint16_t* W, int lda, const uin
     const unsigned a_w = (unsigned)K * 2 - 1, a_h = (unsigned)Tn - 1, a_p = (unsigned)ldx * 2 - 1;
     const unsigned b_w = (unsigned)K * 2 - 1, b_h = (unsigned)N - 1, b_p = (unsigned)lda * 2 - 1;
     const unsigned y_w = (unsigned)N * 4 - 1, y_h = (unsigned)Tn - 1, y_p = (unsigned)ldy * 4 - 1;
-    auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
     q.submit([&](sycl::handler& h) {
-        h.parallel_for<Name>(sycl::nd_range<1>((size_t)gmb * gnb * 16, 1), props,
-            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-                using namespace sycl::ext::intel::esimd;
-                const int gid = (int)it.get_group(0);
-                const int grp = 4, per = grp * grp;
-                const int g = gid / per, r = gid % per;
-                const int mt = ((g % gmb) * grp + r / grp);
-                const int nt = ((g / gmb) * grp + r % grp);
-                if (mt >= ntm || nt >= ntn) return;
-                const int m0 = mt * TM, n0 = nt * TN;
-                simd<float, 128> acc[MT][NT];
-#pragma unroll
-                for (int i = 0; i < MT; ++i)
-#pragma unroll
-                    for (int j = 0; j < NT; ++j) acc[i][j] = 0.0f;
-                for (int k = 0; k < K; k += 16) {
-                    const int kd = k / 2;
-                    simd<uint32_t, TM * 8> a = load_2d<uint32_t, 8, TM, 1, false, false>(Au, a_w, a_h, a_p, kd, m0);
-                    simd<int, 128> b[NT];
-#pragma unroll
-                    for (int j = 0; j < NT; ++j) {
-                        simd<uint32_t, 128> bw = load_2d<uint32_t, 8, 16, 1, true, false>(Wu, b_w, b_h, b_p, kd, n0 + 16 * j);
-                        b[j] = bw.template bit_cast_view<int>();
-                    }
-                    if constexpr (PF > 0) {
-                        if (k + 16 * PF < K) {
-                            sycl::ext::oneapi::experimental::properties pfp{
-                                cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>};
-                            const int kp = (k + 16 * PF) / 2;
-                            prefetch_2d<uint32_t, 8, TM, 1>(Au, a_w, a_h, a_p, kp, m0, pfp);
-#pragma unroll
-                            for (int j = 0; j < NT; ++j) prefetch_2d<uint32_t, 8, 16, 1>(Wu, b_w, b_h, b_p, kp, n0 + 16 * j, pfp);
-                        }
-                    }
-#pragma unroll
-                    for (int i = 0; i < MT; ++i) {
-                        simd<uint32_t, 64> au = a.template select<64, 1>(64 * i);
-                        simd<int, 64> ai = au.template bit_cast_view<int>();
-#pragma unroll
-                        for (int j = 0; j < NT; ++j)
-                            acc[i][j] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[i][j], b[j], ai);
-                    }
-                }
-#pragma unroll
-                for (int i = 0; i < MT; ++i) {
-#pragma unroll
-                    for (int j = 0; j < NT; ++j) {
-                        if (beta != 0.0f) {
-                            simd<float, 128> cur = load_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i);
-                            acc[i][j] = acc[i][j] + beta * cur;
-                        }
-                        store_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i, acc[i][j]);
-                    }
-                }
-            });
+        h.parallel_for<Name>(
+            sycl::nd_range<1>((size_t)gmb * gnb * 16, 1),
+            EsimdGemmKernel<BF16, MT, NT, PF>{Au, Wu, Y, a_w, a_h, a_p, b_w, b_h, b_p, y_w, y_h, y_p, gmb, ntm, ntn, K, beta});
     });
 }
 

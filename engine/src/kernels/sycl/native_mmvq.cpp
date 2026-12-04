@@ -2286,6 +2286,28 @@ void native_mmvq_kreg_kernel(const typename F::Block* __restrict__ w, const Q81B
 }
 
 template <typename F, int NCOLS, int R, int GRF>
+struct KregKernel {
+    const typename F::Block* w;
+    const Q81Block* x;
+    float* y;
+    int n_in;
+    int n_out;
+    sycl::local_accessor<float, 1> slm;
+    void operator()(sycl::nd_item<1>) const {
+        native_mmvq_kreg_kernel<F, NCOLS, R>(w, x, y, n_in, n_out, slm.get_multi_ptr<sycl::access::decorated::no>().get());
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        if constexpr (GRF == 256)
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<256>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+        else
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+};
+
+template <typename F, int NCOLS, int R, int GRF>
 void launch_kreg(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, sycl::queue* s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -2300,14 +2322,8 @@ void launch_kreg(const void* weights, const void* x_q8_1, float* y, int n_in, in
     }
     s->submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> slm(sycl::range<1>(2 * nsg * P + F::kTableWords), h);
-        auto k = [=](sycl::nd_item<1>) [[sycl::reqd_sub_group_size(16)]] {
-            native_mmvq_kreg_kernel<F, NCOLS, R>(w, x, y, n_in, n_out, slm.get_multi_ptr<sycl::access::decorated::no>().get());
-        };
         const sycl::nd_range<1> nr(std::size_t(groups) * L, L);
-        if constexpr (GRF == 256)
-            h.parallel_for(nr, sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>}, k);
-        else
-            h.parallel_for(nr, k);
+        h.parallel_for(nr, KregKernel<F, NCOLS, R, GRF>{w, x, y, n_in, n_out, slm});
     });
 }
 
