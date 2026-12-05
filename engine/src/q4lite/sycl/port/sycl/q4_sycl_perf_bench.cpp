@@ -69,7 +69,7 @@ const TrunkShape kQwen4TrunkShapes[] = {
     {"shexp_gu",  512,  2048, 80},
     {"shexp_dn",  2048, 512,  40},
     {"qsa_kv",    512,  2048, 20},
-    {"qsa_ixqk",  512,  2048, 10},
+    {"qsa_ixqk",  640,  2048, 10},  // (ix_heads + ix_kv_heads) * ix_dim = (4 + 1) * 128
     {"ple_val",   2048, 2048, 1},
 };
 

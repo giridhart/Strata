@@ -327,6 +327,7 @@ static const ModelShape kQ4LiteShapes[] = {
     {"hc_up",           8192,   256, 81},
     {"shexp_gate/up",    512,  2048, 80},
     {"shexp_down",      2048,   512, 40},
+    {"moe_gu (fp16)",   1024,  2048, 40},  // dequant+FP16 routed expert gate+up fallback (kFF2 x N)
     {"qsa_kv/idx_q",     512,  2048, 30},  // 20 QSA k/v + 10 QSA idx_q
     {"moe_router",       256,  2048, 40},
     {"qsa_idx_k",        128,  2048, 10},

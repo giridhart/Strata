@@ -424,7 +424,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
         return false;
     }
-    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != 10 || g.ssm_state_size != 128 ||
+    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) ||
+        ss.k != (int)strata::core::kCompiledGeometry.n_expert_used || g.ssm_state_size != 128 ||
         g.ssm_d_conv != 4) {
         err = "verify: geometry differs from the artifact's";
         return false;
@@ -1324,19 +1325,20 @@ bool Verifier::record_layer_pre(int T, size_t sidx, int grp, sycl::queue* cs, st
                                           NE, n, cs);
                 loop_lora_add(mixed_ + (size_t)tb * N, (int)N, logits_ + (size_t)tb * NE, (int)NE, pass, l,
                               LoopTarget::kMoeGate, n, cs);
-                if (native_router_enabled() && NE == 512 && K == 10)
-                    native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                if (native_router_enabled() && native_router_topk_supported((int)NE, (int)K))
+                    native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int)NE, (int)K, n, cs);
                 else
                     router_top10(logits_ + tb * NE, n, (int)NE, (int)K, ids_ + tb * K, w_ + tb * K, cs);
             } catch (const std::exception& e) {
                 err = "verify router (loop): " + std::string(e.what());
                 return false;
             }
-        } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
+        } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
+                   native_router_topk_supported((int)NE, (int)K)) {
             try {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*)w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int)NE, (int)K, n, cs);
             } catch (const std::exception& e) {
                 err = "verify router: " + std::string(e.what());
                 return false;
@@ -1352,7 +1354,8 @@ bool Verifier::record_layer_pre(int T, size_t sidx, int grp, sycl::queue* cs, st
         VDBG("layer_pre (l=%lld, grp=%d): router done\n", (long long)l, grp);
         progress_beat();
         const float route_prior = g_route_prior(cs);
-        if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
+        if (route_prior > 0.0f && NE == strata::core::kCompiledGeometry.n_expert &&
+            K == strata::core::kCompiledGeometry.n_expert_used && hits_.d_res != nullptr) {
             VDBG("layer_pre (l=%lld, grp=%d): route_prior_top10\n", (long long)l, grp);
             route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K,
                               n, cs);

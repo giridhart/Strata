@@ -704,10 +704,10 @@ bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
     //      LEDGER L41 -> L42.
     project_bf16(x, b.x_bf16, (const uint16_t*)w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
     // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
-    // the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
-    if (native_router_enabled() && g.n_expert == 512 && k == 10) {
+    // the native fused router supports canonical 512x10 (Flash-Next) and 256x8 (q4_lite); anything else takes the generic top-k kernel
+    if (native_router_enabled() && native_router_topk_supported((int)g.n_expert, (int)k)) {
         try {
-            native_router_top10(b.logits, b.ids, b.weights, stream);
+            native_router_topk(b.logits, b.ids, b.weights, (int)g.n_expert, (int)k, 1, stream);
         } catch (const std::exception& error) {
             err = v.name("router") + ": " + error.what();
             return false;
