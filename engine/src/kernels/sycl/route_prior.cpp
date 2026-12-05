@@ -4,6 +4,7 @@
 // an expert already in VRAM gets a `lambda` bonus on its logit. The SELECTION uses the biased logits; the WEIGHTS stay
 // the router's (softmax over the 512 unbiased logits), renormalised over the 10 picked like the native router.
 #include <sycl/sycl.hpp>
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/route_prior.hpp"
 
 #include <cfloat>
@@ -20,19 +21,24 @@ inline float wmax(float v, const sycl::sub_group& sg) {
     return sycl::reduce_over_group(sg, v, sycl::maximum<float>());
 }
 
-// One subgroup (32 lanes) per token; 512 experts = 16 values per lane
+// One subgroup (32 lanes) per token; NE experts = PER_LANE values per lane (512->16 Flash-Next, 256->8 q4_lite)
+constexpr int kRpExperts = strata::core::kCompiledGeometry.n_expert;
+constexpr int kRpUsed = strata::core::kCompiledGeometry.n_expert_used;
+constexpr int kRpPerLane = kRpExperts / 32;
+static_assert(kRpExperts % 32 == 0 && kRpPerLane > 0 && kRpUsed <= 32, "route_prior geometry check");
+
 void route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__ res, float lambda,
                    int32_t* __restrict__ ids, float* __restrict__ weights, const sycl::nd_item<1>& item) {
-    const float* lg = logits + (size_t)item.get_group(0) * 512;
-    int32_t* id = ids + (size_t)item.get_group(0) * 10;
-    float* w = weights + (size_t)item.get_group(0) * 10;
+    const float* lg = logits + (size_t)item.get_group(0) * kRpExperts;
+    int32_t* id = ids + (size_t)item.get_group(0) * kRpUsed;
+    float* w = weights + (size_t)item.get_group(0) * kRpUsed;
     const int lane = item.get_local_id(0);
     auto sg = item.get_sub_group();
 
-    float p[16], s[16];
+    float p[kRpPerLane], s[kRpPerLane];
     float mx = -std::numeric_limits<float>::infinity();
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < kRpPerLane; ++i) {
         p[i] = lg[lane + 32 * i];
         mx = sycl::fmax(mx, p[i]);
     }
@@ -40,7 +46,7 @@ void route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__
     float sum = 0.0f;
     const bool have_res = (res != nullptr);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < kRpPerLane; ++i) {
         const int e = lane + 32 * i;
         s[i] = p[i] + (have_res && res[e] >= 0 ? lambda : 0.0f);  // the selection score
         p[i] = sycl::exp(p[i] - mx);                  // router probability (unnormalised)
@@ -48,11 +54,11 @@ void route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__
     }
     (void)sum;
     float sel_p = 0.0f, sel_sum = 0.0f;
-    for (int rank = 0; rank < 10; ++rank) {
+    for (int rank = 0; rank < kRpUsed; ++rank) {
         float best = -std::numeric_limits<float>::max(), bp = 0.0f;
         int be = 1 << 30;
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < kRpPerLane; ++i) {
             if (s[i] > best) {
                 best = s[i];
                 be = lane + 32 * i;
@@ -77,7 +83,7 @@ void route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__
         }
         sel_sum += bp;  // the same on every lane
     }
-    if (lane < 10) w[lane] = sel_p / sycl::fmax(sel_sum, 1e-30f);
+    if (lane < kRpUsed) w[lane] = sel_p / sycl::fmax(sel_sum, 1e-30f);
 }
 
 }  // namespace

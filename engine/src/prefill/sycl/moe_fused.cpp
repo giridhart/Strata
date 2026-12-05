@@ -20,6 +20,7 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/moe_fused.hpp"
 
 #include <algorithm>
@@ -39,8 +40,9 @@ constexpr float MAGICF = 12582912.0f;
 // The Strata Q2_0 blob (moe_mmq.cu strata_q2_kernel, kernels.cu blob_dequant_kernel): gate/up codes [1280][640 B]
 // (rows interleaved: gate of feature f at row 2f, its up at 2f + 1), down codes [2560][160 B], gate/up scales
 // [1280][40] fp16, down scales [2560][10] fp16.
-constexpr size_t O_GU_CODES = 0, O_D_CODES = (size_t)1280 * 640, O_GU_SC = O_D_CODES + (size_t)2560 * 160,
-                 O_D_SC = O_GU_SC + (size_t)1280 * 40 * 2;
+constexpr int64_t MF_H = strata::core::kCompiledGeometry.n_embd, MF_FF = strata::core::kCompiledGeometry.n_ff;
+constexpr size_t O_GU_CODES = 0, O_D_CODES = (size_t)(2 * MF_FF) * (MF_H / 4), O_GU_SC = O_D_CODES + (size_t)MF_H * (MF_FF / 4),
+                 O_D_SC = O_GU_SC + (size_t)(2 * MF_FF) * (MF_H / 64) * 2;
 constexpr int THREADS = 512;  // 16 warps: 4 along the weight rows (64 each) x 4 along the tile rows (16 each)
 constexpr int WROWS = 256;    // weight rows per work item: 128 features of gate/up, or 256 outputs of down
 constexpr int STAGES = 4;     // cp.async pipeline depth, one 64-weight block of K per stage
@@ -282,7 +284,7 @@ void expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ a
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     constexpr int NKB = GU ? 40 : 10;        // 64-weight blocks along K
     constexpr int NFB = GU ? 5 : 10;         // weight-row blocks per tile
-    constexpr int CODE_LD = GU ? 640 : 160;  // code bytes per weight row
+    constexpr int CODE_LD = GU ? (int)(MF_H / 4) : (int)(MF_FF / 4);  // code bytes per weight row
     constexpr size_t O_CODES = GU ? O_GU_CODES : O_D_CODES, O_SC = GU ? O_GU_SC : O_D_SC;
     constexpr int ACT_LD = NKB * AB;  // bytes per activation row: 3200 (a token), 800 (a row's H)
     constexpr unsigned M2 = 0x03030303u;
@@ -475,7 +477,7 @@ void expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ a
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
                         const int r = nb0 + 8 * n + 2 * tig + (q & 1);
-                        if (r < nrows) dm[(size_t)(row0 + r) * 2560 + rbase + (q < 2 ? ra[i] : rb[i])] = acc[i][n][q];
+                        if (r < nrows) dm[(size_t)(row0 + r) * MF_H + rbase + (q < 2 ? ra[i] : rb[i])] = acc[i][n][q];
                     }
                 }
         }

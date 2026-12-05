@@ -36,6 +36,7 @@
 #define BENCH_HAS_ESIMD 0
 #endif
 
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
 
 #include <algorithm>
@@ -316,16 +317,39 @@ static const ModelShape kFlashNextShapes[] = {
     {"ple_key",          256,  2560, 48},
 };
 
+// Complete Qwen4-35B-A3B (q4_lite, 30 GDN + 10 QSA = 40 layers) dense GEMM shape mix
+static const ModelShape kQ4LiteShapes[] = {
+    {"qsa_q (gated)",   8192,  2048, 10},
+    {"gdn_qkv",         8192,  2048, 30},
+    {"gdn_z",           4096,  2048, 30},
+    {"gdn/qsa_out",     2048,  4096, 40},
+    {"hc_down",          256,  8192, 81},
+    {"hc_up",           8192,   256, 81},
+    {"shexp_gate/up",    512,  2048, 80},
+    {"shexp_down",      2048,   512, 40},
+    {"qsa_kv/idx_q",     512,  2048, 30},  // 20 QSA k/v + 10 QSA idx_q
+    {"moe_router",       256,  2048, 40},
+    {"qsa_idx_k",        128,  2048, 10},
+    {"gdn_ab (narrow)",   32,  2048, 60},  // 30 alpha + 30 beta
+    {"ple_val",         2048,  2048, 1},
+    {"ple_key",         8192,  2048, 1},
+};
+
 struct KernelStats {
     double ms = 0.0;
     double err = 0.0;
 };
 
-int run_dtype(sycl::queue& q, bool bf, int iters, const std::vector<int>& t_list) {
+int run_dtype(sycl::queue& q, bool bf, int iters, const std::vector<int>& t_list, bool q4_lite) {
     const auto xmx_t = bf ? strata::kernels::XmxType::bf16 : strata::kernels::XmxType::f16;
+    const char* model_label = q4_lite ? "Qwen4-35B-A3B (q4_lite, 40L)" : "Qwen3.8-Flash-Next (48L)";
+    const char* layer_col = q4_lite ? "x40L" : "x48L";
+    const ModelShape* shapes_ptr = q4_lite ? kQ4LiteShapes : kFlashNextShapes;
+    const size_t shapes_cnt = q4_lite ? (sizeof(kQ4LiteShapes) / sizeof(kQ4LiteShapes[0]))
+                                      : (sizeof(kFlashNextShapes) / sizeof(kFlashNextShapes[0]));
     std::printf("\n========================================================================================================================================\n");
-    std::printf("Qwen3.8-Flash-Next Dense GEMM Selector | Dtype: %s | native xmx_gemm path: %s | iters=%d\n",
-                bf ? "BF16" : "FP16", strata::kernels::gemm_path(xmx_t), iters);
+    std::printf("%s Dense GEMM Selector | Dtype: %s | native xmx_gemm path: %s | iters=%d\n",
+                model_label, bf ? "BF16" : "FP16", strata::kernels::gemm_path(xmx_t), iters);
     std::printf("========================================================================================================================================\n");
 
     std::mt19937 rng(7);
@@ -335,14 +359,15 @@ int run_dtype(sycl::queue& q, bool bf, int iters, const std::vector<int>& t_list
     for (int T : t_list) {
         std::printf("\n--- Prompt / Chunk Length T = %d (beta = 0.0) ---\n", T);
         std::printf("%-16s %5s %5s %4s | %14s | %14s | %14s | %14s | %-10s | %s\n",
-                    "Projection", "N", "K", "x48L",
+                    "Projection", "N", "K", layer_col,
                     "Ours xmx_gemm", "ESIMD 16x32", "ESIMD 32x32", "Packed-B 128",
                     "Winner", "MaxErr(O/16/32/P)");
         std::printf("%s\n", std::string(136, '-').c_str());
 
         double sum_ours = 0.0, sum_e16 = 0.0, sum_e32 = 0.0, sum_pk = 0.0, sum_oracle = 0.0;
 
-        for (const ModelShape& s : kFlashNextShapes) {
+        for (size_t si = 0; si < shapes_cnt; ++si) {
+            const ModelShape& s = shapes_ptr[si];
             const size_t nw = (size_t)s.N * s.K;
             const size_t nx = (size_t)T * s.K;
             const size_t ny = (size_t)T * s.N;
@@ -427,8 +452,8 @@ int run_dtype(sycl::queue& q, bool bf, int iters, const std::vector<int>& t_list
         }
 
         std::printf("%s\n", std::string(136, '-').c_str());
-        std::printf("48-LAYER WEIGHTED TOTAL (T=%d): Ours=%7.1fms | ESIMD16x32=%7.1fms (%.2fx) | ESIMD32x32=%7.1fms (%.2fx) | Packed-B=%7.1fms (%.2fx) | OracleHybrid=%7.1fms (%.2fx)\n",
-                    T, sum_ours,
+        std::printf("%d-LAYER WEIGHTED TOTAL (T=%d): Ours=%7.1fms | ESIMD16x32=%7.1fms (%.2fx) | ESIMD32x32=%7.1fms (%.2fx) | Packed-B=%7.1fms (%.2fx) | OracleHybrid=%7.1fms (%.2fx)\n",
+                    q4_lite ? 40 : 48, T, sum_ours,
                     sum_e16, (sum_e16 > 0.0 ? sum_ours / sum_e16 : 0.0),
                     sum_e32, (sum_e32 > 0.0 ? sum_ours / sum_e32 : 0.0),
                     sum_pk,  sum_ours / sum_pk,
@@ -437,14 +462,21 @@ int run_dtype(sycl::queue& q, bool bf, int iters, const std::vector<int>& t_list
 
     // Also verify beta = 1.0 (accumulate = true) on representative shapes (used by lo-plane / loop_adapter)
     std::printf("\n--- Accumulate (beta = 1.0) Parity & Speed Check (T = 512) ---\n");
-    const ModelShape acc_shapes[] = {
+    const ModelShape acc_shapes_fn[] = {
         {"hc_up (acc)",       10240,  320, 1},
         {"gdn/qsa_out (acc)",  2560, 6144, 1},
         {"ple_val (acc)",      2560, 2560, 1},
     };
+    const ModelShape acc_shapes_q4[] = {
+        {"hc_up (acc)",        8192,  256, 1},
+        {"gdn/qsa_out (acc)",  2048, 4096, 1},
+        {"ple_val (acc)",      2048, 2048, 1},
+    };
+    const ModelShape* acc_shapes = q4_lite ? acc_shapes_q4 : acc_shapes_fn;
     const int Tacc = 512;
     const float kInitY = 1.25f;
-    for (const ModelShape& s : acc_shapes) {
+    for (int ai = 0; ai < 3; ++ai) {
+        const ModelShape& s = acc_shapes[ai];
         const size_t nw = (size_t)s.N * s.K, nx = (size_t)Tacc * s.K, ny = (size_t)Tacc * s.N;
         std::vector<uint16_t> hw(nw), hx(nx);
         for (auto& v : hw) { const float f = U(rng) * 0.1f; v = bf ? f2bf(f) : f2h(f); }
@@ -527,18 +559,25 @@ int main(int argc, char** argv) {
     const char* mode = (argc > 1) ? argv[1] : "both";
     const int iters = (argc > 2) ? std::max(1, std::atoi(argv[2])) : 10;
     const char* t_arg = (argc > 3) ? argv[3] : "standard";
+    const bool default_q4 = (strata::core::kCompiledGeometry.n_embd == 2048);
+    bool q4_lite = default_q4;
+    if (argc > 4) {
+        if (std::strcmp(argv[4], "q4_lite") == 0 || std::strcmp(argv[4], "qwen4") == 0) q4_lite = true;
+        else if (std::strcmp(argv[4], "flash_next") == 0) q4_lite = false;
+    }
     const std::vector<int> t_list = parse_t_list(t_arg);
 
     sycl::queue q{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order{}}};
-    std::printf("perf_esimd_dense_gemm: device = %s | preset = %s\n",
-                q.get_device().get_info<sycl::info::device::name>().c_str(), t_arg);
+    std::printf("perf_esimd_dense_gemm: device = %s | preset = %s | model = %s\n",
+                q.get_device().get_info<sycl::info::device::name>().c_str(), t_arg,
+                q4_lite ? "q4_lite" : "flash_next");
 
     int bad = 0;
     if (std::strcmp(mode, "bf16") == 0 || std::strcmp(mode, "both") == 0) {
-        bad += run_dtype(q, true, iters, t_list);
+        bad += run_dtype(q, true, iters, t_list, q4_lite);
     }
     if (std::strcmp(mode, "f16") == 0 || std::strcmp(mode, "both") == 0) {
-        bad += run_dtype(q, false, iters, t_list);
+        bad += run_dtype(q, false, iters, t_list, q4_lite);
     }
     std::printf("\nRESULT: %s (%d bad shapes)\n", bad == 0 ? "ALL OK" : "FAILED", bad);
     return bad == 0 ? 0 : 1;

@@ -172,3 +172,16 @@ if(STRATA_ENABLE_SYCL AND (STRATA_BUILD_TESTS OR STRATA_BUILD_PERF) AND EXISTS "
   target_include_directories(perf_esimd_dense_gemm PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(perf_esimd_dense_gemm PRIVATE strata_core strata_kernels)
 endif()
+
+if(STRATA_ENABLE_SYCL AND STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl/q4_lite_sycl_test.cpp")
+  add_executable(sycl_q4_lite_kernels_test tests/sycl/q4_lite_sycl_test.cpp)
+  target_include_directories(sycl_q4_lite_kernels_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(sycl_q4_lite_kernels_test PRIVATE strata_core strata_kernels)
+  add_test(NAME sycl_q4_lite_kernels_test COMMAND sycl_q4_lite_kernels_test)
+endif()
+
+if(STRATA_ENABLE_SYCL AND (STRATA_BUILD_TESTS OR STRATA_BUILD_PERF) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/perf/sycl/perf_q4_lite_kernels.cpp")
+  add_executable(perf_q4_lite_kernels perf/sycl/perf_q4_lite_kernels.cpp)
+  target_include_directories(perf_q4_lite_kernels PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(perf_q4_lite_kernels PRIVATE strata_core strata_kernels)
+endif()

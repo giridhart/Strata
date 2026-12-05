@@ -22,6 +22,7 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 
 #include "ggml.h"
@@ -51,7 +52,10 @@ constexpr int WLD = 80;  // bytes per decoded weight row of a stage: 64 int8 + 1
 constexpr int tile_rows(int ww) { return 256 / ww; }
 constexpr int weight_rows(int ww) { return 64 * ww; }
 constexpr int ASTAGES = 4;                       // cp.async depth of the activations (64 values of K a stage)
-constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;  // K of gate/up (n_embd) and of down (n_ff)
+constexpr int GU_ROWS_K = strata::core::kCompiledGeometry.n_embd;
+constexpr int D_ROWS_K = strata::core::kCompiledGeometry.n_ff;
+constexpr int GU_ROWS_N = 2 * D_ROWS_K;
+constexpr int D_ROWS_N = GU_ROWS_K;
 
 // the formats (ggml type ids)
 constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
@@ -380,7 +384,7 @@ void native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const u
     constexpr int TR = tile_rows(WW), WR = weight_rows(WW);
     constexpr int WT_BYTES = WR * WLD, WS_FLOATS = WR * 4, ACT_STAGE = TR * AB;
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;  // 64-value stages along K
-    constexpr int NFB = (GU ? 1280 : 2560) / WR;          // weight-row blocks per tile
+    constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;          // weight-row blocks per tile
     constexpr int ACT_LD = NS * AB;                       // bytes per activation row: 3200 (a token), 800 (a row's H)
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
@@ -623,7 +627,7 @@ void native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const u
                     for (int q = 0; q < 4; ++q) {
                         const int r = nb0 + 8 * n + 2 * tig + (q & 1);
                         if (r < nrows)
-                            dm[(size_t)(row0 + r) * 2560 + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] = acc[i][n][q];
+                            dm[(size_t)(row0 + r) * D_ROWS_N + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] = acc[i][n][q];
                     }
                 }
         }
@@ -786,8 +790,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
     // ones inside a larger item end at once
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
-    const unsigned g_gu = (unsigned)std::min<int64_t>(tiles * (1280 / weight_rows(ww)), (int64_t)d.sms * d.occ);
-    const unsigned g_d = (unsigned)std::min<int64_t>(tiles * (2560 / weight_rows(ww)), (int64_t)d.sms * d.occ);
+    const unsigned g_gu = (unsigned)std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t)d.sms * d.occ);
+    const unsigned g_d = (unsigned)std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t)d.sms * d.occ);
     switch (g.gu_type) {
         case T_IQ2_XXS:
             launch<T_IQ2_XXS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s);

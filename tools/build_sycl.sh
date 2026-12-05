@@ -19,6 +19,7 @@ export ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:0}"
 
 RECONFIGURE=false
 BUILD_TYPE="${BUILD_TYPE:-Release}"
+GEOMETRY="${GEOMETRY:-flash_next}"
 EXTRA_CXX_FLAGS=""
 TARGETS=()
 
@@ -34,6 +35,7 @@ Options:
                            -fno-omit-frame-pointer) for Intel VTune profiling
   --build-type TYPE        Specify CMake build type (Release, RelWithDebInfo, Debug)
                            (default: Release)
+  --geometry NAME          Model geometry header (flash_next or q4_lite, default: flash_next)
   -h, --help               Show this help message and exit
 
 Environment Variables:
@@ -70,6 +72,11 @@ while [[ $# -gt 0 ]]; do
             ;;
         --build-type)
             BUILD_TYPE="$2"
+            RECONFIGURE=true
+            shift 2
+            ;;
+        --geometry)
+            GEOMETRY="$2"
             RECONFIGURE=true
             shift 2
             ;;
@@ -122,6 +129,7 @@ if [[ ! -f "${BUILD_DIR}/Makefile" || "${RECONFIGURE}" == "true" ]]; then
         -DCMAKE_C_COMPILER=icx \
         -DCMAKE_CXX_COMPILER=icpx \
         -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+        -DSTRATA_GEOMETRY="${GEOMETRY}" \
         -DSTRATA_ENABLE_SYCL=ON \
         -DSTRATA_TARGET_XE2=ON \
         -DSTRATA_XMX_SG16=ON \

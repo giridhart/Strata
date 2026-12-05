@@ -1,6 +1,7 @@
 // src/prefill/sycl/moe_mmq.cpp - Pure SYCL 2020 MMQ & Direct Pointer-Table Expert MMQ implementation
 // for Intel Arc B580 / Xe2 microarchitecture.
 #include <sycl/sycl.hpp>
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/core/sycl_arch.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -232,22 +233,24 @@ void copy16_group_kernel(GroupArgs ga, int first, int n, int64_t na, int64_t nc,
 
 void strata_q2_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu, uint16_t* __restrict__ dn) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
-    constexpr size_t O_D_CODES = (size_t)1280 * 640, O_GU_SC = O_D_CODES + (size_t)2560 * 160,
-                     O_D_SC = O_GU_SC + (size_t)1280 * 40 * 2;
+    constexpr int64_t MH = strata::core::kCompiledGeometry.n_embd, MFF = strata::core::kCompiledGeometry.n_ff;
+    constexpr int64_t MGU_R = 2 * MFF, MGU_RB = MH / 4, MD_RB = MFF / 4, MGU_SC = MH / 64, MD_SC = MFF / 64;
+    constexpr size_t O_D_CODES = (size_t)MGU_R * MGU_RB, O_GU_SC = O_D_CODES + (size_t)MH * MD_RB,
+                     O_D_SC = O_GU_SC + (size_t)MGU_R * MGU_SC * 2;
     const int64_t i = (int64_t)item_ct1.get_global_id(0);
-    const int64_t n_gu = 1280LL * 40, n_d = 2560LL * 10;
+    const int64_t n_gu = MGU_R * MGU_SC, n_d = MH * MD_SC;
     const uint8_t* codes;
     const uint16_t* scale;
     uint16_t* out;
     if (i < n_gu) {
-        const int64_t row = i / 40, b = i % 40;
-        codes = blob + row * 640 + b * 16;
-        scale = (const uint16_t*)(blob + O_GU_SC) + row * 40 + b;
+        const int64_t row = i / MGU_SC, b = i % MGU_SC;
+        codes = blob + row * MGU_RB + b * 16;
+        scale = (const uint16_t*)(blob + O_GU_SC) + row * MGU_SC + b;
         out = gu + i * 9;
     } else if (i < n_gu + n_d) {
-        const int64_t j = i - n_gu, row = j / 10, b = j % 10;
-        codes = blob + O_D_CODES + row * 160 + b * 16;
-        scale = (const uint16_t*)(blob + O_D_SC) + row * 10 + b;
+        const int64_t j = i - n_gu, row = j / MD_SC, b = j % MD_SC;
+        codes = blob + O_D_CODES + row * MD_RB + b * 16;
+        scale = (const uint16_t*)(blob + O_D_SC) + row * MD_SC + b;
         out = dn + j * 9;
     } else {
         return;
@@ -659,7 +662,9 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
 
 void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {
     sycl::queue* s = stream ? static_cast<sycl::queue*>(stream) : &default_queue();
-    s->parallel_for(sycl::nd_range<1>(sycl::range<1>(blocks(1280LL * 40 + 2560LL * 10) * 256), sycl::range<1>(256)),
+    constexpr int64_t n_tot = (2 * strata::core::kCompiledGeometry.n_ff) * (strata::core::kCompiledGeometry.n_embd / 64) +
+                              strata::core::kCompiledGeometry.n_embd * (strata::core::kCompiledGeometry.n_ff / 64);
+    s->parallel_for(sycl::nd_range<1>(sycl::range<1>(blocks(n_tot) * 256), sycl::range<1>(256)),
                     [=](sycl::nd_item<1>) { strata_q2_kernel(blob, (uint16_t*)gu_dst, (uint16_t*)d_dst); });
 }
 

@@ -1,5 +1,6 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 #include <sycl/sycl.hpp>
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/core/sycl_tuning.hpp"
 #include "strata/prefill/gdn_xe.hpp"
@@ -17,8 +18,11 @@
 namespace strata::prefill {
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC, LR = strata::core::kCompiledGeometry.hc_lr;
+constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;
+constexpr int64_t FFC = strata::core::kCompiledGeometry.n_ff;
+constexpr int S = strata::core::kCompiledGeometry.ssm_state_size, HK = strata::core::kCompiledGeometry.ssm_k_heads,
+              HV = strata::core::kCompiledGeometry.ssm_v_heads, C = strata::core::kCompiledGeometry.ssm_conv_channels;
 
 inline float warp_sum(float v) {
     return sycl::reduce_over_group(sycl::ext::oneapi::this_work_item::get_sub_group(), v, sycl::plus<float>());
@@ -766,32 +770,33 @@ adjust the code, or use smaller sub-group size to avoid high register pressure.
 */
 void blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu16, uint16_t* __restrict__ d16) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    constexpr size_t O_D_CODES = (size_t)1280 * 640, O_GU_SC = O_D_CODES + (size_t)2560 * 160,
-                     O_D_SC = O_GU_SC + (size_t)1280 * 40 * 2;
+    constexpr int64_t GU_ROWS = 2 * FFC, GU_RB = N / 4, D_RB = FFC / 4, GU_SC = N / 64, D_SC = FFC / 64;
+    constexpr size_t O_D_CODES = (size_t)GU_ROWS * GU_RB, O_GU_SC = O_D_CODES + (size_t)N * D_RB,
+                     O_D_SC = O_GU_SC + (size_t)GU_ROWS * GU_SC * 2;
     const int64_t i = (int64_t)item_ct1.get_group(2) * item_ct1.get_local_range(2) +
                       item_ct1.get_local_id(2);  // one thread per 4 weights (one code byte)
-    const int64_t n_gu = 1280LL * 640, n_d = 2560LL * 160;
+    const int64_t n_gu = GU_ROWS * GU_RB, n_d = (int64_t)N * D_RB;
     if (i < n_gu) {
-        const int64_t row = i / 640, byte = i % 640;
-        const uint8_t c = blob[row * 640 + byte];
-        const uint8_t* sp = blob + O_GU_SC + (size_t)(row * 40 + (byte * 4) / 64) * 2;
+        const int64_t row = i / GU_RB, byte = i % GU_RB;
+        const uint8_t c = blob[row * GU_RB + byte];
+        const uint8_t* sp = blob + O_GU_SC + (size_t)(row * GU_SC + (byte * 4) / 64) * 2;
         const float d =
             sycl::vec<sycl::half, 1>(sycl::bit_cast<sycl::half, unsigned short>((uint16_t)(sp[0] | (sp[1] << 8))))
                 .convert<float, sycl::rounding_mode::automatic>()[0];
-        uint16_t* o = gu16 + row * 2560 + byte * 4;
+        uint16_t* o = gu16 + row * N + byte * 4;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const float v = (float)(((c >> (2 * k)) & 3) - 1) * d;
             o[k] = HALF ? hf(v) : bf(v);
         }
     } else if (i < n_gu + n_d) {
-        const int64_t j = i - n_gu, row = j / 160, byte = j % 160;
-        const uint8_t c = blob[O_D_CODES + row * 160 + byte];
-        const uint8_t* sp = blob + O_D_SC + (size_t)(row * 10 + (byte * 4) / 64) * 2;
+        const int64_t j = i - n_gu, row = j / D_RB, byte = j % D_RB;
+        const uint8_t c = blob[O_D_CODES + row * D_RB + byte];
+        const uint8_t* sp = blob + O_D_SC + (size_t)(row * D_SC + (byte * 4) / 64) * 2;
         const float d =
             sycl::vec<sycl::half, 1>(sycl::bit_cast<sycl::half, unsigned short>((uint16_t)(sp[0] | (sp[1] << 8))))
                 .convert<float, sycl::rounding_mode::automatic>()[0];
-        uint16_t* o = d16 + row * 640 + byte * 4;
+        uint16_t* o = d16 + row * FFC + byte * 4;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const float v = (float)(((c >> (2 * k)) & 3) - 1) * d;
@@ -802,16 +807,16 @@ void blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict_
 void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t i = (int64_t)item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2);
-    if (i >= n * 640) return;
-    const int64_t r = i / 640, k = i % 640;
-    const float g = gu[r * 1280 + 2 * k], u = gu[r * 1280 + 2 * k + 1];
+    if (i >= n * FFC) return;
+    const int64_t r = i / FFC, k = i % FFC;
+    const float g = gu[r * (2 * FFC) + 2 * k], u = gu[r * (2 * FFC) + 2 * k + 1];
     h16[i] = hf_sat(g / (1.0f + sycl::native::exp(-g)) * u);
 }
 void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
                         int64_t n) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t i = (int64_t)item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2);
-    if (i >= n * 640) return;
+    if (i >= n * FFC) return;
     const float a = g[i];
     h16[i] = hf_sat(a / (1.0f + sycl::native::exp(-a)) * u[i]);
 }
@@ -1383,19 +1388,21 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
             [=](sycl::nd_item<3> /*item_ct1*/)
                 [[sycl::reqd_sub_group_size(32)]] { route_kernel<8>(logits, ids, weights, T); });
     else
-        strata::kernels::router_top10(logits, (int)T, (int)n_expert, 10, ids, weights, stream);
+        strata::kernels::router_top10(logits, (int)T, (int)n_expert, KU, ids, weights, stream);
     check("route");
 }
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
+    constexpr int64_t n_tot = (2 * FFC) * (N / 4) + (int64_t)N * (FFC / 4);
     static_cast<sycl::queue*>(stream)->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(1280LL * 640 + 2560LL * 160)) * sycl::range<3>(1, 1, 256),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(n_tot)) * sycl::range<3>(1, 1, 256),
                           sycl::range<3>(1, 1, 256)),
         [=](sycl::nd_item<3> /*item_ct1*/) { blob_dequant_kernel<false>(blob, gu16, down16); });
     check("blob_dequant");
 }
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
+    constexpr int64_t n_tot = (2 * FFC) * (N / 4) + (int64_t)N * (FFC / 4);
     static_cast<sycl::queue*>(stream)->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(1280LL * 640 + 2560LL * 160)) * sycl::range<3>(1, 1, 256),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(n_tot)) * sycl::range<3>(1, 1, 256),
                           sycl::range<3>(1, 1, 256)),
         [=](sycl::nd_item<3> /*item_ct1*/) { blob_dequant_kernel<true>(blob, gu16, down16); });
     check("blob_dequant_f16");
@@ -1403,14 +1410,14 @@ void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, voi
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream) {
     if (n <= 0) return;
     static_cast<sycl::queue*>(stream)->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(n * 640)) * sycl::range<3>(1, 1, 256),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(n * FFC)) * sycl::range<3>(1, 1, 256),
                           sycl::range<3>(1, 1, 256)),
         [=](sycl::nd_item<3> /*item_ct1*/) { swiglu_il_kernel(gu, h16, n); });
     check("swiglu_interleaved");
 }
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
     static_cast<sycl::queue*>(stream)->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(n * 640)) * sycl::range<3>(1, 1, 256),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(n * FFC)) * sycl::range<3>(1, 1, 256),
                           sycl::range<3>(1, 1, 256)),
         [=](sycl::nd_item<3> /*item_ct1*/) { swiglu_pair_kernel(g, u, h16, n); });
     check("swiglu_pair");

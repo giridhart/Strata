@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include <sycl/sycl.hpp>
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -31,7 +32,7 @@
 
 namespace strata::kernels {
 namespace {
-constexpr int N = 2560, H = 4, D = N * H, HISTORY = 9;
+constexpr int N = strata::core::kCompiledGeometry.n_embd, H = strata::core::kCompiledGeometry.hc, D = N * H, HISTORY = 9;
 
 
 void gate_kernel(const float* key, const float* query, float* gate, float scale, float* partials,

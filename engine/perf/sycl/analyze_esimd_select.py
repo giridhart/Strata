@@ -69,7 +69,7 @@ class RunSection:
 RE_MODE = re.compile(r"^#\s+BUILD\s+&\s+RUN:\s+(.+?)\s*$")
 RE_DEV = re.compile(r"^perf_esimd_dense_gemm:\s+device\s*=\s*(.+?)(?:\s*\|\s*preset\s*=.*)?$")
 RE_DTYPE = re.compile(
-    r"^Qwen3\.8-Flash-Next Dense GEMM Selector\s*\|\s*Dtype:\s*(\w+)\s*\|\s*native xmx_gemm path:\s*(\w+)\s*\|\s*iters=(\d+)"
+    r"^(?:Qwen3\.8-Flash-Next|Qwen4-35B-A3B\s*\([^)]*\))\s+Dense GEMM Selector\s*\|\s*Dtype:\s*(\w+)\s*\|\s*native xmx_gemm path:\s*(\w+)\s*\|\s*iters=(\d+)"
 )
 RE_T = re.compile(r"^---\s+Prompt\s*/\s*Chunk Length T\s*=\s*(\d+)")
 RE_ROW = re.compile(
@@ -81,7 +81,7 @@ RE_ROW = re.compile(
     r"(\S+)\s*\|\s*([0-9eE+./-]+)"
 )
 RE_TOTAL = re.compile(
-    r"^48-LAYER WEIGHTED TOTAL\s*\(T=(\d+)\):\s*"
+    r"^(?:40|48)-LAYER WEIGHTED TOTAL\s*\(T=(\d+)\):\s*"
     r"Ours=\s*([\d.]+)ms\s*\|\s*"
     r"ESIMD16x32=\s*([\d.]+)ms.*?\|\s*"
     r"ESIMD32x32=\s*([\d.]+)ms.*?\|\s*"

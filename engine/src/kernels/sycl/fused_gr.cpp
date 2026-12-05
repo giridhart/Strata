@@ -1,6 +1,15 @@
 // src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
 #include <sycl/sycl.hpp>
+#if __has_include(<sycl/ext/intel/esimd.hpp>)
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#define STRATA_GR_HAS_ESIMD 1
+#else
+#define STRATA_GR_HAS_ESIMD 0
+#endif
 #include "strata/core/emulate.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -21,15 +30,17 @@ static sycl::queue& default_queue() {
     return q;
 }
 
-constexpr int N = 2560;    // n_embd
-constexpr int HC = 4;      // streams
-constexpr int D = N * HC;  // 10240
-constexpr int LR = 320;    // hc_lr
+constexpr int N = strata::core::kCompiledGeometry.n_embd;    // 2560 Flash-Next, 2048 q4_lite
+constexpr int HC = strata::core::kCompiledGeometry.hc;       // 4 streams
+constexpr int D = N * HC;                                    // 10240 / 8192
+constexpr int LR = strata::core::kCompiledGeometry.hc_lr;    // 320 Flash-Next, 256 q4_lite
+static_assert(N % 512 == 0 && LR % 64 == 0 && LR >= 256 && LR <= 512,
+              "fused_gr: n_embd must be a multiple of 512 and hc_lr in 256..512 (step 64)");
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
-constexpr int DOWN_BLOCKS = LR / WARPS;  // 40 blocks of 8 rows; one more for the inject rows
+constexpr int DOWN_BLOCKS = LR / WARPS;  // 40 (Flash-Next) or 32 (q4_lite) blocks of 8 rows; +1 for inject
 constexpr int UP_COLS = 32;              // columns d per `up` block (x 4 streams = 128 rows)
-constexpr int UP_BLOCKS = N / UP_COLS;   // 80
+constexpr int UP_BLOCKS = N / UP_COLS;   // 80 (Flash-Next) or 64 (q4_lite)
 
 inline float warp_sum(float v) {
     auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
@@ -443,8 +454,8 @@ constexpr int UPM_BLOCKS = N / UPM_COLS;  // 160
 // `gr_up_kernel` for T tokens: each row of w_up read once; the T dots reduced by xor so every lane holds every
 // sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false, bool Q8 = false>
-void gr_up_multi_kernel(GrMulti m, float lo[8 /*kFusedGrMaxT*/][320 /*LR*/],
-                        float g[8 /*kFusedGrMaxT*/][4 /*HC*/][16 /*UPM_COLS*/]) {
+void gr_up_multi_kernel(GrMulti m, float lo[kFusedGrMaxT][LR],
+                        float g[kFusedGrMaxT][HC][UPM_COLS]) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
@@ -646,8 +657,8 @@ with your hardware vendor to find the total register size available and adjust
 the code, or use smaller sub-group size to avoid high register pressure.
 */
 void gr_up_v3_kernel(GrMulti m, const float* __restrict__ part, const float* __restrict__ ssg,
-                     float lo[8 /*kFusedGrMaxT*/][320 /*LR*/], float rsS[8 /*kFusedGrMaxT*/][4 /*HC*/],
-                     float g[8 /*kFusedGrMaxT*/][4 /*HC*/][16 /*UPM_COLS*/]) {
+                     float lo[kFusedGrMaxT][LR], float rsS[kFusedGrMaxT][HC],
+                     float g[kFusedGrMaxT][HC][UPM_COLS]) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
@@ -772,7 +783,7 @@ void gr_up_v3_kernel(GrMulti m, const float* __restrict__ part, const float* __r
 //    accumulates its chunks lane + 32 q in ascending order, as in the plain read with either tile.  Before sm_80
 //    (and on HIP) the staging is a plain copy: the same bits, only not asynchronous.
 constexpr int kHcPlain = 1, kHcSplit = 2, kHcStaged = 3;
-constexpr int H_TILE = 1280;  // staged tile: half a stream = 160 chunks of 8, 5 per lane
+constexpr int H_TILE = N / 2;  // staged tile: half a stream
 [[maybe_unused]] constexpr int HQ = H_TILE / 8 / 32;
 [[maybe_unused]] constexpr int N_HTILES = D / H_TILE;  // 8
 static_assert(N % H_TILE == 0, "a staged tile never straddles two streams");
@@ -928,20 +939,19 @@ void gr_norm_split_fast_kernel(GrMulti m, float* part, float& s_rs) {
         da.inject_out[k] = m.a[k].inject_out;
     }
     if (m.T == 1)
-        gr_down_multi_kernel<2560, 1, false>(da, smem_raw);
+        gr_down_multi_kernel<N, 1, false>(da, smem_raw);
     else if (m.T == 2)
-        gr_down_multi_kernel<2560, 2, false>(da, smem_raw);
+        gr_down_multi_kernel<N, 2, false>(da, smem_raw);
     else if (m.T == 3)
-        gr_down_multi_kernel<2560, 3, false>(da, smem_raw);
+        gr_down_multi_kernel<N, 3, false>(da, smem_raw);
     else if (m.T == 4)
-        gr_down_multi_kernel<2560, 4, false>(da, smem_raw);
+        gr_down_multi_kernel<N, 4, false>(da, smem_raw);
     else
-        gr_down_multi_kernel<2560, 0, false>(da, smem_raw);
+        gr_down_multi_kernel<N, 0, false>(da, smem_raw);
 }
 
 // The tokens a down kernel may carry in one launch on the current card, and the plain read's tile: the plain read
-// stages n_tok * TILEV floats (1280 on sm_75, 2560 elsewhere), staged two tiles of n_tok * H_TILE.  The shared-memory
-// opt-in is set here once per device (a per-DEVICE setting: a layer split runs these kernels on two cards).
+// stages n_tok * TILEV floats (N/2 on sm_75, N elsewhere), staged two tiles of n_tok * H_TILE.
 int down_chunk(bool staged, int* tile_out) {
     static bool attr = false;
     static int chunk = 0;
@@ -951,14 +961,14 @@ int down_chunk(bool staged, int* tile_out) {
         int optin = (int)default_queue().get_device().get_info<sycl::info::device::local_mem_size>();
         optin = strata::smem_optin_of(optin);
         const bool small_tile = false;
-        const int tv = small_tile ? 1280 : 2560;
+        const int tv = small_tile ? (N / 2) : N;
         tile = tv;
         int want = (int)(kFusedGrMaxT * tv * sizeof(float));
         if (optin > 0 && want > optin) want = optin;
         chunk = want / (int)(tv * sizeof(float));
         if (chunk < 1) chunk = 1;
         if (chunk > kFusedGrMaxT) chunk = kFusedGrMaxT;
-        const int per_tok_staged = 2 * 2 * 160 * (int)sizeof(sycl::float4);
+        const int per_tok_staged = 2 * 2 * (H_TILE / 8) * (int)sizeof(sycl::float4);
         int c_staged = optin > 0 ? (optin / per_tok_staged) : kFusedGrMaxT;
         if (c_staged < 1) c_staged = 1;
         if (c_staged > kFusedGrMaxT) c_staged = kFusedGrMaxT;
@@ -968,6 +978,104 @@ int down_chunk(bool staged, int* tile_out) {
     *tile_out = tile;
     return staged ? chunk_staged : chunk;
 }
+
+#if STRATA_GR_HAS_ESIMD
+// Xe2 ESIMD 2D-block-load fused GR up + apply + gated mix (zero SLM, zero barriers, LR=256/320, T=1..4)
+template <int E>
+struct GrUpEsimd2DKernel {
+    GrMulti m;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using namespace sycl::ext::intel::esimd;
+        namespace esm = sycl::ext::intel::experimental::esimd;
+        const int col0 = static_cast<int>(it.get_global_id(0)) * 16;
+        const auto* w32 = reinterpret_cast<const uint32_t*>(m.a[0].w_up);
+        constexpr unsigned w_w = static_cast<unsigned>(LR) * 2u - 1u;
+        constexpr unsigned w_h = static_cast<unsigned>(D) - 1u;
+        constexpr unsigned w_p = static_cast<unsigned>(LR) * 2u - 1u;
+
+        simd<float, 16> mixed_acc[E];
+#pragma unroll
+        for (int e = 0; e < E; ++e) mixed_acc[e] = 0.0f;
+
+        simd<float, 16> bo[E];
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            if (m.a[e].apply) bo[e] = block_load<float, 16>(m.a[e].bo_prev + col0);
+        }
+
+        // Load lo[e] once into registers (LR = 256 or 320 floats)
+        constexpr int kChunks = LR / 16;
+        for (int c = 0; c < HC; ++c) {
+            const int row0 = c * N + col0;
+            simd<float, 16> dot[E];
+#pragma unroll
+            for (int e = 0; e < E; ++e) dot[e] = 0.0f;
+
+            for (int ck = 0; ck < kChunks; ++ck) {
+                simd<uint32_t, 128> wtile = load_2d<uint32_t, 8, 16, 1, true, false>(w32, w_w, w_h, w_p, ck * 8, row0);
+                simd<float, 16> lx[E];
+#pragma unroll
+                for (int e = 0; e < E; ++e) lx[e] = block_load<float, 16>(m.a[e].lo + ck * 16);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    simd<uint32_t, 16> bits = wtile.template select<16, 1>(j * 16);
+                    simd<uint32_t, 16> lo_u = bits << 16;
+                    simd<uint32_t, 16> hi_u = bits & 0xffff0000u;
+                    simd<float, 16> w0 = lo_u.template bit_cast_view<float>();
+                    simd<float, 16> w1 = hi_u.template bit_cast_view<float>();
+#pragma unroll
+                    for (int e = 0; e < E; ++e) {
+                        dot[e] = esm::fma(w0, simd<float, 16>(lx[e][2 * j]), dot[e]);
+                        dot[e] = esm::fma(w1, simd<float, 16>(lx[e][2 * j + 1]), dot[e]);
+                    }
+                }
+            }
+            simd<float, 16> wn = block_load<float, 16>(m.a[0].w_norm + row0);
+#pragma unroll
+            for (int e = 0; e < E; ++e) {
+                simd<float, 16> rv = block_load<float, 16>(m.a[e].R + row0);
+                if (m.a[e].apply) {
+                    const float ip = m.a[e].inj_prev[c];
+                    const float inj_g = 2.0f / (1.0f + exp(-ip / static_cast<float>(HC)));
+                    rv = esm::fma(bo[e], simd<float, 16>(inj_g), rv);
+                    block_store<float, 16>(m.a[e].R_out + row0, rv);
+                }
+                const float rsc = m.a[e].rs[c];
+                simd<float, 16> gate = 1.0f / (1.0f + exp(-dot[e]));
+                mixed_acc[e] += (rv * wn * rsc) * gate;
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            block_store<float, 16>(m.a[e].mixed + col0, mixed_acc[e] * (1.0f / static_cast<float>(HC)));
+        }
+    }
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
+template <int E> struct GrUpEsimd2DTag;
+
+inline bool gr_up_esimd_2d_enabled(sycl::queue* st) {
+    if (const char* p = std::getenv("STRATA_GR_ESIMD_2D"); p && p[0]) {
+        return std::atoi(p) != 0;
+    }
+    // Auto: enable on Xe2 (Battlemage / Lunar Lake) for q4_lite (LR=256) and Flash-Next (LR=320)
+    static const bool is_xe2 = [&] {
+        try {
+            const auto name = st->get_device().get_info<sycl::info::device::name>();
+            return name.find("B580") != std::string::npos || name.find("B570") != std::string::npos ||
+                   name.find("B70") != std::string::npos || name.find("B60") != std::string::npos ||
+                   name.find("Battlemage") != std::string::npos || name.find("0x64a0") != std::string::npos ||
+                   name.find("0xe2") != std::string::npos;
+        } catch (...) { return false; }
+    }();
+    return is_xe2;
+}
+#endif
 
 // The multi read as `variant` (kHcPlain, kHcSplit or kHcStaged): the norm, the down projection in launches of as
 // many tokens as fit the card, the up projection; the profile's stamps after the norm and after the down projection.
@@ -1010,7 +1118,7 @@ void launch_multi(const GrMulti& m, int variant, sycl::queue* st, unsigned long 
         });
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*)st);
     const bool staged = variant >= kHcStaged && m.a[0].s_down == nullptr;
-    int tv = 2560;
+    int tv = N;
     const int chunk_tok = down_chunk(staged, &tv);
     const size_t per_tok = (size_t)tv * sizeof(float);
     for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
@@ -1037,40 +1145,57 @@ void launch_multi(const GrMulti& m, int variant, sycl::queue* st, unsigned long 
                     });
             });
         };
-        if (tv == 1280) {
+        if (tv == N / 2) {
             if (q8w) {
-                if (ct == 1) launch_down([](auto a, auto s) { gr_down_multi_kernel<1280, 1, true>(a, s); });
-                else if (ct == 2) launch_down([](auto a, auto s) { gr_down_multi_kernel<1280, 2, true>(a, s); });
-                else if (ct == 3) launch_down([](auto a, auto s) { gr_down_multi_kernel<1280, 3, true>(a, s); });
-                else if (ct == 4) launch_down([](auto a, auto s) { gr_down_multi_kernel<1280, 4, true>(a, s); });
-                else launch_down([](auto a, auto s) { gr_down_multi_kernel<1280, 0, true>(a, s); });
+                if (ct == 1) launch_down([](auto a, auto s) { gr_down_multi_kernel<N / 2, 1, true>(a, s); });
+                else if (ct == 2) launch_down([](auto a, auto s) { gr_down_multi_kernel<N / 2, 2, true>(a, s); });
+                else if (ct == 3) launch_down([](auto a, auto s) { gr_down_multi_kernel<N / 2, 3, true>(a, s); });
+                else if (ct == 4) launch_down([](auto a, auto s) { gr_down_multi_kernel<N / 2, 4, true>(a, s); });
+                else launch_down([](auto a, auto s) { gr_down_multi_kernel<N / 2, 0, true>(a, s); });
             } else {
-                if (ct == 1) launch_down([](auto a, auto s) { gr_down_multi_kernel<1280, 1, false>(a, s); });
-                else if (ct == 2) launch_down([](auto a, auto s) { gr_down_multi_kernel<1280, 2, false>(a, s); });
-                else if (ct == 3) launch_down([](auto a, auto s) { gr_down_multi_kernel<1280, 3, false>(a, s); });
-                else if (ct == 4) launch_down([](auto a, auto s) { gr_down_multi_kernel<1280, 4, false>(a, s); });
-                else launch_down([](auto a, auto s) { gr_down_multi_kernel<1280, 0, false>(a, s); });
+                if (ct == 1) launch_down([](auto a, auto s) { gr_down_multi_kernel<N / 2, 1, false>(a, s); });
+                else if (ct == 2) launch_down([](auto a, auto s) { gr_down_multi_kernel<N / 2, 2, false>(a, s); });
+                else if (ct == 3) launch_down([](auto a, auto s) { gr_down_multi_kernel<N / 2, 3, false>(a, s); });
+                else if (ct == 4) launch_down([](auto a, auto s) { gr_down_multi_kernel<N / 2, 4, false>(a, s); });
+                else launch_down([](auto a, auto s) { gr_down_multi_kernel<N / 2, 0, false>(a, s); });
             }
         } else {
             if (q8w) {
-                if (ct == 1) launch_down([](auto a, auto s) { gr_down_multi_kernel<2560, 1, true>(a, s); });
-                else if (ct == 2) launch_down([](auto a, auto s) { gr_down_multi_kernel<2560, 2, true>(a, s); });
-                else if (ct == 3) launch_down([](auto a, auto s) { gr_down_multi_kernel<2560, 3, true>(a, s); });
-                else if (ct == 4) launch_down([](auto a, auto s) { gr_down_multi_kernel<2560, 4, true>(a, s); });
-                else launch_down([](auto a, auto s) { gr_down_multi_kernel<2560, 0, true>(a, s); });
+                if (ct == 1) launch_down([](auto a, auto s) { gr_down_multi_kernel<N, 1, true>(a, s); });
+                else if (ct == 2) launch_down([](auto a, auto s) { gr_down_multi_kernel<N, 2, true>(a, s); });
+                else if (ct == 3) launch_down([](auto a, auto s) { gr_down_multi_kernel<N, 3, true>(a, s); });
+                else if (ct == 4) launch_down([](auto a, auto s) { gr_down_multi_kernel<N, 4, true>(a, s); });
+                else launch_down([](auto a, auto s) { gr_down_multi_kernel<N, 0, true>(a, s); });
             } else {
-                if (ct == 1) launch_down([](auto a, auto s) { gr_down_multi_kernel<2560, 1, false>(a, s); });
-                else if (ct == 2) launch_down([](auto a, auto s) { gr_down_multi_kernel<2560, 2, false>(a, s); });
-                else if (ct == 3) launch_down([](auto a, auto s) { gr_down_multi_kernel<2560, 3, false>(a, s); });
-                else if (ct == 4) launch_down([](auto a, auto s) { gr_down_multi_kernel<2560, 4, false>(a, s); });
-                else launch_down([](auto a, auto s) { gr_down_multi_kernel<2560, 0, false>(a, s); });
+                if (ct == 1) launch_down([](auto a, auto s) { gr_down_multi_kernel<N, 1, false>(a, s); });
+                else if (ct == 2) launch_down([](auto a, auto s) { gr_down_multi_kernel<N, 2, false>(a, s); });
+                else if (ct == 3) launch_down([](auto a, auto s) { gr_down_multi_kernel<N, 3, false>(a, s); });
+                else if (ct == 4) launch_down([](auto a, auto s) { gr_down_multi_kernel<N, 4, false>(a, s); });
+                else launch_down([](auto a, auto s) { gr_down_multi_kernel<N, 0, false>(a, s); });
             }
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*)st);
+#if STRATA_GR_HAS_ESIMD
+    if (!q8w && n_tok >= 1 && n_tok <= 4 &&
+        (reinterpret_cast<uintptr_t>(m.a[0].w_up) & 63u) == 0 && gr_up_esimd_2d_enabled(st)) {
+        auto run_up = [&](auto tag_e) {
+            constexpr int E = decltype(tag_e)::value;
+            st->submit([&](sycl::handler& cgh) {
+                cgh.parallel_for<GrUpEsimd2DTag<E>>(sycl::nd_range<1>(static_cast<size_t>(N / 16), 1),
+                                                    GrUpEsimd2DKernel<E>{m});
+            });
+        };
+        if (n_tok == 1) run_up(std::integral_constant<int, 1>{});
+        else if (n_tok == 2) run_up(std::integral_constant<int, 2>{});
+        else if (n_tok == 3) run_up(std::integral_constant<int, 3>{});
+        else run_up(std::integral_constant<int, 4>{});
+        return;
+    }
+#endif
     st->submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float[8 /*kFusedGrMaxT*/][320 /*LR*/], 0> lo_acc_ct1(cgh);
-        sycl::local_accessor<float[8 /*kFusedGrMaxT*/][4 /*HC*/][16 /*UPM_COLS*/], 0> g_acc_ct1(cgh);
+        sycl::local_accessor<float[kFusedGrMaxT][LR], 0> lo_acc_ct1(cgh);
+        sycl::local_accessor<float[kFusedGrMaxT][HC][UPM_COLS], 0> g_acc_ct1(cgh);
 
         cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, UPM_BLOCKS) * sycl::range<3>(1, 1, THREADS),
                                            sycl::range<3>(1, 1, THREADS)),
@@ -1194,7 +1319,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
                 the code to use the original expression, provided in comments,
                 if it is correct.
                 */
-                sycl::local_accessor<float[8 /*kFusedGrMaxT*/][320 /*LR*/], 0> lo_acc_ct1(cgh);
+                sycl::local_accessor<float[kFusedGrMaxT][LR], 0> lo_acc_ct1(cgh);
                 /*
                 DPCT1101:882: 'kFusedGrMaxT' expression was replaced with a
                 value. Modify the code to use the original expression, provided
@@ -1241,7 +1366,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
                 the code to use the original expression, provided in comments,
                 if it is correct.
                 */
-                sycl::local_accessor<float[8 /*kFusedGrMaxT*/][320 /*LR*/], 0> lo_acc_ct1(cgh);
+                sycl::local_accessor<float[kFusedGrMaxT][LR], 0> lo_acc_ct1(cgh);
                 /*
                 DPCT1101:889: 'kFusedGrMaxT' expression was replaced with a
                 value. Modify the code to use the original expression, provided
@@ -1312,7 +1437,7 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
     sycl::queue* st = stream ? (sycl::queue*)stream : &default_queue();
     if (a.s_down != nullptr) {   // STRATA_HC_REQ8
         st->submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> xn_acc_ct1(sycl::range<1>(10240 /*D*/), cgh);
+            sycl::local_accessor<float, 1> xn_acc_ct1(sycl::range<1>(D), cgh);
             sycl::local_accessor<float[8 /*WARPS*/][4 /*HC*/], 0> part_acc_ct1(cgh);
             sycl::local_accessor<float, 1> s_rs_acc_ct1(sycl::range<1>(4 /*HC*/), cgh);
 
@@ -1325,7 +1450,7 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
                              });
         });
         st->submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> lo_acc_ct1(sycl::range<1>(320 /*LR*/), cgh);
+            sycl::local_accessor<float, 1> lo_acc_ct1(sycl::range<1>(LR), cgh);
             sycl::local_accessor<float[4 /*HC*/][32 /*UP_COLS*/], 0> g_acc_ct1(cgh);
 
             cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, UP_BLOCKS) * sycl::range<3>(1, 1, THREADS),
@@ -1336,7 +1461,7 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         });
     } else {
         st->submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> xn_acc_ct1(sycl::range<1>(10240 /*D*/), cgh);
+            sycl::local_accessor<float, 1> xn_acc_ct1(sycl::range<1>(D), cgh);
             sycl::local_accessor<float[8 /*WARPS*/][4 /*HC*/], 0> part_acc_ct1(cgh);
             sycl::local_accessor<float, 1> s_rs_acc_ct1(sycl::range<1>(4 /*HC*/), cgh);
 
@@ -1349,7 +1474,7 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
                              });
         });
         st->submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> lo_acc_ct1(sycl::range<1>(320 /*LR*/), cgh);
+            sycl::local_accessor<float, 1> lo_acc_ct1(sycl::range<1>(LR), cgh);
             sycl::local_accessor<float[4 /*HC*/][32 /*UP_COLS*/], 0> g_acc_ct1(cgh);
 
             cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, UP_BLOCKS) * sycl::range<3>(1, 1, THREADS),

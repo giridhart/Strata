@@ -16,6 +16,7 @@
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/intel/experimental/cache_control_properties.hpp>
+#include "strata/core/geometry.hpp"
 #include "strata/core/sycl_arch.hpp"
 #include "strata/core/sycl_doorbell.hpp"
 #include "strata/core/sycl_tuning.hpp"
@@ -60,13 +61,13 @@ inline T shift_sub_group_left(sycl::sub_group g, T x, unsigned int delta, int lo
 // THE BLOB'S OWN GEOMETRY, from `include/strata/kernels/cpu/expert.hpp`.  Restated as literals because that
 // header is the CPU path's and this file must not silently follow it if the two ever disagree: the sizes below
 // are what the CPU kernel's indexing computes, and `moe_hit_parity` compares the two end to end.
-constexpr int H = 2560;
-constexpr int FF = 640;
+constexpr int H = strata::core::kCompiledGeometry.n_embd;
+constexpr int FF = strata::core::kCompiledGeometry.n_ff;
 constexpr int QK = 64;         // Q2_0's group: one fp16 scale per 64 weights
-constexpr int ROW_GU = H / 4;  // 640 B of codes per gate/up row (2 bits per element)
-constexpr int ROW_D = FF / 4;  // 160 B per down row
-constexpr int SC_GU = H / QK;  // 40 fp16 scales per gate/up row
-constexpr int SC_D = FF / QK;  // 10 per down row
+constexpr int ROW_GU = H / 4;  // 640 B (Flash-Next) or 512 B (q4_lite) of codes per gate/up row
+constexpr int ROW_D = FF / 4;  // 160 B or 128 B per down row
+constexpr int SC_GU = H / QK;  // 40 or 32 fp16 scales per gate/up row
+constexpr int SC_D = FF / QK;  // 10 or 8 per down row
 constexpr size_t O_D_CODES = (size_t)2 * FF * ROW_GU;
 constexpr size_t O_GU_SCALES = O_D_CODES + (size_t)H * ROW_D;
 constexpr size_t O_D_SCALES = O_GU_SCALES + (size_t)2 * FF * SC_GU * 2;
@@ -1115,7 +1116,7 @@ template <int SKIP = 0, bool STREAMING = false>
 void gu_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                        const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
                        const uint8_t* __restrict__ x_q8_0, const float* __restrict__ x_scales,
-                       float* __restrict__ gate_up, int cap_entries, int xs_q[8 /*GMAX*/][640 /*H / 4*/],
+                       float* __restrict__ gate_up, int cap_entries, int xs_q[8 /*GMAX*/][ROW_GU],
                        float xs_d[8 /*GMAX*/][80 /*H / 32*/]) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     // the entries' int8 activations as words (2560 B each)
@@ -1488,7 +1489,7 @@ struct GuGroupedGrf256Functor {
     const float* x_scales;
     float* gate_up;
     int cap_entries;
-    sycl::local_accessor<int[8][640], 0> xs_q;
+    sycl::local_accessor<int[8][ROW_GU], 0> xs_q;
     sycl::local_accessor<float[8][80], 0> xs_d;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -1581,7 +1582,7 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
         if (fast) {
             cs->submit([&](sycl::handler& cgh) {
                 sycl::local_accessor<int, 1> xs_w_acc_ct1(sycl::range<1>(5120), cgh);
-                sycl::local_accessor<sycl::int2, 1> xs_dh_acc_ct1(sycl::range<1>(640), cgh);
+                sycl::local_accessor<sycl::int2, 1> xs_dh_acc_ct1(sycl::range<1>(ROW_GU), cgh);
 
                 auto r = sycl::nd_range<3>(grid_range, sycl::range<3>(1, 1, 256));
                 if (large_grf) {
@@ -1599,7 +1600,7 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 if (second) {
                     cs->submit([&](sycl::handler& cgh) {
                         sycl::local_accessor<int, 1> xs_w_acc_ct1(sycl::range<1>(5120), cgh);
-                        sycl::local_accessor<sycl::int2, 1> xs_dh_acc_ct1(sycl::range<1>(640), cgh);
+                        sycl::local_accessor<sycl::int2, 1> xs_dh_acc_ct1(sycl::range<1>(ROW_GU), cgh);
 
                         auto r = sycl::nd_range<3>(grid_range, sycl::range<3>(1, 1, 256));
                         if (large_grf) {
@@ -1617,7 +1618,7 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
             }
         } else {
             cs->submit([&](sycl::handler& cgh) {
-                sycl::local_accessor<int[8][640], 0> xs_q_acc_ct1(cgh);
+                sycl::local_accessor<int[8][ROW_GU], 0> xs_q_acc_ct1(cgh);
                 sycl::local_accessor<float[8][80], 0> xs_d_acc_ct1(cgh);
 
                 auto r = sycl::nd_range<3>(grid_range, sycl::range<3>(1, 1, 256));
@@ -1635,7 +1636,7 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
             if constexpr (kWide) {
                 if (second) {
                     cs->submit([&](sycl::handler& cgh) {
-                        sycl::local_accessor<int[8][640], 0> xs_q_acc_ct1(cgh);
+                        sycl::local_accessor<int[8][ROW_GU], 0> xs_q_acc_ct1(cgh);
                         sycl::local_accessor<float[8][80], 0> xs_d_acc_ct1(cgh);
 
                         auto r = sycl::nd_range<3>(grid_range, sycl::range<3>(1, 1, 256));

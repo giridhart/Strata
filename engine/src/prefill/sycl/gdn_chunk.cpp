@@ -1,5 +1,6 @@
 // src/prefill/sycl/gdn_chunk.cpp - Chunked GDN prompt recurrence (FlashQLA gdn-chunk) for Intel Xe2
 #include "strata/prefill/gdn_chunk.hpp"
+#include "strata/core/geometry.hpp"
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -16,12 +17,12 @@ namespace strata::prefill {
 
 namespace {
 
-constexpr int GDN_S = 128;
-constexpr int GDN_HK = 16;
-constexpr int GDN_HV = 48;
-constexpr int GDN_C = 10240;
+constexpr int GDN_S = strata::core::kCompiledGeometry.ssm_state_size;
+constexpr int GDN_HK = strata::core::kCompiledGeometry.ssm_k_heads;
+constexpr int GDN_HV = strata::core::kCompiledGeometry.ssm_v_heads;
+constexpr int GDN_C = strata::core::kCompiledGeometry.ssm_conv_channels;
 constexpr int GDN_CK = 16;                                 // Tokens per chunk (matching Xe2 SIMD16 subgroup)
-constexpr int GDN_VPK = GDN_HV / GDN_HK;                   // 3 value heads per key head
+constexpr int GDN_VPK = GDN_HV / GDN_HK;                   // 3 (Flash-Next) or 2 (q4_lite) value heads per key head
 
 inline float sigm(float x) {
     return 1.0f / (1.0f + sycl::native::exp(-x));

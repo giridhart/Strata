@@ -42,9 +42,10 @@ using namespace sycl::ext::intel::esimd;
 namespace es = sycl::ext::intel::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
 using half = sycl::half;
-constexpr int HD = 256, G = 12, NT = 4, HT = G / NT, QS = 320, CC = 16;
-static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
-              "qsa_prompt_attn_esimd is compiled for core/geometry.hpp");
+constexpr int HD = 256, G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, NT = 4, HT = G / NT, QS = 320, CC = 16;
+static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv &&
+              (G == 8 || G == 12) && G == NT * HT,
+              "qsa_prompt_attn_esimd is compiled for core/geometry.hpp (G = 8 or 12)");
 static_assert(KV_Q8_GROUP == 64, "four K / V scales a row");
 
 struct Args {
@@ -172,30 +173,39 @@ SYCL_ESIMD_FUNCTION inline void attn_thread(const Args& a, int qi, int kvh, int 
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             simd<int, 8 * CC> c8;
-            simd<int, CC> c1;
+            simd<int, CC> c1 = 0;
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const int kk = 2 * g + j;
                 simd<uint32_t, 8 * CC> bk = gather<uint32_t, 8 * CC, 8>(a.kq, roff + (uint32_t) (kk * 32));
                 const simd<int8_t, 4 * 8 * CC> b = bk.template bit_cast_view<int8_t>();
                 const simd<int8_t, 256> a8 = qa.template select<256, 1>(kk * QS);
-                const simd<int8_t, 32> a1 = qa.template select<32, 1>(kk * QS + 256);
                 if (j == 0) {
                     c8 = xmx::dpas<8, 8, int, int8_t, int8_t>(b, a8);
-                    c1 = xmx::dpas<8, 1, int, int8_t, int8_t>(b, a1);
+                    if constexpr (HT * 3 > 8) {
+                        const simd<int8_t, 32> a1 = qa.template select<32, 1>(kk * QS + 256);
+                        c1 = xmx::dpas<8, 1, int, int8_t, int8_t>(b, a1);
+                    }
                 } else {
                     c8 = xmx::dpas<8, 8, int, int, int8_t, int8_t>(c8, b, a8);
-                    c1 = xmx::dpas<8, 1, int, int, int8_t, int8_t>(c1, b, a1);
+                    if constexpr (HT * 3 > 8) {
+                        const simd<int8_t, 32> a1 = qa.template select<32, 1>(kk * QS + 256);
+                        c1 = xmx::dpas<8, 1, int, int, int8_t, int8_t>(c1, b, a1);
+                    }
                 }
             }
             const simd<float, CC> ksg = ksh.template select<CC, 2>((g >> 1) * 2 * CC + (g & 1));
 #pragma unroll
-            for (int h = 0; h < HT; ++h) {   // rows limb * 3 + head: 0-7 in c8, row 8 (limb 2 of head 2) in c1
+            for (int h = 0; h < HT; ++h) {   // rows limb * HT + head: 0..7 in c8, row 8 (when HT == 3, h == 2) in c1
                 const simd<float, CC> f0 = c8.template select<CC, 1>(h * CC);
                 const simd<float, CC> f1 = c8.template select<CC, 1>((HT + h) * CC);
                 simd<float, CC> f2;
-                if (h < 2) f2 = c8.template select<CC, 1>((2 * HT + h) * CC);
-                else f2 = c1;
+                if constexpr (HT * 3 > 8) {
+                    if (h < 2) f2 = c8.template select<CC, 1>((2 * HT + h) * CC);
+                    else f2 = c1;
+                } else {
+                    f2 = c8.template select<CC, 1>((2 * HT + h) * CC);
+                }
                 const int w = (g * HT + h) * 3;
                 const float w0 = wq[w], w1 = wq[w + 1], w2 = wq[w + 2];
                 const simd<float, CC> tt = f0 * w0 + f1 * w1 + f2 * w2;
@@ -252,20 +262,25 @@ SYCL_ESIMD_FUNCTION inline void attn_thread(const Args& a, int qi, int kvh, int 
                 lo3.template select<CC, 1>(h * CC) = simd<half, CC>(pv - hif);
             }
 #pragma unroll
-            for (int hl = 0; hl < 2; ++hl) {   // rows 3t, 3t + 1 and 3t + 2
+            for (int hl = 0; hl < 2; ++hl) {   // rows HT*t .. HT*t + HT - 1
                 const uint32_t o = sb + (uint32_t) (((g * 2 + hl) * G + t * HT) * CC * 2);
                 simd<half, HT * CC>& v = hl ? lo3 : hi3;
                 slm_block_store<half, 2 * CC>(o, v.template select<2 * CC, 1>(0));
-                slm_block_store<half, CC>(o + 2 * CC * 2, v.template select<CC, 1>(2 * CC));
+                if constexpr (HT == 3) {
+                    slm_block_store<half, CC>(o + 2 * CC * 2, v.template select<CC, 1>(2 * CC));
+                }
             }
         }
         slm_block_store<float, 4>(sb + (uint32_t) (SLM_P + t * 16), alpha);
         es::barrier();
-        // ---- O += P' V over this thread's 64 dims: the A operands of all 12 heads (rows 0-7, 8-11) of group t
+        // ---- O += P' V over this thread's 64 dims: the A operands of all G heads (rows 0-7, and 8-11 when G == 12) of group t
         simd<half, 8 * CC> ah8 = slm_block_load<half, 8 * CC>(sb + (uint32_t) (((t * 2 + 0) * G) * CC * 2));
-        simd<half, 4 * CC> ah4 = slm_block_load<half, 4 * CC>(sb + (uint32_t) (((t * 2 + 0) * G + 8) * CC * 2));
         simd<half, 8 * CC> al8 = slm_block_load<half, 8 * CC>(sb + (uint32_t) (((t * 2 + 1) * G) * CC * 2));
-        simd<half, 4 * CC> al4 = slm_block_load<half, 4 * CC>(sb + (uint32_t) (((t * 2 + 1) * G + 8) * CC * 2));
+        simd<half, 4 * CC> ah4 = 0, al4 = 0;
+        if constexpr (G > 8) {
+            ah4 = slm_block_load<half, 4 * CC>(sb + (uint32_t) (((t * 2 + 0) * G + 8) * CC * 2));
+            al4 = slm_block_load<half, 4 * CC>(sb + (uint32_t) (((t * 2 + 1) * G + 8) * CC * 2));
+        }
         {   // one rescale when a running max (of any thread's heads) or this group's V bound moved
             simd<float, NT * 4> f = slm_block_load<float, NT * 4>(sb + (uint32_t) SLM_P);
             f *= beta;
@@ -293,13 +308,15 @@ SYCL_ESIMD_FUNCTION inline void attn_thread(const Args& a, int qi, int kvh, int 
             simd<half, 256> b = bd.template bit_cast_view<half>();
             b -= half(1152.0f);
             simd<float, 8 * CC> o8 = O.template select<8 * CC, 1>(n4 * G * CC);
-            simd<float, 4 * CC> o4 = O.template select<4 * CC, 1>(n4 * G * CC + 8 * CC);
             o8 = xmx::dpas<8, 8, float, float, half, half>(o8, b, ah8);
             o8 = xmx::dpas<8, 8, float, float, half, half>(o8, b, al8);
-            o4 = xmx::dpas<8, 4, float, float, half, half>(o4, b, ah4);
-            o4 = xmx::dpas<8, 4, float, float, half, half>(o4, b, al4);
             O.template select<8 * CC, 1>(n4 * G * CC) = o8;
-            O.template select<4 * CC, 1>(n4 * G * CC + 8 * CC) = o4;
+            if constexpr (G > 8) {
+                simd<float, 4 * CC> o4 = O.template select<4 * CC, 1>(n4 * G * CC + 8 * CC);
+                o4 = xmx::dpas<8, 4, float, float, half, half>(o4, b, ah4);
+                o4 = xmx::dpas<8, 4, float, float, half, half>(o4, b, al4);
+                O.template select<4 * CC, 1>(n4 * G * CC + 8 * CC) = o4;
+            }
         }
         if (a.pf) prefetch_rows(a, row2, t);
         row = row1;
