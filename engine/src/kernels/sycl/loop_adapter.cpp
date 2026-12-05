@@ -880,6 +880,55 @@ void launch_loop_cd_hidden(sycl::queue* q, const float* m_cur, const float* m_re
     });
 }
 
+// Per-token LoopCD-Hidden (graph-safe; omega == 0 leaves output bit-identical to m_cur)
+void launch_loop_cd_hidden_per_tok(sycl::queue* q, const float* m_cur, const float* m_ref, float* R_out,
+                                   const float* omega_per_tok, int n_embd, int hc, int n_tok) {
+    constexpr int kSmem = kRedWg / kSgSize;
+    q->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> s1(sycl::range<1>(kSmem), cgh);
+        sycl::local_accessor<float, 1> s2(sycl::range<1>(kSmem), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t)n_tok, (size_t)hc * kRedWg), sycl::range<2>(1, kRedWg)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                const int t = (int)item.get_group(0);
+                const int c = (int)item.get_group(1);
+                const int tid = (int)item.get_local_id(1);
+                const float omega = omega_per_tok[t];
+                const size_t base = ((size_t)t * (size_t)hc + (size_t)c) * (size_t)n_embd;
+                const float* cr = m_cur + base;
+                const float* rr = m_ref + base;
+                float* yr = R_out + base;
+
+                if (omega == 0.0f) {
+                    if (yr != cr) {
+                        for (int i = tid; i < n_embd; i += kRedWg) yr[i] = cr[i];
+                    }
+                    return;
+                }
+
+                float sc = 0.0f, sb = 0.0f;
+                for (int i = tid; i < n_embd; i += kRedWg) {
+                    const float cv = cr[i];
+                    const float bv = cv + omega * (cv - rr[i]);
+                    sc = sycl::fma(cv, cv, sc);
+                    sb = sycl::fma(bv, bv, sb);
+                }
+                float* p1 = s1.get_multi_ptr<sycl::access::decorated::no>().get();
+                float* p2 = s2.get_multi_ptr<sycl::access::decorated::no>().get();
+                const float tot1 = wg_sum_f32(sc, p1, item);
+                const float tot2 = wg_sum_f32(sb, p2, item);
+                const float rms_c = sycl::sqrt(tot1 / (float)n_embd + kRmsEps);
+                const float rms_b = sycl::sqrt(tot2 / (float)n_embd + kRmsEps);
+                const float scale = rms_c / rms_b;
+                for (int i = tid; i < n_embd; i += kRedWg) {
+                    const float cv = cr[i];
+                    const float bv = cv + omega * (cv - rr[i]);
+                    yr[i] = bv * scale;
+                }
+            });
+    });
+}
+
 // ================================ OPT-IN BF16 / XE2 XMX KERNELS (STRATA_LOOP_BF16=1) ================================
 
 namespace mx = sycl::ext::oneapi::experimental::matrix;
@@ -1706,9 +1755,11 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         for (int i = 0; i < core_len; ++i) {
             const std::string lpfx = "core_steps." + std::to_string(i) + ".layer.";
             for (int t = 0; t < (int)LoopTarget::kCount; ++t) {
+                const char* suf = target_suffix((LoopTarget)t);
+                if (!suf || !*suf) continue;
                 LoopLoraPair& dst =
                     st.core_loras[((size_t)p_idx * (size_t)core_len + (size_t)i) * n_tgt + (size_t)t];
-                if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget)t), cfg.lora_alpha, p_idx,
+                if (!upload_folded_lora(st, tensors, lpfx + suf, cfg.lora_alpha, p_idx,
                                         rem_idx, per_pass_cond, max_slot, dst, err)) {
                     st.reset();
                     return false;
@@ -1728,8 +1779,10 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     for (int j = 0; j < cfg.coda_lora_layers; ++j) {
         const std::string cpfx = "coda." + std::to_string(j) + ".";
         for (int t = 0; t < (int)LoopTarget::kCount; ++t) {
+            const char* suf = target_suffix((LoopTarget)t);
+            if (!suf || !*suf) continue;
             LoopLoraPair& dst = st.coda_loras[(size_t)j * n_tgt + (size_t)t];
-            if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget)t), cfg.lora_alpha, -1, -1, false,
+            if (!upload_folded_lora(st, tensors, cpfx + suf, cfg.lora_alpha, -1, -1, false,
                                     max_slot, dst, err)) {
                 st.reset();
                 return false;
@@ -1814,8 +1867,15 @@ void loop_adapter_free() {
     g_pub = LoopAdapter{};
 }
 
+static std::string g_coda_sel = "universal";
+
+void loop_adapter_set_coda(const std::string& sel) {
+    if (!sel.empty()) g_coda_sel = sel;
+}
+
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
-                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err) {
+                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err, bool cd_thinking,
+                       int32_t think_start_id, int32_t think_end_id) {
     loop_adapter_free();
     if (num_passes < 1 || num_passes > 8) {
         err = "loop_adapter: --loop-passes must be in 1..8 (got " + std::to_string(num_passes) + ")";
@@ -1825,6 +1885,10 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     LoopAdapter cfg;
     cfg.num_passes = num_passes;
     cfg.cd_omega = cd_omega;
+    cfg.cd_thinking = cd_thinking;
+    cfg.think_start_id = think_start_id;
+    cfg.think_end_id = think_end_id;
+    cfg.coda_sel = g_coda_sel;
     cfg.n_layers = n_layers;
     cfg.n_embd = n_embd;
     cfg.hc = hc;
@@ -1911,7 +1975,8 @@ int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_int
     return n_core_qsa * (int64_t)la.extra_passes();
 }
 
-std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
+std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi,
+                                          bool bypass) {
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
     if (layer_hi < 0 || layer_hi > n_layers) layer_hi = n_layers;
     if (layer_lo < 0) layer_lo = 0;
@@ -1928,7 +1993,7 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
 
     const LoopAdapter& la = g_pub;
     std::vector<LoopStep> out;
-    if (!la.loaded()) {
+    if (!la.loaded() || bypass) {
         out.reserve((size_t)(layer_hi - layer_lo));
         for (int64_t l = layer_lo; l < layer_hi; ++l) {
             LoopStep s;
@@ -2372,6 +2437,21 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
     sycl::queue* q = resolve_queue(stream);
     launch_loop_cd_hidden(q, m_cur, m_ref, R_out, omega, (int)la.n_embd, (int)la.hc, n_tok);
     if (!stream) q->wait();
+}
+
+void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
+                            int n_tok, void* stream) {
+    const LoopAdapter& la = g_pub;
+    if (!la.loaded() || omega_per_tok == nullptr || n_tok <= 0) return;
+    sycl::queue* q = resolve_queue(stream);
+    launch_loop_cd_hidden_per_tok(q, m_cur, m_ref, R_out, omega_per_tok, (int)la.n_embd, (int)la.hc, n_tok);
+    if (!stream) q->wait();
+}
+
+void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
+                         int n_tok, void* stream, const float* flag) {
+    (void)flag;
+    loop_lora_add(x, x_ld, y, y_ld, pass, layer, target, n_tok, stream);
 }
 
 }  // namespace strata::kernels
