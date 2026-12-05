@@ -16,10 +16,20 @@
 #define Q4_HAVE_JM 0
 #endif
 
+#if __has_include(<sycl/ext/intel/esimd.hpp>)
+#include <sycl/ext/intel/esimd.hpp>
+#define Q4_HAVE_ESIMD 1
+#else
+#define Q4_HAVE_ESIMD 0
+#endif
+
 #if Q4_HAVE_JM && defined(__SYCL_DEVICE_ONLY__) && \
-    ((defined(__SYCL_TARGET_INTEL_GPU_BMG_G21__) && __SYCL_TARGET_INTEL_GPU_BMG_G21__ == 1) || \
+    (defined(Q4_XMX_SG16) || defined(STRATA_XMX_SG16) || \
+     (defined(__SYCL_TARGET_INTEL_GPU_BMG_G21__) && __SYCL_TARGET_INTEL_GPU_BMG_G21__ == 1) || \
      (defined(__SYCL_TARGET_INTEL_GPU_BMG_G31__) && __SYCL_TARGET_INTEL_GPU_BMG_G31__ == 1) || \
      (defined(__SYCL_TARGET_INTEL_GPU_LNL_M__)   && __SYCL_TARGET_INTEL_GPU_LNL_M__   == 1) || \
+     (defined(__SYCL_TARGET_INTEL_GPU_PTL_H__)   && __SYCL_TARGET_INTEL_GPU_PTL_H__   == 1) || \
+     (defined(__SYCL_TARGET_INTEL_GPU_PTL_U__)   && __SYCL_TARGET_INTEL_GPU_PTL_U__   == 1) || \
      (defined(__SYCL_TARGET_INTEL_GPU_PVC__)     && __SYCL_TARGET_INTEL_GPU_PVC__     == 1))
 #define Q4_PASS_JM16 1
 #else
@@ -29,9 +39,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
+#include <mutex>
+#include <string>
 #include <vector>
 
 namespace strata::ling32::gpu { int moe_is_xe2(cudaStream_t s); }
@@ -756,17 +770,322 @@ void launch_s8p_xmx_tn(const int8_t* q, const float* ep, int rows, int K, const 
     });
 }
 
+#if Q4_HAVE_ESIMD
+template <int MT, int NT, int PF>
+struct EsimdS8pGemmKernel {
+    const uint32_t* Q32;
+    const float* Ep;
+    const float* X;
+    float* Out;
+    unsigned q_w, q_h, q_p;
+    unsigned x_w, x_h, x_p;
+    unsigned y_w, y_h, y_p;
+    int gmb, ntm, ntn, rows, K, N, ng64;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using namespace sycl::ext::intel::esimd;
+        constexpr int KTM = MT * 8, KTN = NT * 16;
+        constexpr auto PA = xmx::dpas_argument_type::fp16;
+        const int gid = static_cast<int>(it.get_group(0));
+        const int grp = 4, per = grp * grp;
+        const int g = gid / per, r = gid % per;
+        const int mt = (g % gmb) * grp + r / grp;
+        const int nt = (g / gmb) * grp + r % grp;
+        if (mt >= ntm || nt >= ntn) return;
+        const int m0 = mt * KTM, n0 = nt * KTN;
+
+        simd<float, 128> acc[MT][NT];
+#pragma unroll
+        for (int i = 0; i < MT; ++i)
+#pragma unroll
+            for (int j = 0; j < NT; ++j) acc[i][j] = 0.0f;
+
+        simd<uint32_t, 16> lane_idx(0u, 1u);
+        simd<uint32_t, 16> row_off[NT];
+        simd_mask<16> row_ok[NT];
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            simd<uint32_t, 16> r_id = lane_idx + static_cast<uint32_t>(n0 + 16 * j);
+            row_ok[j] = r_id < static_cast<uint32_t>(rows);
+            row_off[j] = r_id * static_cast<uint32_t>(ng64 * 4);
+        }
+
+        for (int g64 = 0; g64 < ng64; ++g64) {
+            if constexpr (PF > 0) {
+                if (g64 + PF < ng64) {
+                    sycl::ext::oneapi::experimental::properties pfp{
+                        cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>};
+                    const int qp_x = (g64 + PF) * 16;
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        prefetch_2d<uint32_t, 8, 16, 1>(Q32, q_w, q_h, q_p, qp_x, n0 + 16 * j, pfp);
+                        prefetch_2d<uint32_t, 8, 16, 1>(Q32, q_w, q_h, q_p, qp_x + 8, n0 + 16 * j, pfp);
+                    }
+                }
+            }
+
+            // 1. Load & block-FP16-scale activations X [MT*8, 64] into 4 x [8, 16] half2 DPAS A tiles
+            simd<int, 64> a_tile[4][MT];
+            simd<float, 8> isc_v[MT];
+#pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                simd<float, 128> x0 = load_2d<float, 16, 8, 1, false, false>(X, x_w, x_h, x_p, g64 * 64 + 0,  m0 + 8 * i);
+                simd<float, 128> x1 = load_2d<float, 16, 8, 1, false, false>(X, x_w, x_h, x_p, g64 * 64 + 16, m0 + 8 * i);
+                simd<float, 128> x2 = load_2d<float, 16, 8, 1, false, false>(X, x_w, x_h, x_p, g64 * 64 + 32, m0 + 8 * i);
+                simd<float, 128> x3 = load_2d<float, 16, 8, 1, false, false>(X, x_w, x_h, x_p, g64 * 64 + 48, m0 + 8 * i);
+                simd<float, 8> sc_row;
+#pragma unroll
+                for (int tr = 0; tr < 8; ++tr) {
+                    simd<float, 16> v0 = x0.template select<16, 1>(tr * 16);
+                    simd<float, 16> v1 = x1.template select<16, 1>(tr * 16);
+                    simd<float, 16> v2 = x2.template select<16, 1>(tr * 16);
+                    simd<float, 16> v3 = x3.template select<16, 1>(tr * 16);
+                    simd<float, 16> m01 = max(abs(v0), abs(v1));
+                    simd<float, 16> m23 = max(abs(v2), abs(v3));
+                    float am = hmax<float>(max(m01, m23));
+                    uint32_t abits = sycl::bit_cast<uint32_t>(am);
+                    int e = static_cast<int>((abits >> 23) & 255u) - 127;
+                    if (e < -100) e = -100;
+                    const float sc  = sycl::bit_cast<float>(static_cast<uint32_t>(127 + 10 - e) << 23);
+                    const float isc = sycl::bit_cast<float>(static_cast<uint32_t>(127 + e - 10) << 23);
+                    sc_row[tr] = sc;
+                    isc_v[i][tr] = isc;
+                    simd<sycl::half, 16> h0 = v0 * sc;
+                    simd<sycl::half, 16> h1 = v1 * sc;
+                    simd<sycl::half, 16> h2 = v2 * sc;
+                    simd<sycl::half, 16> h3 = v3 * sc;
+                    a_tile[0][i].template select<8, 1>(tr * 8) = h0.template bit_cast_view<int>();
+                    a_tile[1][i].template select<8, 1>(tr * 8) = h1.template bit_cast_view<int>();
+                    a_tile[2][i].template select<8, 1>(tr * 8) = h2.template bit_cast_view<int>();
+                    a_tile[3][i].template select<8, 1>(tr * 8) = h3.template bit_cast_view<int>();
+                }
+            }
+
+            // 2. Load int8 weights via 2D transpose block-load, unpack to VNNI half2 in registers, run 4x DPAS
+            simd<float, 128> c[MT][NT];
+#pragma unroll
+            for (int i = 0; i < MT; ++i)
+#pragma unroll
+                for (int j = 0; j < NT; ++j) c[i][j] = 0.0f;
+
+#pragma unroll
+            for (int hk = 0; hk < 2; ++hk) {
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    simd<uint32_t, 128> raw = load_2d<uint32_t, 8, 16, 1, true, false>(
+                        Q32, q_w, q_h, q_p, g64 * 16 + hk * 8, n0 + 16 * j);
+#pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int ks = hk * 2 + sub;
+                        simd<int, 128> b_vnni;
+#pragma unroll
+                        for (int k4 = 0; k4 < 4; ++k4) {
+                            simd<uint32_t, 16> w32 = raw.template select<16, 1>((sub * 4 + k4) * 16);
+                            simd<int8_t, 64> bytes = w32.template bit_cast_view<int8_t>();
+                            simd<int8_t, 32> lo_i8, hi_i8;
+                            lo_i8.template select<16, 2>(0) = bytes.template select<16, 4>(0);
+                            lo_i8.template select<16, 2>(1) = bytes.template select<16, 4>(1);
+                            hi_i8.template select<16, 2>(0) = bytes.template select<16, 4>(2);
+                            hi_i8.template select<16, 2>(1) = bytes.template select<16, 4>(3);
+                            simd<sycl::half, 32> lo_h = lo_i8;
+                            simd<sycl::half, 32> hi_h = hi_i8;
+                            b_vnni.template select<16, 1>((2 * k4 + 0) * 16) = lo_h.template bit_cast_view<int>();
+                            b_vnni.template select<16, 1>((2 * k4 + 1) * 16) = hi_h.template bit_cast_view<int>();
+                        }
+#pragma unroll
+                        for (int i = 0; i < MT; ++i)
+                            c[i][j] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(c[i][j], b_vnni, a_tile[ks][i]);
+                    }
+                }
+            }
+
+            // 3. Apply per-row weight scale (ep) and per-token activation inverse scale (isc)
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                simd<float, 16> eff = gather<float, 16>(Ep + g64, row_off[j], row_ok[j]);
+                eff.merge(0.0f, !row_ok[j]);
+#pragma unroll
+                for (int i = 0; i < MT; ++i) {
+#pragma unroll
+                    for (int tr = 0; tr < 8; ++tr) {
+                        const float s_tok = isc_v[i][tr];
+                        acc[i][j].template select<16, 1>(tr * 16) +=
+                            (eff * s_tok) * c[i][j].template select<16, 1>(tr * 16);
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int i = 0; i < MT; ++i)
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+                store_2d<float, 16, 8>(Out, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i, acc[i][j]);
+    }
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
+class Q4EsimdS8p8x32Tag;
+class Q4EsimdS8p16x32Tag;
+class Q4EsimdS8p32x32Tag;
+
+template <int MT, int NT, class Name>
+void launch_s8p_esimd(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out,
+                      int out_stride, cudaStream_t s) {
+    constexpr int KTM = MT * 8, KTN = NT * 16;
+    const int ntm = (N + KTM - 1) / KTM;
+    const int ntn = (rows + KTN - 1) / KTN;
+    const int gmb = (ntm + 3) / 4;
+    const int gnb = (ntn + 3) / 4;
+    const uint32_t* Q32 = reinterpret_cast<const uint32_t*>(q);
+    const unsigned q_w = static_cast<unsigned>(K) - 1u;
+    const unsigned q_h = static_cast<unsigned>(rows) - 1u;
+    const unsigned q_p = static_cast<unsigned>(K) - 1u;
+    const unsigned x_w = static_cast<unsigned>(K) * 4u - 1u;
+    const unsigned x_h = static_cast<unsigned>(N) - 1u;
+    const unsigned x_p = static_cast<unsigned>(K) * 4u - 1u;
+    const unsigned y_w = static_cast<unsigned>(rows) * 4u - 1u;
+    const unsigned y_h = static_cast<unsigned>(N) - 1u;
+    const unsigned y_p = static_cast<unsigned>(out_stride) * 4u - 1u;
+    sycl::queue& sq = strata::sy::queue_of(s);
+    sq.submit([&](sycl::handler& h) {
+        h.parallel_for<Name>(
+            sycl::nd_range<1>(static_cast<size_t>(gmb) * gnb * 16, 1),
+            EsimdS8pGemmKernel<MT, NT, 2>{Q32, ep, x, out, q_w, q_h, q_p, x_w, x_h, x_p, y_w, y_h, y_p,
+                                          gmb, ntm, ntn, rows, K, N, K >> 6});
+    });
+}
+
+struct Q4TrunkTuneRule {
+    int rows;     // -1 = any
+    int K;        // -1 = any
+    int t_min;
+    int t_max;
+    int variant;  // 0 = jm_auto, 1 = esimd8, 2 = esimd16, 3 = esimd32, 4 = jm16, 5 = jm32
+};
+
+struct Q4TrunkTuneCache {
+    std::mutex mu;
+    std::string loaded_path;
+    std::vector<Q4TrunkTuneRule> rules;
+};
+
+int lookup_q4_trunk_table(int N, int rows, int K) {
+    const char* path = std::getenv("Q4_SYCL_TRUNK_TABLE");
+    if (!path || !path[0]) return -1;
+    static Q4TrunkTuneCache cache;
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (cache.loaded_path != path) {
+        cache.loaded_path = path;
+        cache.rules.clear();
+        std::ifstream f(path);
+        if (f) {
+            std::string line;
+            while (std::getline(f, line)) {
+                size_t p = line.find_first_not_of(" \t\r\n");
+                if (p == std::string::npos || line[p] == '#') continue;
+                char ks[32] = {};
+                int rr = 0, rk = 0, t0 = 0, t1 = 0;
+                if (std::sscanf(line.c_str() + p, "%d %d %d %d %31s", &rr, &rk, &t0, &t1, ks) == 5) {
+                    int v = -1;
+                    if (std::strcmp(ks, "jm") == 0) v = 0;
+                    else if (std::strcmp(ks, "esimd8") == 0) v = 1;
+                    else if (std::strcmp(ks, "esimd16") == 0) v = 2;
+                    else if (std::strcmp(ks, "esimd32") == 0) v = 3;
+                    else if (std::strcmp(ks, "jm16") == 0) v = 4;
+                    else if (std::strcmp(ks, "jm32") == 0) v = 5;
+                    if (v >= 0) cache.rules.push_back({rr, rk, t0, t1, v});
+                }
+            }
+            std::fprintf(stderr, "strata-q4-lite sycl: loaded %zu trunk GEMM rules from %s\n", cache.rules.size(), path);
+        }
+    }
+    for (const auto& r : cache.rules) {
+        if (r.rows != -1 && r.rows != rows) continue;
+        if (r.K != -1 && r.K != K) continue;
+        if (N >= r.t_min && N <= r.t_max) return r.variant;
+    }
+    return -1;
+}
+
+bool esimd_s8p_aligned(const int8_t* q, const float* x, const float* out, int rows, int K, int N, int out_stride) {
+    if (rows <= 0 || K <= 0 || N <= 0 || (K & 63) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(q) & 63u) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(x) & 63u) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(out) & 63u) != 0) return false;
+    if (((out_stride * 4) & 63) != 0) return false;
+    if (static_cast<int64_t>(K) * 4 > (1LL << 24) || static_cast<int64_t>(out_stride) * 4 > (1LL << 24)) return false;
+    if (rows > (1 << 24) || N > (1 << 24)) return false;
+    return true;
+}
+#endif
+
 }  // namespace
 
 bool gemm_s8p_xmx(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     static const int en = std::getenv("STRATA_Q4_TRUNK_1PASS") ? std::atoi(std::getenv("STRATA_Q4_TRUNK_1PASS")) : 1;
-    if (!en || !q || !ep || N < 16 || (K & 63) != 0) return false;
-#if Q4_HAVE_JM
+    if (!en || !q || !ep || N < 4 || (K & 63) != 0) return false;
     if (!L::moe_is_xe2(s)) return false;
+
+    // 0 = jm_auto, 1 = esimd8, 2 = esimd16, 3 = esimd32, 4 = jm16, 5 = jm32
+    int variant = -1;
+    const char* mode = std::getenv("Q4_SYCL_TRUNK_MODE");
+    if (mode && mode[0]) {
+        if (std::strcmp(mode, "jm") == 0) variant = 0;
+        else if (std::strcmp(mode, "esimd8") == 0) variant = 1;
+        else if (std::strcmp(mode, "esimd16") == 0 || std::strcmp(mode, "esimd") == 0) variant = 2;
+        else if (std::strcmp(mode, "esimd32") == 0) variant = 3;
+        else if (std::strcmp(mode, "jm16") == 0) variant = 4;
+        else if (std::strcmp(mode, "jm32") == 0) variant = 5;
+    }
+
+#if Q4_HAVE_ESIMD
+    const bool esimd_ok = esimd_s8p_aligned(q, x, out, rows, K, N, out_stride);
+    if (variant < 0) {
+        const int tbl = lookup_q4_trunk_table(N, rows, K);
+        if (tbl >= 0) variant = tbl;
+    }
+    if (variant < 0 && esimd_ok) {
+        const int max_t = std::getenv("Q4_SYCL_TRUNK_ESIMD_MAX_T") ? std::atoi(std::getenv("Q4_SYCL_TRUNK_ESIMD_MAX_T")) : 256;
+        const int narrow_dim = std::getenv("Q4_SYCL_TRUNK_ESIMD_NARROW_N") ? std::atoi(std::getenv("Q4_SYCL_TRUNK_ESIMD_NARROW_N")) : 512;
+        if (N < 16) {
+            // Small verify windows (N=4..15): ESIMD8 wins 1.2x-1.5x on narrow-K projections
+            // (hc_up 8192x256, shexp_dn 2048x512); let SG32 gemv_s8p handle wide-K shapes.
+            if (K <= narrow_dim && rows >= 2048) variant = 1;
+            else return false;
+        } else if (rows <= narrow_dim || K <= narrow_dim) {
+            // Narrow-N or narrow-K shapes (hc_down, hc_up, shexp_gu/dn, qsa_kv, qsa_ixqk):
+            // ESIMD avoids JM SLM/grid-underutilization and wins 1.1x-2.1x across T=16..256.
+            if (N <= 20) variant = (rows <= narrow_dim) ? 1 : 2;
+            else if (N <= 96) variant = (rows <= narrow_dim) ? 2 : 3;
+            else if (N <= max_t) variant = (rows <= 256 && K >= 4096) ? 0 : 3;
+            else if (K <= 256) variant = 2;
+            else variant = 0;
+        } else {
+            // Wide shapes (gdn_qkv, qsa_q, gdn_z, gdn_out, qsa_o, ple_val):
+            // ESIMD16 wins for small chunks (N<=20, rows<=2048); JM32 wins for larger batches via SLM X reuse.
+            // Use Q4_SYCL_TRUNK_TABLE (from q4_sycl_perf_bench --emit-table) to tune per-device (e.g. Arc B580).
+            if (N <= 20 && rows <= 2048) variant = 2;
+            else variant = 0;
+        }
+    }
+    if (esimd_ok && (variant == 1 || variant == 2 || variant == 3)) {
+        if (variant == 1)      launch_s8p_esimd<1, 2, Q4EsimdS8p8x32Tag>(q, ep, rows, K, x, N, out, out_stride, s);
+        else if (variant == 2) launch_s8p_esimd<2, 2, Q4EsimdS8p16x32Tag>(q, ep, rows, K, x, N, out, out_stride, s);
+        else                   launch_s8p_esimd<4, 2, Q4EsimdS8p32x32Tag>(q, ep, rows, K, x, N, out, out_stride, s);
+        return true;
+    }
+#endif
+
+    if (N < 16) return false;
+#if Q4_HAVE_JM && (defined(Q4_XMX_SG16) || defined(STRATA_XMX_SG16))
     const int gx = (rows + kXmxBmr - 1) / kXmxBmr;
-    const bool big = (N >= 24);
+    const bool big = (variant == 5) ? true : (variant == 4 ? false : (N >= 24));
     const int ntt = (N + (big ? 32 : 16) - 1) / (big ? 32 : 16);
-    if (gx * ntt < 8) return false;
+    if (gx * ntt < 8 && variant != 4 && variant != 5) return false;
     if (big) launch_s8p_xmx_tn<32>(q, ep, rows, K, x, N, out, out_stride, s);
     else launch_s8p_xmx_tn<16>(q, ep, rows, K, x, N, out, out_stride, s);
     return true;

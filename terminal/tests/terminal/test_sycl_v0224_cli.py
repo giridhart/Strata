@@ -32,7 +32,14 @@ def _find_bin(env_var: str, rel_candidates: tuple[str, ...]) -> Path | None:
 def _find_sycl_strata() -> Path | None:
     return _find_bin(
         "STRATA_SYCL_BIN",
-        ("build_sycl_test/strata", "build-sycl-v0225/strata", "build-sycl-v0224/strata", "build_sycl/strata"),
+        ("build_q4exp_sycl/strata", "build_sycl_test/strata", "build-sycl-v0225/strata", "build-sycl-v0224/strata", "build_sycl/strata"),
+    )
+
+
+def _find_sycl_q4lite() -> Path | None:
+    return _find_bin(
+        "STRATA_SYCL_Q4LITE_BIN",
+        ("build_q4lite_sycl/strata-q4-lite", "build-q4lite-sycl/strata-q4-lite"),
     )
 
 
@@ -147,6 +154,26 @@ class TestSyclV0224Cli(unittest.TestCase):
 
         usage = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=15)
         self.assertIn("usage: strata-ling32", usage.stdout + usage.stderr)
+
+    def test_sycl_q4lite_version_and_b580_cli(self):
+        exe = _find_sycl_q4lite()
+        if exe is None:
+            self.skipTest("no SYCL strata-q4-lite binary built in workspace")
+
+        env = _sycl_env()
+        ver = subprocess.run([str(exe), "--version"], capture_output=True, text=True, env=env, timeout=15)
+        self.assertEqual(ver.returncode, 0)
+        self.assertIn("strata-q4-lite", ver.stdout)
+        self.assertIn(_engine_version(), ver.stdout)
+
+        # Verify B580 VRAM budgeting & serve flags parse without unknown-option errors
+        res = subprocess.run(
+            [str(exe), "--vram-budget", "10.5", "--vram-reserve", "1536", "--embed-host", "auto",
+             "--expert-frac", "0.8", "--pack-trunk", "auto", "--serve", "--version"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("strata-q4-lite", res.stdout)
 
 
 if __name__ == "__main__":

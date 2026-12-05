@@ -8,6 +8,7 @@
 #include "q4_moe.hpp"
 #include "q4_moe_cpu.hpp"
 #include "q4_mtp.hpp"
+#include "q4_sy_serve.hpp"
 #include "q4_vision.hpp"
 #include "strata/kernels/ngram.hpp"
 
@@ -34,13 +35,16 @@ using namespace strata::q4lite;
 namespace {
 
 struct Opts {
-    std::string model, ple, ple2, ids_csv, jobs, out, capture_dir, bench_ctx_csv;
+    std::string model, ple, ple2, ids_csv, jobs, out, capture_dir, bench_ctx_csv, eos_csv;
     std::string mtp_path, loop_path, loop_coda = "auto", vision_path;
     std::vector<std::string> image_paths;
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, bench_gen = 64;
     int mtp_steps = 2, loop_passes = -1;
+    int embed_host = -1, pack_trunk = -1;
+    double vram_budget_gb = 0.0, expert_frac = -1.0;
+    uint64_t vram_reserve_mb = 1536;
     bool info = false, version = false, capture = false, selfcheck = false, ple_check = false;
-    bool act_q8 = false, mtp_check = false, vision_check = false;
+    bool act_q8 = false, mtp_check = false, vision_check = false, serve = false;
 };
 
 std::vector<int> parse_ids(const std::string& s) {
@@ -55,8 +59,21 @@ bool parse_args(int argc, char** argv, Opts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
-        if (a == "--model") o.model = next();
+        if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
+        else if (a == "--serve") o.serve = true;
+        else if (a == "--eos") o.eos_csv = next();
+        else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
+        else if (a == "--expert-frac") o.expert_frac = std::atof(next());
+        else if (a == "--vram-reserve" || a == "--vram-reserve-mib") o.vram_reserve_mb = static_cast<uint64_t>(std::max<long long>(0, std::atoll(next())));
+        else if (a == "--embed-host") {
+            const std::string v = next();
+            o.embed_host = (v == "on" || v == "1") ? 1 : ((v == "off" || v == "0") ? 0 : -1);
+        }
+        else if (a == "--pack-trunk") {
+            const std::string v = next();
+            o.pack_trunk = (v == "on" || v == "1") ? 1 : ((v == "off" || v == "0") ? 0 : -1);
+        }
         else if (a == "--ple-check") {
             o.ple_check = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') o.ple2 = next();
@@ -68,9 +85,9 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--out") o.out = next();
         else if (a == "--bench-ctx") o.bench_ctx_csv = next();
         else if (a == "--bench-gen") o.bench_gen = std::atoi(next());
-        else if (a == "--max-tokens") o.max_tokens = std::atoi(next());
-        else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
-        else if (a == "--device") o.device = std::atoi(next());
+        else if (a == "--max-tokens" || a == "--chunk") o.max_tokens = std::atoi(next());
+        else if (a == "--max-ctx" || a == "--max-context") o.max_ctx = std::atoi(next());
+        else if (a == "--device" || a == "--gpu") o.device = std::atoi(next());
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--act-q8") {
             if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) o.act_q8 = std::atoi(next()) != 0;
@@ -395,12 +412,18 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (o.serve) sy_serve_detail::redirect_stdout_to_stderr();
+
     GpuModel model;
     LoadOptions lo;
     lo.device = o.device;
-    lo.reserve_bytes = 1536ull << 20;
+    lo.reserve_bytes = o.vram_reserve_mb << 20;
+    lo.embed_host_mode = o.embed_host;
+    lo.vram_budget_gb = o.vram_budget_gb;
+    lo.expert_frac = o.expert_frac;
+    lo.pack_trunk_mode = o.pack_trunk;
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
-    if (!std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(2ull << 30, err)) {
+    if (o.pack_trunk != 0 && !std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(lo.reserve_bytes, err)) {
         std::fprintf(stderr, "pack: %s\n", err.c_str());
         return 1;
     }
@@ -584,6 +607,29 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mtp engine: %s\n", err.c_str());
             return 1;
         }
+    }
+
+    if (o.serve) {
+        SyServeCfg sc;
+        sc.max_ctx = eo.max_ctx;
+        sc.chunk = o.max_tokens;
+        const size_t sl = o.model.find_last_of("/\\");
+        sc.model_base = (sl == std::string::npos) ? o.model : o.model.substr(sl + 1);
+        sc.tier = (model.host_experts > 0) ? "B" : "A";
+        sc.loop_passes = loop_mod.loaded() ? o.loop_passes : 0;
+        sc.layers = model.cfg.n_layers;
+        sc.vocab = model.cfg.V;
+        sc.vram_ranks = model.vram_experts;
+        sc.host_ranks = model.host_experts;
+        if (model.host_experts > 0 && !model.experts.empty()) {
+            const double host_frac = static_cast<double>(model.host_experts) / static_cast<double>(model.experts.size());
+            const double avg_exp_mb = (static_cast<double>(model.expert_bytes) / static_cast<double>(model.experts.size())) / 1048576.0;
+            sc.h2d_mb_per_tok = host_frac * avg_exp_mb * model.cfg.top_k * model.cfg.n_layers;
+        }
+        sc.mtp = mtp_eng.get();
+        sc.spec_k = o.mtp_steps;
+        if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);
+        return run_serve_sycl(eng, sc);
     }
 
     const int V = model.cfg.V;

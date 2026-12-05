@@ -69,7 +69,7 @@ struct Layer {
 inline void gemv_dense(const DevMat& m, const void* act, bool act_q8, int N, float* out, int out_stride, cudaStream_t s) {
 #if defined(STRATA_USE_SYCL)
     if (m.qp && m.ep) {
-        if (!act_q8 && N >= 16 && gpu::gemm_s8p_xmx(m.qp, m.ep, m.rows, m.cols, static_cast<const float*>(act), N, out, out_stride, s))
+        if (!act_q8 && N >= 4 && gpu::gemm_s8p_xmx(m.qp, m.ep, m.rows, m.cols, static_cast<const float*>(act), N, out, out_stride, s))
             return;
         if (N < 16) {
             if (act_q8) gpu::gemv_s8p_q8(m.qp, m.ep, m.rows, m.cols, act, N, out, out_stride, s);
@@ -92,6 +92,10 @@ struct LoadOptions {
     int device = 0;
     uint64_t reserve_bytes = 0;      // VRAM to leave free (activations, KV, state)
     bool embed_on_host = false;      // keep embed_tokens in pinned host memory (12 GB cards; the lookup copies N rows)
+    int embed_host_mode = -1;        // -1 = auto (host when full model exceeds VRAM), 0 = VRAM, 1 = host
+    double vram_budget_gb = 0.0;     // 0 = auto (all free VRAM minus reserve); >0 = cap trunk + experts in VRAM
+    double expert_frac = -1.0;       // <0 = auto-fit maximum experts in VRAM; [0..1] = fraction of experts in VRAM
+    int pack_trunk_mode = -1;        // -1 = auto (reserve room for packed S8/S6 trunk on SYCL), 0 = off, 1 = on
 };
 
 class GpuModel {
@@ -119,6 +123,8 @@ public:
     bool has_code[16] = {false};     // which expert codes occur (gu or dn)
 
     uint64_t trunk_bytes = 0, expert_bytes = 0;
+    uint64_t vram_expert_bytes = 0, host_expert_bytes = 0;
+    int vram_experts = 0, host_experts = 0;
     double load_seconds = 0;
     std::string report() const;
 
@@ -127,6 +133,7 @@ private:
     size_t arena_size_ = 0;
     uint8_t* sec4_ = nullptr;
     std::vector<uint8_t*> sec4_chunks_;
+    std::vector<uint8_t*> sec4_host_chunks_;
     std::vector<void*> packed_bufs_;
     uint8_t* h_embed_buf_ = nullptr;
     const uint8_t** slab_tab_ = nullptr;

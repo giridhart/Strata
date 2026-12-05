@@ -198,11 +198,25 @@ struct LoaderImpl {
     }
 };
 
-bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
+bool GpuModel::load(const Q4File& f, const LoadOptions& opt_in, std::string& err) {
     release();
     const auto t0 = std::chrono::steady_clock::now();
     cfg = f.cfg();
-    if (cudaSetDevice(opt.device) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
+    if (cudaSetDevice(opt_in.device) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
+    LoadOptions opt = opt_in;
+    size_t freeb = 0, totalb = 0;
+    cudaMemGetInfo(&freeb, &totalb);
+
+    // Resolve embed_on_host automatically on constrained cards (e.g., 12 GB Arc B580) when full model exceeds VRAM.
+    if (opt.embed_host_mode == 1) opt.embed_on_host = true;
+    else if (opt.embed_host_mode == 0) opt.embed_on_host = false;
+    else if (!opt.embed_on_host && opt.load_experts) {
+        const uint64_t est_need = f.section_bytes(1) + f.section_bytes(4) + opt.reserve_bytes + (768ull << 20);
+        if (est_need > freeb || (opt.vram_budget_gb > 0.0 && est_need > static_cast<uint64_t>(opt.vram_budget_gb * 1073741824.0))) {
+            opt.embed_on_host = true;
+        }
+    }
+
     LoaderImpl L(*this, f, opt, err);
     // pass 1: size
     L.dry = true;
@@ -210,14 +224,25 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     arena_size_ = align_up(L.cursor);
     trunk_bytes = 0;
     layers.clear();
-    size_t freeb = 0, totalb = 0;
     cudaMemGetInfo(&freeb, &totalb);
+#if defined(STRATA_USE_SYCL)
+    // On SYCL (Level Zero USM), overflow expert chunks can reside in pinned host USM (zero-copy via d_slab_ptrs),
+    // so only the trunk + reserve must fit in device VRAM.
+    const uint64_t min_need = arena_size_ + opt.reserve_bytes;
+    if (min_need > freeb) {
+        err = "not enough device memory for trunk: need " + std::to_string(min_need >> 20) + " MiB (trunk " +
+              std::to_string(arena_size_ >> 20) + " + reserve " + std::to_string(opt.reserve_bytes >> 20) +
+              "), free " + std::to_string(freeb >> 20) + " MiB";
+        return false;
+    }
+#else
     const uint64_t need = arena_size_ + (opt.load_experts ? f.section_bytes(4) : 0) + opt.reserve_bytes;
     if (need > freeb) {
         err = "not enough device memory: need " + std::to_string(need >> 20) + " MiB (trunk " + std::to_string(arena_size_ >> 20) + " + experts " +
               std::to_string((opt.load_experts ? f.section_bytes(4) : 0) >> 20) + " + reserve), free " + std::to_string(freeb >> 20) + " MiB";
         return false;
     }
+#endif
     cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&arena_), arena_size_);
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (trunk arena)"); return false; }
     void* st = nullptr;
@@ -272,7 +297,24 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
             }
         }
         std::sort(order.begin(), order.end(), [](const ExpLoc& a, const ExpLoc& b) { return a.off < b.off; });
-        constexpr uint64_t kMaxChunk = 2ull << 30;
+        const uint64_t total_exp_bytes = f.section_bytes(4);
+        size_t free_after_trunk = 0, total_after_trunk = 0;
+        cudaMemGetInfo(&free_after_trunk, &total_after_trunk);
+        // Reserve room for packed S8/S6 trunk (so Xe2 XMX/ESIMD trunk GEMM stays enabled even on 12 GB B580).
+        const uint64_t pack_reserve = (opt.pack_trunk_mode == 0) ? 0ull : (768ull << 20);
+        const uint64_t overhead = opt.reserve_bytes + pack_reserve + (64ull << 20);
+        uint64_t vram_exp_budget = (free_after_trunk > overhead) ? (free_after_trunk - overhead) : 0ull;
+        if (opt.vram_budget_gb > 0.0) {
+            const uint64_t cap = static_cast<uint64_t>(opt.vram_budget_gb * 1073741824.0);
+            const uint64_t cap_exp = (cap > arena_size_ + overhead) ? (cap - arena_size_ - overhead) : 0ull;
+            vram_exp_budget = std::min(vram_exp_budget, cap_exp);
+        }
+        if (opt.expert_frac >= 0.0 && opt.expert_frac <= 1.0) {
+            const uint64_t frac_cap = static_cast<uint64_t>(opt.expert_frac * static_cast<double>(total_exp_bytes));
+            vram_exp_budget = std::min(vram_exp_budget, frac_cap);
+        }
+        // Use 256 MiB chunks when spilling to host USM (fine granularity for 12 GB B580), else 2 GiB chunks.
+        const uint64_t kMaxChunk = (vram_exp_budget < total_exp_bytes) ? (256ull << 20) : (2ull << 30);
         const uint64_t s4_base = f.section_offset(4);
         size_t i0 = 0;
         while (i0 < order.size()) {
@@ -285,24 +327,44 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
             }
             const uint64_t c_len = c_end - c_off;
             uint8_t* c_ptr = nullptr;
-            e = cudaMalloc(reinterpret_cast<void**>(&c_ptr), static_cast<size_t>(c_len));
-            if (e != cudaSuccess) {
-                err = cuda_err(e, ("cudaMalloc (expert chunk " + std::to_string(c_len >> 20) + " MiB)").c_str());
-                cudaFreeHost(st);
-                return false;
+            bool in_vram = (vram_expert_bytes + c_len <= vram_exp_budget);
+            if (in_vram) {
+                e = cudaMalloc(reinterpret_cast<void**>(&c_ptr), static_cast<size_t>(c_len));
+                if (e != cudaSuccess) {
+                    in_vram = false;
+                    c_ptr = nullptr;
+                }
             }
-            sec4_chunks_.push_back(c_ptr);
-            for (uint64_t done = 0; done < c_len; done += kStage) {
-                const size_t nb = static_cast<size_t>(std::min<uint64_t>(kStage, c_len - done));
-                if (!f.reader().read_at(s4_base + c_off + done, L.stage, nb, err)) { cudaFreeHost(st); return false; }
-                e = cudaMemcpy(c_ptr + done, L.stage, nb, cudaMemcpyHostToDevice);
-                if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (expert chunk)"); cudaFreeHost(st); return false; }
+            if (!in_vram) {
+                e = cudaMallocHost(reinterpret_cast<void**>(&c_ptr), static_cast<size_t>(c_len));
+                if (e != cudaSuccess) {
+                    err = cuda_err(e, ("cudaMallocHost (overflow expert chunk " + std::to_string(c_len >> 20) + " MiB)").c_str());
+                    cudaFreeHost(st);
+                    return false;
+                }
+                sec4_host_chunks_.push_back(c_ptr);
+                for (uint64_t done = 0; done < c_len; done += kStage) {
+                    const size_t nb = static_cast<size_t>(std::min<uint64_t>(kStage, c_len - done));
+                    if (!f.reader().read_at(s4_base + c_off + done, c_ptr + done, nb, err)) { cudaFreeHost(st); return false; }
+                }
+                host_expert_bytes += c_len;
+                host_experts += static_cast<int>(i1 - i0);
+            } else {
+                sec4_chunks_.push_back(c_ptr);
+                for (uint64_t done = 0; done < c_len; done += kStage) {
+                    const size_t nb = static_cast<size_t>(std::min<uint64_t>(kStage, c_len - done));
+                    if (!f.reader().read_at(s4_base + c_off + done, L.stage, nb, err)) { cudaFreeHost(st); return false; }
+                    e = cudaMemcpy(c_ptr + done, L.stage, nb, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (expert chunk)"); cudaFreeHost(st); return false; }
+                }
+                vram_expert_bytes += c_len;
+                vram_experts += static_cast<int>(i1 - i0);
             }
             for (size_t j = i0; j < i1; ++j) slabs[order[j].k] = c_ptr + (order[j].off - c_off);
             expert_bytes += c_len;
             i0 = i1;
         }
-        d_sec4 = sec4_chunks_.empty() ? nullptr : sec4_chunks_[0];
+        d_sec4 = !sec4_chunks_.empty() ? sec4_chunks_[0] : (!sec4_host_chunks_.empty() ? sec4_host_chunks_[0] : nullptr);
 #else
         if (!L.experts()) { cudaFreeHost(st); return false; }
         for (int il = 0; il < cfg.n_layers; ++il)
@@ -405,6 +467,10 @@ void GpuModel::release() {
     if (sec4_) cudaFree(sec4_);
     for (uint8_t* p : sec4_chunks_) if (p) cudaFree(p);
     sec4_chunks_.clear();
+    for (uint8_t* p : sec4_host_chunks_) if (p) cudaFreeHost(p);
+    sec4_host_chunks_.clear();
+    vram_expert_bytes = host_expert_bytes = 0;
+    vram_experts = host_experts = 0;
     if (d_experts) cudaFree(d_experts);
     if (slab_tab_) cudaFree(const_cast<uint8_t**>(slab_tab_));
     if (h_embed_buf_) cudaFreeHost(h_embed_buf_);
@@ -420,8 +486,20 @@ void GpuModel::release() {
 }
 
 std::string GpuModel::report() const {
-    char b[256];
-    std::snprintf(b, sizeof b, "q4lite: trunk %.2f GiB, experts %.2f GiB, %zu layers, load %.1f s", trunk_bytes / 1073741824.0, expert_bytes / 1073741824.0, layers.size(), load_seconds);
+    char b[384];
+    if (host_experts > 0) {
+        std::snprintf(b, sizeof b,
+                      "q4lite: trunk %.2f GiB%s, experts %.2f GiB (VRAM %.2f GiB [%d] + host USM %.2f GiB [%d]), %zu layers, load %.1f s",
+                      trunk_bytes / 1073741824.0, h_embed ? " (embed host)" : "",
+                      expert_bytes / 1073741824.0,
+                      vram_expert_bytes / 1073741824.0, vram_experts,
+                      host_expert_bytes / 1073741824.0, host_experts,
+                      layers.size(), load_seconds);
+    } else {
+        std::snprintf(b, sizeof b, "q4lite: trunk %.2f GiB%s, experts %.2f GiB (all VRAM), %zu layers, load %.1f s",
+                      trunk_bytes / 1073741824.0, h_embed ? " (embed host)" : "",
+                      expert_bytes / 1073741824.0, layers.size(), load_seconds);
+    }
     return b;
 }
 
