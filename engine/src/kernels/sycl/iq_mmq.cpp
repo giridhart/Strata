@@ -61,7 +61,8 @@ namespace syclex = sycl::ext::oneapi::experimental;
 using namespace iq_bits;
 using u32x4 = uint32_t __attribute__((ext_vector_type(4)));   // one 16-byte access
 
-constexpr int TM = 16, TN = 16, TK = 16, SG = 32;
+constexpr int TM = 16, TN = 16, SG = 32;
+[[maybe_unused]] constexpr int TK = 16;
 [[maybe_unused]] constexpr int NE = TM * TN / SG;   // accumulator elements a lane (the layout check)
 constexpr int KC = 128;               // K a step: four blocks of 32
 constexpr int NB = KC / 32;
@@ -72,7 +73,16 @@ constexpr int kXeTypeBase = 0x58530000;
 constexpr int kNativeQ6KRows = kXeTypeBase + 1;
 constexpr int kNativeQ8Rows = kXeTypeBase + 2;
 
+// Battlemage / Xe2 hardware only supports SG=16 (8x16x32) and SG=32 (no Alchemist SG=8 / 8x8 XMX,
+// and no 16x16x16 SG=32 int8 joint_matrix). Exclude unsupported kernel instantiations on Xe2/BMG
+// builds so AOT ocloc compilation succeeds and JIT device modules stay lean.
+#if defined(STRATA_TARGET_BMG) || defined(STRATA_TARGET_XE2) || defined(STRATA_XMX_SG16)
+#define STRATA_IQ_MMQ_MATRIX 0
+#define STRATA_IQ_MMQ_INTEL_SG8 0
+#else
 #define STRATA_IQ_MMQ_MATRIX 1
+#define STRATA_IQ_MMQ_INTEL_SG8 1
+#endif
 #define STRATA_IQ_MMQ_WMMA 0
 #define STRATA_IQ_MMQ_INTEL 1
 #define STRATA_SUB_GROUP(SG) (SG)
@@ -922,7 +932,12 @@ int intel_shape_of(sycl::queue& q) {
         const sycl::device d = q.get_device();
         const auto sgs = d.get_info<sycl::info::device::sub_group_sizes>();
         const auto combos = matrix_combinations(d);
-        for (int is = 1; is <= 2; ++is) {
+#if STRATA_IQ_MMQ_INTEL_SG8
+        constexpr int kMaxIs = 2;
+#else
+        constexpr int kMaxIs = 1;
+#endif
+        for (int is = 1; is <= kMaxIs; ++is) {
             const size_t n = is == 1 ? 16 : 8;
             if (std::find(sgs.begin(), sgs.end(), n) == sgs.end()) continue;
             bool rep = false;
@@ -933,8 +948,18 @@ int intel_shape_of(sycl::queue& q) {
                 rep = rep || (c.atype == mx::matrix_type::sint8 && c.btype == mx::matrix_type::sint8 &&
                               c.ctype == mx::matrix_type::sint32 && c.dtype == mx::matrix_type::sint32 && m && nn && k);
             }
-            if (!rep || !(is == 1 ? intel_fits<1>(q) : intel_fits<2>(q))) continue;
-            if (is == 1 ? intel_layout_ok<1>(q) : intel_layout_ok<2>(q)) return is;
+            bool fits = false;
+            if (is == 1) fits = intel_fits<1>(q);
+#if STRATA_IQ_MMQ_INTEL_SG8
+            else fits = intel_fits<2>(q);
+#endif
+            if (!rep || !fits) continue;
+            bool ok = false;
+            if (is == 1) ok = intel_layout_ok<1>(q);
+#if STRATA_IQ_MMQ_INTEL_SG8
+            else ok = intel_layout_ok<2>(q);
+#endif
+            if (ok) return is;
             std::fprintf(stderr, "strata: the GPU's int8 XMX accumulators are laid out otherwise: the experts' prompt "
                                  "products do not take them\n");
         }
@@ -987,13 +1012,21 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
     if (const int is = intel_shape_of(q); is == 1) {
         if (tail) STRATA_MMQ_ROWS_INTEL(true, 1);
         STRATA_MMQ_ROWS_INTEL(false, 1);
-    } else if (is == 2) {
+    }
+#if STRATA_IQ_MMQ_INTEL_SG8
+    else if (is == 2) {
         if (tail) STRATA_MMQ_ROWS_INTEL(true, 2);
         STRATA_MMQ_ROWS_INTEL(false, 2);
     }
+#endif
 #undef STRATA_MMQ_ROWS_INTEL
+#if STRATA_IQ_MMQ_MATRIX
     if (tail) STRATA_MMQ_ROWS(false, true, 0);
     STRATA_MMQ_ROWS(false, false, 0);
+#else
+    if (tail) STRATA_MMQ_ROWS(true, true, 0);
+    STRATA_MMQ_ROWS(true, false, 0);
+#endif
 #undef STRATA_MMQ_ROWS
 #undef STRATA_MMQ_LAUNCH
 }
@@ -1003,6 +1036,7 @@ bool env_on(const char* name) {
     return v != nullptr && std::strtol(v, nullptr, 10) != 0;
 }
 
+#if STRATA_IQ_MMQ_MATRIX
 bool shape_reported(const sycl::device& d) {
     const auto sgs = d.get_info<sycl::info::device::sub_group_sizes>();
     if (std::find(sgs.begin(), sgs.end(), (size_t) SG) == sgs.end()) return false;
@@ -1022,7 +1056,6 @@ struct LayoutCheck {
     sycl::local_accessor<float, 1> pf;
     int* out;
     void operator()(sycl::nd_item<1> it) const {
-#if STRATA_IQ_MMQ_MATRIX
         const auto sg = it.get_sub_group();
         const int lid = (int) it.get_local_id(0);
         for (int i = lid; i < TM * TN; i += SG) { pi[i] = i; pf[i] = (float) i; }
@@ -1036,10 +1069,10 @@ struct LayoutCheck {
         bad |= n != NE;
         bad = sycl::reduce_over_group(sg, bad, sycl::bit_or<int>());
         if (lid == 0) *out = bad ? 0 : 1;
-#endif
     }
     auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(SG)>}; }
 };
+#endif
 
 }  // namespace
 
@@ -1047,6 +1080,7 @@ bool iq_mmq_usable(sycl::queue& q) {
     static PerDevice<bool> per_device;
     return per_device.get(q.get_device(), [&q] {
         if (env_on("STRATA_NO_XMX")) return false;
+#if STRATA_IQ_MMQ_MATRIX
         const sycl::device d = q.get_device();
         if (!shape_reported(d)) return intel_shape_of(q) != 0;
         using Big = Kernel<16, 2, 2>;
@@ -1071,6 +1105,9 @@ bool iq_mmq_usable(sycl::queue& q) {
         if (!res) std::fprintf(stderr, "strata: the GPU's int8 and FP32 accumulators differ in layout: the experts' "
                                "prompt products stay in FP16\n");
         return res == 1;
+#else
+        return intel_shape_of(q) != 0;
+#endif
     });
 }
 
@@ -1086,8 +1123,12 @@ bool iq_mmq_dp4a_usable(sycl::queue& q) {
 
 const char* iq_mmq_path(sycl::queue& q) {
     if (iq_mmq_usable(q)) {
+#if STRATA_IQ_MMQ_MATRIX
         const sycl::device d = q.get_device();
         return shape_reported(d) ? "joint_matrix" : "XMX";
+#else
+        return "XMX";
+#endif
     }
     return iq_mmq_dp4a_usable(q) ? "DP4a" : nullptr;
 }
