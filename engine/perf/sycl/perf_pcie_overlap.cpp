@@ -32,8 +32,8 @@ constexpr size_t DEFAULT_M = 32;
 constexpr size_t DEFAULT_K = 2560;
 constexpr size_t DEFAULT_N = 10240;
 
-// XMX 16x16x16 Systolic Tile Kernel
-template <size_t TM = 16, size_t TN = 16, size_t TK = 16>
+// XMX 8x16x16 Systolic Tile Kernel (Xe2 hardware DPAS tile)
+template <size_t TM = 8, size_t TN = 16, size_t TK = 16>
 void xmx_gemm_kernel(sycl::nd_item<2> item, const sycl::half* __restrict__ in, const sycl::half* __restrict__ w,
                      float* __restrict__ out, size_t M, size_t N, size_t K) {
     auto sg = item.get_sub_group();
@@ -88,16 +88,16 @@ static void BM_Xe2_Compute_Isolated(benchmark::State& state) {
 
     // Warmup
     for (int w = 0; w < 5; ++w) {
-        q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 16, (N / 16) * 16), sycl::range<2>(1, 16)),
+        q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 8, (N / 16) * 16), sycl::range<2>(1, 16)),
                        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                           xmx_gemm_kernel<16, 16, 16>(item, d_in, d_w, d_out, M, N, K);
+                           xmx_gemm_kernel<8, 16, 16>(item, d_in, d_w, d_out, M, N, K);
                        }).wait();
     }
 
     for (auto _ : state) {
-        auto ev = q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 16, (N / 16) * 16), sycl::range<2>(1, 16)),
+        auto ev = q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 8, (N / 16) * 16), sycl::range<2>(1, 16)),
                                  [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                                     xmx_gemm_kernel<16, 16, 16>(item, d_in, d_w, d_out, M, N, K);
+                                     xmx_gemm_kernel<8, 16, 16>(item, d_in, d_w, d_out, M, N, K);
                                  });
         ev.wait();
         const auto t0 = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
@@ -180,9 +180,9 @@ static void BM_Xe2_PCIe_Compute_Concurrent(benchmark::State& state) {
     // Warmup
     for (int w = 0; w < 3; ++w) {
         q_copy.memcpy(d_dst, h_src, copy_bytes);
-        q_compute.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 16, (N / 16) * 16), sycl::range<2>(1, 16)),
+        q_compute.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 8, (N / 16) * 16), sycl::range<2>(1, 16)),
                                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                                   xmx_gemm_kernel<16, 16, 16>(item, d_in, d_w, d_out, M, N, K);
+                                   xmx_gemm_kernel<8, 16, 16>(item, d_in, d_w, d_out, M, N, K);
                                });
         q_copy.wait();
         q_compute.wait();
@@ -192,9 +192,9 @@ static void BM_Xe2_PCIe_Compute_Concurrent(benchmark::State& state) {
         // Launch both concurrently
         auto ev_copy = q_copy.memcpy(d_dst, h_src, copy_bytes);
         auto ev_comp = q_compute.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(M / 16, (N / 16) * 16), sycl::range<2>(1, 16)),
+            sycl::nd_range<2>(sycl::range<2>(M / 8, (N / 16) * 16), sycl::range<2>(1, 16)),
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                xmx_gemm_kernel<16, 16, 16>(item, d_in, d_w, d_out, M, N, K);
+                xmx_gemm_kernel<8, 16, 16>(item, d_in, d_w, d_out, M, N, K);
             });
 
         ev_copy.wait();
@@ -317,9 +317,9 @@ static void BM_Xe2_Prefill_Sequential_PCIe_Exposed(benchmark::State& state) {
 
     // Warmup
     for (int w = 0; w < 3; ++w) {
-        q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 16, (N / 16) * 16), sycl::range<2>(1, 16)),
+        q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 8, (N / 16) * 16), sycl::range<2>(1, 16)),
                        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                           xmx_gemm_kernel<16, 16, 16>(item, d_in, d_w, d_out, M, N, K);
+                           xmx_gemm_kernel<8, 16, 16>(item, d_in, d_w, d_out, M, N, K);
                        });
         q.memcpy(d_dst, h_src, copy_bytes);
         q.wait();
@@ -328,9 +328,9 @@ static void BM_Xe2_Prefill_Sequential_PCIe_Exposed(benchmark::State& state) {
     for (auto _ : state) {
         auto t0 = std::chrono::steady_clock::now();
         // Sequential execution: Attention compute, THEN PCIe copy
-        q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 16, (N / 16) * 16), sycl::range<2>(1, 16)),
+        q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 8, (N / 16) * 16), sycl::range<2>(1, 16)),
                        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                           xmx_gemm_kernel<16, 16, 16>(item, d_in, d_w, d_out, M, N, K);
+                           xmx_gemm_kernel<8, 16, 16>(item, d_in, d_w, d_out, M, N, K);
                        });
         q.memcpy(d_dst, h_src, copy_bytes);
         q.wait();
@@ -377,9 +377,9 @@ static void BM_Xe2_Prefill_Speculative_PCIe_Overlapped(benchmark::State& state) 
     // Warmup
     for (int w = 0; w < 3; ++w) {
         q_copy.memcpy(d_dst, h_src, copy_bytes);
-        q_compute.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 16, (N / 16) * 16), sycl::range<2>(1, 16)),
+        q_compute.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 8, (N / 16) * 16), sycl::range<2>(1, 16)),
                                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                                   xmx_gemm_kernel<16, 16, 16>(item, d_in, d_w, d_out, M, N, K);
+                                   xmx_gemm_kernel<8, 16, 16>(item, d_in, d_w, d_out, M, N, K);
                                });
         q_copy.wait();
         q_compute.wait();
@@ -390,9 +390,9 @@ static void BM_Xe2_Prefill_Speculative_PCIe_Overlapped(benchmark::State& state) 
         // Concurrent execution: Attention compute on q_compute WHILE PCIe copy streams on q_copy
         auto ev_copy = q_copy.memcpy(d_dst, h_src, copy_bytes);
         auto ev_comp = q_compute.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(M / 16, (N / 16) * 16), sycl::range<2>(1, 16)),
+            sycl::nd_range<2>(sycl::range<2>(M / 8, (N / 16) * 16), sycl::range<2>(1, 16)),
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                xmx_gemm_kernel<16, 16, 16>(item, d_in, d_w, d_out, M, N, K);
+                xmx_gemm_kernel<8, 16, 16>(item, d_in, d_w, d_out, M, N, K);
             });
 
         ev_copy.wait();

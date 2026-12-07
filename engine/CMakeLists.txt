@@ -281,7 +281,15 @@ elseif(STRATA_ENABLE_SYCL)
   add_library(strata_sycl INTERFACE)
   target_compile_options(strata_sycl INTERFACE -fsycl -fsycl-device-code-split=per_kernel)
   set(_strata_spirv_translator -Xspirv-translator)
-  cmake_host_system_information(RESULT _strata_link_jobs QUERY NUMBER_OF_LOGICAL_CORES)
+  set(STRATA_SYCL_LINK_JOBS "" CACHE STRING "Max parallel SYCL device link jobs per target (empty = auto)")
+  if(STRATA_SYCL_LINK_JOBS)
+    set(_strata_link_jobs "${STRATA_SYCL_LINK_JOBS}")
+  elseif(STRATA_AOT_BMG)
+    # Cap per-target ocloc parallelism under AOT so parallel make -jN builds of tests/perf do not OOM
+    set(_strata_link_jobs 4)
+  else()
+    cmake_host_system_information(RESULT _strata_link_jobs QUERY NUMBER_OF_LOGICAL_CORES)
+  endif()
   target_link_options(strata_sycl INTERFACE -fsycl
                       -fsycl-device-code-split=per_kernel
                       -fsycl-max-parallel-link-jobs=${_strata_link_jobs}
