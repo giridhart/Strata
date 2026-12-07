@@ -163,6 +163,50 @@ static void sycl_code_cache() {
 #endif
 }
 
+const char* backend_name(sycl::backend b) {
+    switch (b) {
+        case sycl::backend::ext_oneapi_level_zero: return "level_zero";
+        case sycl::backend::opencl: return "opencl";
+        case sycl::backend::ext_oneapi_cuda: return "cuda";
+        case sycl::backend::ext_oneapi_hip: return "hip";
+        default: return "other";
+    }
+}
+
+void log_no_sycl_device_diag(const char* what) {
+    static std::once_flag once;
+    std::call_once(once, [what] {
+        const char* sel = std::getenv("ONEAPI_DEVICE_SELECTOR");
+        std::fprintf(stderr,
+                     "strata sycl: ERROR: failed to select SYCL device (%s)\n"
+                     "strata sycl:   ONEAPI_DEVICE_SELECTOR=%s\n",
+                     what ? what : "unknown error",
+                     (sel && sel[0] != '\0') ? sel : "(unset)");
+        try {
+            const auto plats = sycl::platform::get_platforms();
+            size_t n_vis = 0;
+            for (const auto& p : plats) {
+                for (const auto& d : p.get_devices()) {
+                    ++n_vis;
+                    std::fprintf(stderr, "strata sycl:   visible[%zu]: [%s] %s (driver %s)\n",
+                                 n_vis - 1, backend_name(d.get_backend()),
+                                 d.get_info<sycl::info::device::name>().c_str(),
+                                 d.get_info<sycl::info::device::driver_version>().c_str());
+                }
+            }
+            if (n_vis == 0) {
+                std::fprintf(stderr, "strata sycl:   visible devices: (none)\n");
+            }
+        } catch (...) {
+            std::fprintf(stderr, "strata sycl:   visible devices: (platform query failed)\n");
+        }
+        std::fprintf(stderr,
+                     "strata sycl:   hint: run 'env -u ONEAPI_DEVICE_SELECTOR sycl-ls', check '/dev/dri/renderD*',\n"
+                     "strata sycl:         verify 'libze-intel-gpu1' & 'render'/'video' groups, or reboot after a kernel/xe update.\n");
+        std::fflush(stderr);
+    });
+}
+
 }  // namespace
 
 const std::vector<sycl::device>& get_devices_list() {
@@ -179,7 +223,30 @@ const std::vector<sycl::device>& get_devices_list() {
                     res.push_back(d);
                 }
             }
+        } catch (const sycl::exception& e) {
+            log_no_sycl_device_diag(e.what());
         } catch (...) {
+            log_no_sycl_device_diag("unknown exception");
+        }
+        if (!res.empty()) {
+            const sycl::device& d0 = res[0];
+#if defined(STRATA_TARGET_BMG)
+            constexpr const char* kBuildMode = "AOT-BMG";
+#else
+            constexpr const char* kBuildMode = "JIT";
+#endif
+            const char* gep = std::getenv("IGC_EnableGEPSimplification");
+            const char* cache = std::getenv("SYCL_CACHE_PERSISTENT");
+            std::fprintf(stderr,
+                         "strata sycl: device=\"%s\" backend=%s driver=\"%s\" build=%s "
+                         "IGC_EnableGEPSimplification=%s SYCL_CACHE_PERSISTENT=%s\n",
+                         d0.get_info<sycl::info::device::name>().c_str(),
+                         backend_name(d0.get_backend()),
+                         d0.get_info<sycl::info::device::driver_version>().c_str(),
+                         kBuildMode,
+                         (gep && gep[0] != '\0') ? gep : "(unset)",
+                         (cache && cache[0] != '\0') ? cache : "(unset)");
+            std::fflush(stderr);
         }
         if (w.set && std::any_of(res.begin(), res.end(), [](const sycl::device& d) {
                 return d.get_backend() == sycl::backend::ext_oneapi_level_zero;

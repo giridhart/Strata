@@ -15,6 +15,11 @@
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
 #include <sycl/sycl.hpp>
+#if !defined(_WIN32)
+#include <csignal>
+#include <execinfo.h>
+#include <unistd.h>
+#endif
 #include "strata/core/device.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/platform/memory.hpp"
@@ -1318,12 +1323,87 @@ double probe_pcie_h2d_gbps() try {
 }  // namespace
 
 static bool g_deterministic = false;
+static std::atomic<const char*> g_active_phase{"startup"};
+
+#if !defined(_WIN32)
+static void write_cstr_fd(int fd, const char* s) {
+    if (!s) return;
+    size_t n = 0;
+    while (s[n] != '\0') ++n;
+    while (n > 0) {
+        const ssize_t w = ::write(fd, s, n);
+        if (w <= 0) break;
+        s += w;
+        n -= (size_t)w;
+    }
+}
+
+static const char* signal_name_of(int sig) {
+    switch (sig) {
+        case SIGTERM: return "SIGTERM";
+        case SIGABRT: return "SIGABRT";
+        case SIGSEGV: return "SIGSEGV";
+        case SIGBUS: return "SIGBUS";
+        case SIGFPE: return "SIGFPE";
+        case SIGUSR1: return "SIGUSR1";
+        default: return "SIGNAL";
+    }
+}
+
+static void strata_signal_backtrace_handler(int sig) {
+    write_cstr_fd(STDERR_FILENO, "\nstrata: caught ");
+    write_cstr_fd(STDERR_FILENO, signal_name_of(sig));
+    write_cstr_fd(STDERR_FILENO, " (active phase: ");
+    const char* ph = g_active_phase.load(std::memory_order_relaxed);
+    write_cstr_fd(STDERR_FILENO, ph ? ph : "unknown");
+    write_cstr_fd(STDERR_FILENO, ")\nstrata: backtrace:\n");
+    void* frames[64];
+    const int nframes = ::backtrace(frames, 64);
+    if (nframes > 0) {
+        ::backtrace_symbols_fd(frames, nframes, STDERR_FILENO);
+    }
+    write_cstr_fd(STDERR_FILENO, "strata: end backtrace\n");
+    if (sig == SIGUSR1) return;  // live inspection without terminating
+    struct sigaction sa{};
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    ::sigaction(sig, &sa, nullptr);
+    ::raise(sig);
+}
+
+static void install_signal_backtrace_handlers() {
+    struct sigaction sa{};
+    sa.sa_handler = strata_signal_backtrace_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    const int sigs[] = {SIGTERM, SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGUSR1};
+    for (int sig : sigs) {
+        ::sigaction(sig, &sa, nullptr);
+    }
+}
+#endif
 
 int main(int argc, char** argv) try {
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if !defined(_WIN32)
+    install_signal_backtrace_handlers();
+#endif
+    const Clock::time_point t_main0 = Clock::now();
+    auto startup_log = [&](const char* phase, double phase_s = -1.0) {
+        g_active_phase.store(phase, std::memory_order_relaxed);
+        const double elapsed_s = std::chrono::duration<double>(Clock::now() - t_main0).count();
+        if (phase_s >= 0.0) {
+            std::fprintf(stderr, "strata startup [+%6.2fs]: %s (%.2fs)\n", elapsed_s, phase, phase_s);
+        } else {
+            std::fprintf(stderr, "strata startup [+%6.2fs]: %s\n", elapsed_s, phase);
+        }
+        std::fflush(stderr);
+    };
+    double st_weights_s = 0.0, st_session_s = 0.0, st_tgraph_s = 0.0, st_pin_s = 0.0;
+    double st_prefill_init_s = 0.0, st_ver_init_s = 0.0;
     // `strata --version` / `-V`, `--families`, `--geometry` before any GPU is touched
     for (int i = 1; i < argc && i < 3; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
@@ -2609,10 +2689,14 @@ int main(int argc, char** argv) try {
         return 1;
     }
     strata::core::WeightTable wt;
+    startup_log("weights load begin");
+    const Clock::time_point t_wt0 = Clock::now();
     if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
+    st_weights_s = std::chrono::duration<double>(Clock::now() - t_wt0).count();
+    startup_log("weights load done", st_weights_s);
     std::fprintf(stderr,
                  "strata generate: %llu MiB of weights loaded from %s (%zu canonical tensors skipped: "
                  "served natively)\n",
@@ -3275,10 +3359,14 @@ int main(int argc, char** argv) try {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
         }
+        startup_log("session_init begin");
+        const Clock::time_point t_ss0 = Clock::now();
         if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
+        st_session_s = std::chrono::duration<double>(Clock::now() - t_ss0).count();
+        startup_log("session_init done", st_session_s);
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr,
                          "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
@@ -4803,11 +4891,15 @@ int main(int argc, char** argv) try {
     }
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
         (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {  // a split's token graph cannot span stages
+        startup_log("token graph capture begin");
+        const Clock::time_point t_tg0 = Clock::now();
         if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
                                                  tgraph, err, thits.on() ? &thits : nullptr)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        st_tgraph_s = std::chrono::duration<double>(Clock::now() - t_tg0).count();
+        startup_log("token graph capture done", st_tgraph_s);
         std::fprintf(stderr, "strata generate: token graph captured (48 layers, one launch per token)\n");
     }
 
@@ -4943,6 +5035,8 @@ int main(int argc, char** argv) try {
             const int64_t k = plan_lend(chunk);
             if (k > 0) lend_from = xcache.slots() - k;
         }
+        startup_log("pin_cache_complement begin");
+        const Clock::time_point t_pin0 = Clock::now();
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, {}, lend_from, o.resident_headroom,
                                                     o.resident_budget, &profile);
         std::string whole_err;
@@ -4963,6 +5057,8 @@ int main(int argc, char** argv) try {
             else
                 err = whole_err + "; " + err;
         }
+        st_pin_s = std::chrono::duration<double>(Clock::now() - t_pin0).count();
+        startup_log("pin_cache_complement done", st_pin_s);
         if (resident_ok) {
             if (o.adapt_every > 0 && o.adapt_swaps > 0 &&
                 !src.reserve_exchanges(std::min<int64_t>(o.adapt_swaps, 96), err)) {
@@ -5412,6 +5508,8 @@ int main(int argc, char** argv) try {
                 }
             }
         }
+        startup_log("serve prefill init begin");
+        const Clock::time_point t_pfi0 = Clock::now();
         for (;;) {
             const int r = init_prompt_paths();
             if (r == 0) break;
@@ -5464,6 +5562,8 @@ int main(int argc, char** argv) try {
                              "context, or read prompts in smaller chunks (--prefill 512)\n");
             return 1;
         }
+        st_prefill_init_s = std::chrono::duration<double>(Clock::now() - t_pfi0).count();
+        startup_log("serve prefill init done", st_prefill_init_s);
         mem_mark("the head and the prompt path");
         // #340: STRATA_SPLIT_SMALL_OWN=S (tokens): on a layer split, every stage that borrows keeps the slots for an
         // S-token chunk's buffers for the whole session (0.1.29's own buffers, carved from the tail of its cache):
@@ -5611,12 +5711,16 @@ int main(int argc, char** argv) try {
                           std::to_string(split_same ? 0 : stages[(size_t)st - 1]->dev) + ")";
             std::fprintf(stderr, "strata serve: layer split: layers %s, one hand-off per window\n", plan_s.c_str());
         }
+        startup_log("verifier+mtp init begin");
+        const Clock::time_point t_vi0 = Clock::now();
         if (use_df2) ver.set_taps(df2.tap_layers());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr, o.spec, err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
+        st_ver_init_s = std::chrono::duration<double>(Clock::now() - t_vi0).count();
+        startup_log("verifier+mtp init done", st_ver_init_s);
         if (use_df2) {
             df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
             if (!ver.tapping()) {
@@ -6168,6 +6272,14 @@ int main(int argc, char** argv) try {
                              " add --vram-reserve-mib %lld to the config's args (or lower --max-context)\n",
                              (long long)free_mib, (long long)(o.vram_reserve_mib + 512 - free_mib));
             }
+            const double st_total_s = std::chrono::duration<double>(Clock::now() - t_main0).count();
+            std::fprintf(stderr,
+                         "strata serve: startup timings: weights=%.2fs session=%.2fs token_graph=%.2fs "
+                         "pin=%.2fs prefill_init=%.2fs ver_init=%.2fs total=%.2fs\n",
+                         st_weights_s, st_session_s, st_tgraph_s, st_pin_s, st_prefill_init_s, st_ver_init_s,
+                         st_total_s);
+            std::fflush(stderr);
+            g_active_phase.store("serve_ready", std::memory_order_relaxed);
         }
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
