@@ -60,37 +60,48 @@ void xmx_gemm_tile8_kernel(sycl::nd_item<2> item, const sycl::half* __restrict__
     joint_matrix_store(sg, sub_c, ptr_c, N, layout::row_major);
 }
 
-/// 2D Systolic Tile Kernel: 16x16x16 (TM=16, TN=16, TK=16)
+/// 2D Systolic Tile Kernel: 16x16 output composed of two Xe2 8x16x16 DPAS tiles sharing B
 template <size_t TM = 16, size_t TN = 16, size_t TK = 16>
 void xmx_gemm_tile16_kernel(sycl::nd_item<2> item, const sycl::half* __restrict__ in, const sycl::half* __restrict__ w,
                             float* __restrict__ out, size_t M, size_t N, size_t K) {
+    static_assert(TM == 16 && TN == 16 && TK == 16, "xmx_gemm_tile16_kernel composes two 8x16x16 DPAS tiles");
     auto sg = item.get_sub_group();
     const size_t tile_m = item.get_group(0) * TM;
     const size_t tile_n = item.get_group(1) * TN;
 
     if (tile_m >= M || tile_n >= N) return;
 
-    joint_matrix<sycl::sub_group, float, use::accumulator, TM, TN> sub_c;
-    joint_matrix_fill(sg, sub_c, 0.0f);
+    joint_matrix<sycl::sub_group, float, use::accumulator, 8, TN> sub_c0;
+    joint_matrix<sycl::sub_group, float, use::accumulator, 8, TN> sub_c1;
+    joint_matrix_fill(sg, sub_c0, 0.0f);
+    joint_matrix_fill(sg, sub_c1, 0.0f);
 
 #pragma unroll 4
     for (size_t k = 0; k < K; k += TK) {
-        joint_matrix<sycl::sub_group, sycl::half, use::a, TM, TK, layout::row_major> sub_a;
+        joint_matrix<sycl::sub_group, sycl::half, use::a, 8, TK, layout::row_major> sub_a0;
+        joint_matrix<sycl::sub_group, sycl::half, use::a, 8, TK, layout::row_major> sub_a1;
         joint_matrix<sycl::sub_group, sycl::half, use::b, TK, TN, layout::row_major> sub_b;
 
-        auto ptr_a = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+        auto ptr_a0 = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
             in + tile_m * K + k);
+        auto ptr_a1 = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+            in + (tile_m + 8) * K + k);
         auto ptr_b = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
             w + k * N + tile_n);
 
-        joint_matrix_load(sg, sub_a, ptr_a, K);
+        joint_matrix_load(sg, sub_a0, ptr_a0, K);
+        joint_matrix_load(sg, sub_a1, ptr_a1, K);
         joint_matrix_load(sg, sub_b, ptr_b, N);
-        joint_matrix_mad(sg, sub_c, sub_a, sub_b, sub_c);
+        joint_matrix_mad(sg, sub_c0, sub_a0, sub_b, sub_c0);
+        joint_matrix_mad(sg, sub_c1, sub_a1, sub_b, sub_c1);
     }
 
-    auto ptr_c = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+    auto ptr_c0 = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
         out + tile_m * N + tile_n);
-    joint_matrix_store(sg, sub_c, ptr_c, N, layout::row_major);
+    auto ptr_c1 = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+        out + (tile_m + 8) * N + tile_n);
+    joint_matrix_store(sg, sub_c0, ptr_c0, N, layout::row_major);
+    joint_matrix_store(sg, sub_c1, ptr_c1, N, layout::row_major);
 }
 
 }  // namespace

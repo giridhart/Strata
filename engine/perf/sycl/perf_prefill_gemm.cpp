@@ -27,7 +27,7 @@ using namespace sycl::ext::oneapi::experimental::matrix;
 namespace {
 
 // Tiled XMX Prefill GEMM Kernel (Tile16: 16x16x16)
-template <size_t TM = 16, size_t TN = 16, size_t TK = 16>
+template <size_t TM = 8, size_t TN = 16, size_t TK = 16>
 void prefill_tiled_gemm_kernel(sycl::nd_item<2> item, const sycl::half* __restrict__ a,
                                const sycl::half* __restrict__ b, float* __restrict__ c, size_t M, size_t N,
                                size_t K) {
@@ -83,16 +83,16 @@ static void BM_Xe2_Prefill_GEMM(benchmark::State& state) {
 
     // Warmup
     for (int w = 0; w < 3; ++w) {
-        q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 16, (N / 16) * 16), sycl::range<2>(1, 16)),
+        q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 8, (N / 16) * 16), sycl::range<2>(1, 16)),
                        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                           prefill_tiled_gemm_kernel<16, 16, 16>(item, d_a, d_b, d_c, M, N, K);
+                           prefill_tiled_gemm_kernel<8, 16, 16>(item, d_a, d_b, d_c, M, N, K);
                        }).wait();
     }
 
     for (auto _ : state) {
-        auto ev = q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 16, (N / 16) * 16), sycl::range<2>(1, 16)),
+        auto ev = q.parallel_for(sycl::nd_range<2>(sycl::range<2>(M / 8, (N / 16) * 16), sycl::range<2>(1, 16)),
                                  [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                                     prefill_tiled_gemm_kernel<16, 16, 16>(item, d_a, d_b, d_c, M, N, K);
+                                     prefill_tiled_gemm_kernel<8, 16, 16>(item, d_a, d_b, d_c, M, N, K);
                                  });
         ev.wait();
         const auto t0 = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
