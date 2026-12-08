@@ -806,6 +806,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     const uint64_t needed_bytes = qsa_select_xmx_bytes(alloc_blocks, alloc_q);
     if (!entry.ptr || entry.cap_blocks < reach || entry.cap_q < nq || entry.bytes < needed_bytes) {
         if (entry.ptr) {
+            q_ptr->wait();  // ensure in-flight qsa_block_scores_xmx kernels finish before freeing USM scratch
             try { sycl::free(entry.ptr, *q_ptr); } catch (...) {}
             entry.ptr = nullptr;
             entry.bytes = 0;

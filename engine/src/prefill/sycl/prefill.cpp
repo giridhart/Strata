@@ -3617,7 +3617,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 gu.xq = m.Xq;
                                 gu.bounds = m.bounds_dev + j0;
                                 gu.ids = m.ids_identity;
-                                gu.total_rows = T * K;
+                                // SYCL iq_mmq stores x8[rows][cols] followed by xs[rows][cols/32] (SoA), so
+                                // total_rows MUST match the row count passed to mmq::quantize() above (rows_local,
+                                // which is < T * K whenever STRATA_PREFILL_CPU_SHARE offloads experts to CPU).
+                                gu.total_rows = rows_local;
                                 gu.max_rows = maxr;
                                 gu.dst = m.GU;
                                 gu.ld_dst = kFF2;
