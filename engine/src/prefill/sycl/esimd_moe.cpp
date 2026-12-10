@@ -1090,7 +1090,6 @@ void quantize_rows(const uint16_t* X, const Layout& lo, int K, int8_t* Xq, float
     for (int i = 0; i <= lo.n; ++i) { a.row0[i] = lo.row0[i]; a.tile0[i] = lo.tile0[i]; }
     a.nkb = K / 32;
     a.ld = K;
-    const size_t nthreads = (size_t) lo.tile0[lo.n] * a.nkb;
     const half* Xh = reinterpret_cast<const half*>(X);
     uint32_t* Xd = reinterpret_cast<uint32_t*>(Xq);
     q.submit([&](sycl::handler& h) {
@@ -1136,7 +1135,6 @@ void swiglu_quantize(const float* GU, const Layout& lo, int n_ff, int8_t* Hq, fl
     for (int i = 0; i <= lo.n; ++i) { a.row0[i] = lo.row0[i]; a.tile0[i] = lo.tile0[i]; }
     a.nkb = n_ff / 32;
     a.ld = 2 * n_ff;
-    const size_t nthreads = (size_t) lo.tile0[lo.n] * a.nkb;
     uint32_t* Hd = reinterpret_cast<uint32_t*>(Hq);
     q.submit([&](sycl::handler& h) {
         h.parallel_for<SwigluTag>(sycl::range<2>((size_t) lo.tile0[lo.n], (size_t) a.nkb), [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {

@@ -1,10 +1,12 @@
 // src/kernels/sycl/qsa_decode_attn.dp.cpp - Pure SYCL 2020 migration.
 #include <sycl/sycl.hpp>
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/sycl_doorbell.hpp"
 
+#include <algorithm>
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -19,7 +21,12 @@ inline sycl::queue& get_default_in_order_queue() {
 }
 
 constexpr int HD = 256;    // head_dim
-constexpr int G = 12;      // query heads per KV head (24 / 2)
+constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;  // query heads per KV head (12 Flash-Next, 8 q4_lite)
+static_assert(G % 4 == 0 && G <= 16,
+              "qsa_decode_attn: query heads per KV head must be 4, 8, 12 or 16 (float4 probability rows, 16-lane reduce)");
+static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
+                  G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
+              "qsa_decode_attn is compiled for core/geometry.hpp");
 constexpr int CHUNK = 64;  // cells per block
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -396,13 +403,14 @@ void attn_chunk_kernel_pre75(sycl::nd_item<3> item, const float* __restrict__ q,
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     const auto fold = [&](int c, float v) {
         const sycl::float4* w4 = reinterpret_cast<const sycl::float4*>(spt[c]);
-        const sycl::float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-        acc[0] = sycl::fma(w0.x(), v, acc[0]);   acc[1] = sycl::fma(w0.y(), v, acc[1]);
-        acc[2] = sycl::fma(w0.z(), v, acc[2]);   acc[3] = sycl::fma(w0.w(), v, acc[3]);
-        acc[4] = sycl::fma(w1.x(), v, acc[4]);   acc[5] = sycl::fma(w1.y(), v, acc[5]);
-        acc[6] = sycl::fma(w1.z(), v, acc[6]);   acc[7] = sycl::fma(w1.w(), v, acc[7]);
-        acc[8] = sycl::fma(w2.x(), v, acc[8]);   acc[9] = sycl::fma(w2.y(), v, acc[9]);
-        acc[10] = sycl::fma(w2.z(), v, acc[10]); acc[11] = sycl::fma(w2.w(), v, acc[11]);
+#pragma unroll
+        for (int q = 0; q < G / 4; ++q) {
+            const sycl::float4 w = w4[q];
+            acc[4 * q + 0] = sycl::fma(w.x(), v, acc[4 * q + 0]);
+            acc[4 * q + 1] = sycl::fma(w.y(), v, acc[4 * q + 1]);
+            acc[4 * q + 2] = sycl::fma(w.z(), v, acc[4 * q + 2]);
+            acc[4 * q + 3] = sycl::fma(w.w(), v, acc[4 * q + 3]);
+        }
     };
     int c = 0;
     for (; c + 4 <= n_here; c += 4) {
@@ -537,8 +545,16 @@ void launch_attn_chunk(sycl::queue* st, const float* q, const QsaAttnPools& pool
     });
 }
 
+// Intel spir64_gen keeps by-value kernel arguments under 2 KiB; mirror CUDA's
+// 8-slot kernel descriptor and split larger n_q calls into groups of at most 8.
+constexpr int kLegacyAttnSlots = 8;
+struct QsaAttnLegacySlots {
+    QsaAttnPools p[kLegacyAttnSlots];
+};
+static_assert(sizeof(QsaAttnLegacySlots) + 256 <= 2048, "Intel spir64_gen 2KB kernel argument limit");
+
 template <int KV_MODE, bool LANE_CELL = false>
-void launch_attn_chunk_slots(sycl::queue* st, const float* q, const QsaAttnSlotPools& pools, const int32_t* ids,
+void launch_attn_chunk_slots(sycl::queue* st, const float* q, const QsaAttnLegacySlots& pools, const int32_t* ids,
                              const int32_t* steps, int n_kv_heads, int page_size, float scale, float* part_acc, float* part_m,
                              float* part_l, int n_chunks, int cap, long long stride, int n_q) {
     sycl::range<3> global_range(n_q, n_kv_heads, (size_t)n_chunks * THREADS);
@@ -721,13 +737,34 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         std::fprintf(stderr, "qsa_decode_attn_slots: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
+    if (n_q > kLegacyAttnSlots) {
+        const size_t stride = (size_t)qsa_decode_attn_scratch_floats(cap, s);
+        for (int64_t base = 0; base < n_q; base += kLegacyAttnSlots) {
+            const int count = (int)std::min<int64_t>(kLegacyAttnSlots, n_q - base);
+            QsaAttnSlotPools sub{};
+            for (int i = 0; i < count; ++i) sub.p[i] = pools.p[base + i];
+            if (!qsa_decode_attn_slots(q + (size_t)base * s.n_head * HD, sub, ids + (size_t)base * cap,
+                                       steps + (size_t)base * kStepCount, cap, s, scratch + (size_t)base * stride,
+                                       attn + (size_t)base * s.n_head * HD, count, stream)) {
+                for (int i = 0; i < count; ++i) {
+                    const size_t row = (size_t)base + i;
+                    qsa_decode_attn_batch(q + row * s.n_head * HD, pools.p[row], ids + row * cap,
+                                          steps + row * kStepCount, cap, s, scratch + row * stride,
+                                          attn + row * s.n_head * HD, 1, stream);
+                }
+            }
+        }
+        return true;
+    }
     const int kv_mode = attn_kv_mode(pools.p[0]);
+    QsaAttnLegacySlots legacy{};
     for (int64_t z = 0; z < n_q; ++z) {
         if (!pools.p[z].page_table) {
             std::fprintf(stderr, "qsa_decode_attn_slots: missing page table\n");
             std::exit(1);
         }
         if (attn_kv_mode(pools.p[z]) != kv_mode) return false;
+        legacy.p[z] = pools.p[z];
     }
     sycl::queue* st = stream ? static_cast<sycl::queue*>(stream) : &get_default_in_order_queue();
     const bool lane_cell = lane_cell_attn(n_q, st);
@@ -739,15 +776,15 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     const float scale = 1.0f / sqrtf((float)HD);
 
     if (lane_cell) {
-        if (kv_mode == 3) launch_attn_chunk_slots<3, true>(st, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
-        else if (kv_mode == 2) launch_attn_chunk_slots<2, true>(st, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
-        else if (kv_mode == 1) launch_attn_chunk_slots<1, true>(st, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
-        else launch_attn_chunk_slots<0, true>(st, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
+        if (kv_mode == 3) launch_attn_chunk_slots<3, true>(st, q, legacy, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
+        else if (kv_mode == 2) launch_attn_chunk_slots<2, true>(st, q, legacy, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
+        else if (kv_mode == 1) launch_attn_chunk_slots<1, true>(st, q, legacy, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
+        else launch_attn_chunk_slots<0, true>(st, q, legacy, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
     } else {
-        if (kv_mode == 3) launch_attn_chunk_slots<3, false>(st, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
-        else if (kv_mode == 2) launch_attn_chunk_slots<2, false>(st, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
-        else if (kv_mode == 1) launch_attn_chunk_slots<1, false>(st, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
-        else launch_attn_chunk_slots<0, false>(st, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
+        if (kv_mode == 3) launch_attn_chunk_slots<3, false>(st, q, legacy, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
+        else if (kv_mode == 2) launch_attn_chunk_slots<2, false>(st, q, legacy, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
+        else if (kv_mode == 1) launch_attn_chunk_slots<1, false>(st, q, legacy, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
+        else launch_attn_chunk_slots<0, false>(st, q, legacy, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, (int)n_q);
     }
     launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned)s.n_head,
                  (unsigned)n_q, st);

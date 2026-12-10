@@ -3,6 +3,7 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/matrix/matrix-unified.hpp>
 #include "strata/core/emulate.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/core/sycl_arch.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -29,7 +30,11 @@ namespace syclex = sycl::ext::oneapi::experimental;
 using sycl::half;
 
 constexpr int HD = 256;           // head_dim
-constexpr int G = 12;             // query heads per KV head (+ 4 zero rows: two 8-row tiles)
+constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;  // query heads per KV head (padded to R=16)
+static_assert(G >= 1 && G <= 16, "qsa_prompt_attn: query heads per KV head must be 1..16 (two 8-row tiles)");
+static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
+                  G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
+              "qsa_prompt_attn is compiled for core/geometry.hpp");
 constexpr int R = 16;             // rows of q, p and the output
 constexpr int NG = 4;             // 64-dim groups
 constexpr int SGS = 16;           // sub-group size

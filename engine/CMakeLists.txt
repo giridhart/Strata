@@ -306,9 +306,6 @@ elseif(STRATA_ENABLE_SYCL)
                       -fsycl-device-code-split=per_kernel
                       -fsycl-max-parallel-link-jobs=${_strata_link_jobs}
                       "SHELL:${_strata_spirv_translator} --spirv-ext=+SPV_KHR_integer_dot_product")
-  if(STRATA_AOT_BMG)
-    target_compile_options(strata_sycl INTERFACE -fsycl-targets=spir64_gen)
-  endif()
   if(NOT WIN32)
     get_filename_component(_strata_sycl_lib "${CMAKE_CXX_COMPILER}" DIRECTORY)
     get_filename_component(_strata_sycl_lib "${_strata_sycl_lib}/../lib" ABSOLUTE)
