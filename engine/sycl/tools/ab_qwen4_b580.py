@@ -154,7 +154,17 @@ def make_synthetic_tokens(n_tokens: int) -> str:
     return ",".join(toks)
 
 
-def build_command(args: argparse.Namespace, tokens_file: str) -> List[str]:
+def find_expert_profile(pack_dir: str) -> str:
+    pack = Path(pack_dir)
+    for base in (pack, pack.parent):
+        for name in ("profile.bin", "profile.json", "expert_profile.bin", "expert_profile.json"):
+            cand = base / name
+            if cand.is_file():
+                return str(cand)
+    return ""
+
+
+def build_command(args: argparse.Namespace, tokens_file: str, expert_profile: str, eff_spec: int) -> List[str]:
     cmd = [
         str(args.strata),
         "--pack", str(args.pack),
@@ -164,13 +174,18 @@ def build_command(args: argparse.Namespace, tokens_file: str) -> List[str]:
         "--prefill", str(args.prefill),
         "--kv", args.kv,
         "--ple-io", args.ple_io,
-        "--spec", str(args.spec),
         "--greedy",
     ]
     if args.native:
         cmd.extend(["--native", str(args.native)])
     if args.ple_gguf:
         cmd.extend(["--ple-gguf", str(args.ple_gguf)])
+    if args.expert_cache and args.expert_cache != "0":
+        cmd.extend(["--expert-cache", str(args.expert_cache)])
+    if expert_profile:
+        cmd.extend(["--expert-profile", expert_profile])
+    if eff_spec >= 2:
+        cmd.extend(["--spec", str(eff_spec)])
     if args.stream_experts:
         cmd.append("--stream-experts")
     if args.pool_workers > 0:
@@ -309,7 +324,9 @@ def main() -> int:
     p.add_argument("--prefill", type=int, default=4096, help="Prefill chunk size (default: 4096)")
     p.add_argument("--kv", default="int8", choices=("fp16", "int8", "k8v4", "q4_0"), help="KV format (default: int8)")
     p.add_argument("--ple-io", default="ram", choices=("ram", "mmap", "direct"), help="PLE I/O mode (default: ram)")
-    p.add_argument("--spec", type=int, default=2, help="Speculative verify width (default: 2)")
+    p.add_argument("--expert-cache", default="auto", help="VRAM expert cache size or 'auto' (default: auto; '0' = off)")
+    p.add_argument("--expert-profile", default="", help="Path to expert profile (profile.bin/json; auto-detected if beside --pack)")
+    p.add_argument("--spec", type=int, default=2, help="Speculative verify width (default: 2; requires --expert-profile)")
     p.add_argument("--pool-workers", type=int, default=0, help="CPU pool workers (0 = auto)")
     p.add_argument("--no-stream-experts", dest="stream_experts", action="store_false", help="Omit --stream-experts")
     p.set_defaults(stream_experts=True)
@@ -335,8 +352,18 @@ def main() -> int:
             f.write(make_synthetic_tokens(args.prompt_tokens))
         tokens_file = tmp_tok_file
 
+    expert_profile = args.expert_profile or find_expert_profile(args.pack)
+    eff_spec = args.spec
+    if eff_spec >= 2 and (not expert_profile or args.expert_cache == "0"):
+        print(
+            "WARNING: --spec >= 2 requires --expert-profile and --expert-cache (not found under --pack); "
+            "omitting --spec for this run. Pass --expert-profile /path/to/profile.bin (or .json) to benchmark --spec.",
+            file=sys.stderr,
+        )
+        eff_spec = 0
+
     try:
-        cmd = build_command(args, tokens_file)
+        cmd = build_command(args, tokens_file, expert_profile, eff_spec)
         print(f"Command : {' '.join(cmd)}")
         print(f"Arms    : {', '.join(a.name for a in arms)}")
         print(f"Rounds  : {args.rounds} (interleaved)\n")
