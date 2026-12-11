@@ -353,18 +353,28 @@ Verifier::~Verifier() {
         chunks.clear();
     }
     if (commit_exec_) cudaGraphExecDestroy_mock(commit_exec_);
+    const bool gpu_released = released_.load();
     if (cs_) {
-        cs_->wait();
+        try {
+            if (!gpu_released || cs_->ext_oneapi_empty()) cs_->wait();
+        } catch (...) {
+        }
         delete cs_;
         cs_ = nullptr;
     }
     if (copy_) {
-        copy_->wait();
+        try {
+            if (!gpu_released || copy_->ext_oneapi_empty()) copy_->wait();
+        } catch (...) {
+        }
         delete copy_;
         copy_ = nullptr;
     }
     if (pf_cs_) {
-        try { pf_cs_->wait(); } catch (...) {}
+        try {
+            if (!gpu_released || pf_cs_->ext_oneapi_empty()) pf_cs_->wait();
+        } catch (...) {
+        }
         delete pf_cs_;
         pf_cs_ = nullptr;
     }
@@ -373,14 +383,22 @@ Verifier::~Verifier() {
         commit_done_ = nullptr;
     }
     if (arena_) {
-        sycl::free(arena_, get_default_queue());
+        try {
+            sycl::free(arena_, get_default_queue());
+        } catch (...) {
+        }
         arena_ = nullptr;
     }
     void* hosts[] = {h_tok_, h_step_, h_step_append_, h_tree_, h_pos_,  h_commit_, h_ple_,   h_out_,       h_x_,
                      h_ids_, h_w_,    h_seq_,  h_flag_,   h_ymiss_, h_flagA_,     h_plan_,
                      h_flagB_, h_plan_err_, h_nf_};
     for (void* h : hosts)
-        if (h) strata::host_free_polled(h, get_default_queue());
+        if (h) {
+            try {
+                strata::host_free_polled(h, get_default_queue());
+            } catch (...) {
+            }
+        }
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,

@@ -716,7 +716,7 @@ public:
     void set_gguf(const std::string& native) { gguf_ = native; }
     void close();
 
-    bool mapped() const { return base_ != nullptr; }
+    bool mapped() const { return base_ != nullptr || !layer_ptrs_.empty(); }
     int64_t blobs() const { return blobs_; }
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     int64_t reads() const override { return reads_; }
@@ -737,6 +737,9 @@ public:
 private:
     void* arena_ = nullptr;          ///< the PinnedArena, owned
     std::vector<const uint8_t*> dev_slice_;   ///< device alias of each registered slice (or of the whole range)
+    std::vector<uint8_t*> layer_ptrs_;        ///< per-layer allocations (USM host or fallback host RAM)
+    std::vector<uint8_t> layer_usm_;          ///< 1 if layer_ptrs_[l] is sycl::malloc_host (GPU-accessible USM)
+    std::vector<uint64_t> layer_locked_;      ///< locked_bytes for non-USM fallback layer allocations
     uint64_t slice_bytes_ = 0;
     const uint8_t* base_ = nullptr;
     int64_t blobs_ = 0;

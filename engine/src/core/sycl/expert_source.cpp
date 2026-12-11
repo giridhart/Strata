@@ -1455,53 +1455,10 @@ bool FileExpertSource::pin_cache_complement(const ExpertCache& cache, std::strin
                 return false;
             }
             if (pin) {
-                // CS-T, a RAM budget: its bytes are in profile order, hottest first, so the driver is asked to
-                // register the largest prefix it takes (from the cap down in 2 GiB steps).  Those experts can be
-                // read by the GPU over PCIe (--pcie-frac) and copied by DMA; only the rest is locked in the working
-                // set (the registered prefix is page-locked by the driver already - locking it twice made the next
-                // device allocation fail).
-                // opt-in (STRATA_PARTIAL_PIN=1): on the RTX 5070 PC the GPU's PCIe share of the misses measured no
-                // faster than the CPU computing them (7.30 / 7.44 tok/s with 24 / 16 GiB registered against 7.05-7.74
-                // unpinned at a 40 GiB budget), and registering adds startup time and driver memory pressure
-                static const bool partial_on = [] {
-                    const char* v = std::getenv("STRATA_PARTIAL_PIN");
-                    return v != nullptr && std::atoi(v) != 0;
-                }();
-                // at most STRATA_PARTIAL_PIN_GIB (default 24): registering 30 GiB of a 40 GiB arena left the driver
-                // unable to page-lock the prompt path's small buffers afterwards (RTX 5070, WDDM)
-                static const uint64_t pin_cap = [] {
-                    const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
-                    return (uint64_t)((v != nullptr && std::atof(v) > 0 ? std::atof(v) : 24.0) * 1073741824.0);
-                }();
-                if (budget_bytes > 0 && partial_on) {
-                    const uint64_t step = 2ull << 30;
-                    for (uint64_t want = std::min(bytes, pin_cap); want >= step; want = want > step ? want - step : 0) {
-                        uint64_t w = want;
-                        for (size_t i = 0; i < offsets.size(); ++i) {
-                            if (offsets[i] == kNoComplement) continue;
-                            const uint64_t b = layer_blob_bytes_[i / (size_t)n_expert_];
-                            if (offsets[i] < want && offsets[i] + b > want) {
-                                w = offsets[i];
-                                break;
-                            }
-                        }
-                        if (w == 0) break;
-                        if (0 == 0) {
-                            void* alias = (void*)arena;
-                            if (alias != nullptr) {
-                                device = (const uint8_t*)alias;
-                                partial_pin = w;
-                            }
-                            break;
-                        }
-                        if (want <= step) break;
-                    }
-                    char msg[160];
-                    std::snprintf(msg, sizeof msg, "%.2f GiB of it registered for the GPU (the hottest)",
-                                  (double)partial_pin / 1073741824.0);
-                    note += std::string("; ") + msg;
-                }
-                lock_off = partial_pin;
+                // On SYCL/Level Zero, a std::malloc() buffer cannot be mapped into GPU kernel address space
+                // (only sycl::malloc_host USM allocations above are valid device_alias() pointers for
+                // fetch_blobs_kernel). Keep device == nullptr / partial_pin == 0 and lock resident for CPU use.
+                lock_off = 0;
                 const strata::platform::LockResult lr =
                     strata::platform::lock_resident((uint8_t*)arena + lock_off, bytes - lock_off);
                 locked = lr.locked_bytes;
@@ -2348,7 +2305,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                 : (size_t)slot * (size_t)d.cache_blob));
                 } else {
                     if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < 64) {
-                        const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+                        const bool alias_ok = (P.pcie_mode == 0) || (d.src->device_alias(d.layers, e) != nullptr);
+                        const uint8_t* src = (alias_ok && d.src->pinned(d.layers, e)) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;
@@ -2911,6 +2869,178 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     return st;
 }
 
+namespace {
+
+LoadStats load_experts_gguf_layers(const std::string& gguf, const std::vector<uint8_t*>& layer_ptrs,
+                                   const strata::kernels::cpu::ExpertLayout& lay, int threads) {
+    LoadStats st;
+    st.layers = (uint64_t)lay.n_layers;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<int64_t> next{0};
+    std::atomic<bool> bad{false};
+    auto worker = [&]() {
+        struct Closer {
+            FILE* f = nullptr;
+            ~Closer() {
+                if (f != nullptr) std::fclose(f);
+            }
+        } file;
+        std::string open_name;
+        std::vector<uint8_t> buf;
+        for (;;) {
+            const int64_t l = next.fetch_add(1);
+            if (l >= lay.n_layers || bad) break;
+            const auto& fm = lay.fmt[(size_t)l];
+            const uint64_t blob = lay.bytes[(size_t)l];
+            const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+            const uint64_t at[3] = {0, fm.up_off, fm.down_off};
+            uint8_t* const ldst = layer_ptrs[(size_t)l];
+            for (int r = 0; r < 3; ++r) {
+                const std::string name = expert_gguf_file(gguf, lay, l, r);
+                if (name != open_name) {
+                    if (file.f != nullptr) std::fclose(file.f);
+                    file.f = std::fopen(name.c_str(), "rb");
+                    if (file.f == nullptr) {
+                        bad = true;
+                        return;
+                    }
+                    open_name = name;
+                }
+                FILE* const f = file.f;
+                const uint64_t src = lay.gguf_off[(size_t)(3 * l + r)];
+                const uint64_t total = per[r] * (uint64_t)lay.n_expert;
+                const uint64_t chunk = per[r] * 16;
+                buf.resize((size_t)chunk);
+                for (uint64_t done = 0; done < total; done += chunk) {
+                    const uint64_t n = std::min<uint64_t>(chunk, total - done);
+                    if (STRATA_FSEEK64(f, src + done) != 0) {
+                        bad = true;
+                        return;
+                    }
+                    if (std::fread(buf.data(), 1, (size_t)n, f) != (size_t)n) {
+                        bad = true;
+                        return;
+                    }
+                    for (uint64_t k = 0; k < n / per[r]; ++k) {
+                        const uint64_t e = done / per[r] + k;
+                        std::memcpy(ldst + e * blob + at[r], buf.data() + k * per[r], (size_t)per[r]);
+                    }
+                }
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+    if (bad) {
+        st.seconds = -1.0;
+        st.ok = false;
+        st.error = "short read or unreadable shard while reading the experts from the GGUF";
+        return st;
+    }
+    st.bytes = lay.total;
+    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return st;
+}
+
+LoadStats load_experts_ranges_layers(const std::string& path, const std::vector<uint8_t*>& layer_ptrs,
+                                     const std::vector<uint64_t>& loff, const std::vector<uint64_t>& lbytes,
+                                     int threads, uint64_t chunk) {
+    LoadStats st;
+    const uint64_t layers = (uint64_t)layer_ptrs.size();
+    st.layers = layers;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<uint64_t> next_layer{0};
+    std::atomic<uint64_t> read_ns_sum{0};
+    std::atomic<uint64_t> copy_ns_sum{0};
+    std::mutex err_mu;
+    std::string err;
+
+    auto worker = [&]() {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (f == nullptr) {
+            std::lock_guard<std::mutex> g(err_mu);
+            if (err.empty()) err = "cannot open " + path;
+            return;
+        }
+        struct Closer {
+            FILE* f;
+            ~Closer() {
+                if (f != nullptr) std::fclose(f);
+            }
+        } closer{f};
+        std::vector<uint8_t> buf((size_t)chunk);
+        uint64_t read_ns = 0, copy_ns = 0;
+        for (;;) {
+            const uint64_t l = next_layer.fetch_add(1);
+            if (l >= layers) break;
+            if (STRATA_FSEEK64(f, loff[(size_t)l]) != 0) {
+                std::lock_guard<std::mutex> g(err_mu);
+                if (err.empty()) err = "seek failed in layer " + std::to_string(l);
+                return;
+            }
+            uint64_t remaining = lbytes[(size_t)l];
+            uint64_t pos = 0;
+            uint8_t* const ldst = layer_ptrs[(size_t)l];
+            while (remaining > 0) {
+                const uint64_t n = remaining < chunk ? remaining : chunk;
+                const auto tr = std::chrono::steady_clock::now();
+                const size_t got = std::fread(buf.data(), 1, (size_t)n, f);
+                read_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - tr)
+                               .count();
+                if (got != (size_t)n) {
+                    std::lock_guard<std::mutex> g(err_mu);
+                    if (err.empty())
+                        err = "short read in layer " + std::to_string(l) + ": got " + std::to_string(got) + " of " +
+                              std::to_string(n) + " B";
+                    return;
+                }
+                const auto tc = std::chrono::steady_clock::now();
+                std::memcpy(ldst + pos, buf.data(), (size_t)n);
+                copy_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - tc)
+                               .count();
+                pos += n;
+                remaining -= n;
+            }
+        }
+        read_ns_sum.fetch_add(read_ns);
+        copy_ns_sum.fetch_add(copy_ns);
+    };
+
+    std::vector<std::thread> pool;
+    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+    if (!err.empty()) {
+        st.ok = false;
+        st.seconds = -1.0;
+        st.error = err;
+        return st;
+    }
+    uint64_t total = 0;
+    for (uint64_t b : lbytes) total += b;
+    st.bytes = total;
+    st.read_seconds = (double)read_ns_sum.load() / 1e9;
+    st.copy_seconds = (double)copy_ns_sum.load() / 1e9;
+    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return st;
+}
+
+uint8_t* alloc_aligned_host(size_t bytes) {
+#if defined(_WIN32)
+    return static_cast<uint8_t*>(std::malloc(bytes));
+#else
+    void* p = nullptr;
+    if (posix_memalign(&p, 64, bytes) != 0) return nullptr;
+    return static_cast<uint8_t*>(p);
+#endif
+}
+
+}  // namespace
+
 ArenaExpertSource::~ArenaExpertSource() { close(); }
 
 bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads,
@@ -2970,6 +3100,126 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         lbytes.push_back(lay.blob_bytes(l) * (uint64_t)n_expert);
     }
     bounds.push_back(want);
+
+    // On SYCL/Level Zero, GPU kernels (fetch_blobs_kernel in pcie_mode=2 / direct in pcie_mode=1) can ONLY
+    // dereference true USM host allocations (sycl::malloc_host). Plain mmap() + prepare_for_device_copy is
+    // DMA-only and faults the GPU if dereferenced inside a kernel. For a private arena, allocate per-layer
+    // USM host blocks (falling back to ordinary host RAM beyond the USM cap or on allocation failure) so
+    // device_alias() is always a valid GPU-accessible USM pointer and never a raw mmap() address.
+    const bool use_usm_layers = shared_arena_file.empty() && !strata::core::arena_no_register();
+    if (use_usm_layers) {
+        const int pin_env = strata::core::arena_pin_cap_gib();
+        uint64_t pin_cap = 0;
+        if (max_pinned_bytes > 0) {
+            pin_cap = max_pinned_bytes;
+        } else if (pin_env > 0) {
+            pin_cap = (uint64_t)pin_env << 30;
+        } else if (pin_env == 0) {
+            pin_cap = UINT64_MAX;
+        } else {
+            const char* pcap_env = std::getenv("STRATA_PARTIAL_PIN_GIB");
+            const double gib = (pcap_env != nullptr && std::atof(pcap_env) > 0.0) ? std::atof(pcap_env) : 24.0;
+            pin_cap = (uint64_t)(gib * 1073741824.0);
+        }
+        const char* lock_env = std::getenv("STRATA_ARENA_LOCK");
+        const bool lock_fallback = (lock_env == nullptr || std::string(lock_env) != "0");
+
+        layer_ptrs_.assign((size_t)n_layers, nullptr);
+        layer_usm_.assign((size_t)n_layers, 0);
+        layer_locked_.assign((size_t)n_layers, 0);
+
+        bool usm_ok = true;
+        uint64_t usm_bytes = 0;
+        uint64_t fallback_bytes = 0;
+        uint64_t locked_bytes = 0;
+        int64_t usm_layers = 0;
+        int64_t fallback_layers = 0;
+
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const uint64_t alloc_sz = lbytes[(size_t)l] + (uint64_t)blob;
+            uint8_t* p = nullptr;
+            if (usm_ok && usm_bytes + lbytes[(size_t)l] <= pin_cap) {
+                try {
+                    p = static_cast<uint8_t*>(sycl::malloc_host((size_t)alloc_sz, default_queue()));
+                } catch (...) {
+                    p = nullptr;
+                }
+                if (p != nullptr) {
+                    layer_ptrs_[(size_t)l] = p;
+                    layer_usm_[(size_t)l] = 1;
+                    usm_bytes += lbytes[(size_t)l];
+                    ++usm_layers;
+                    continue;
+                }
+                usm_ok = false;
+            }
+            p = alloc_aligned_host((size_t)alloc_sz);
+            if (p == nullptr) {
+                close();
+                err = "ArenaExpertSource: host allocation failed at layer " + std::to_string(l) + " (" +
+                      std::to_string(alloc_sz) + " B)";
+                return false;
+            }
+            layer_ptrs_[(size_t)l] = p;
+            layer_usm_[(size_t)l] = 0;
+            fallback_bytes += lbytes[(size_t)l];
+            ++fallback_layers;
+            if (lock_fallback) {
+                const strata::platform::LockResult lr = strata::platform::lock_resident(p, alloc_sz);
+                layer_locked_[(size_t)l] = lr.locked_bytes;
+                locked_bytes += lr.locked_bytes;
+            }
+        }
+
+        const LoadStats st = from_gguf ? load_experts_gguf_layers(gguf_, layer_ptrs_, lay, threads)
+                                       : load_experts_ranges_layers(path, layer_ptrs_, loff, lbytes, threads,
+                                                                    /*chunk=*/8u << 20);
+        if (!st.ok) {
+            close();
+            err = "ArenaExpertSource: the expert load was refused: " +
+                  (st.error.empty() ? std::string("unknown") : st.error);
+            return false;
+        }
+        if (st.bytes != want) {
+            close();
+            err = "ArenaExpertSource: the load read " + std::to_string(st.bytes) + " B of " + std::to_string(want);
+            return false;
+        }
+
+        arena_ = nullptr;
+        base_ = nullptr;
+        dev_slice_.clear();
+        slice_bytes_ = 0;
+        pinned_bytes_ = usm_bytes;
+        blobs_ = n_layers * n_expert;
+        n_expert_ = n_expert;
+        reads_ = 0;
+        char msg[256];
+        if (fallback_layers == 0) {
+            std::snprintf(msg, sizeof msg, "%.2f GiB in %lld USM host layer blocks (GPU PCIe-accessible)",
+                          (double)usm_bytes / 1073741824.0, (long long)usm_layers);
+        } else if (usm_layers > 0) {
+            std::snprintf(msg, sizeof msg,
+                          "%.2f GiB in %lld USM host layer blocks (GPU PCIe-accessible); %.2f GiB in %lld pageable "
+                          "host layer blocks (CPU-only, %.2f GiB locked)",
+                          (double)usm_bytes / 1073741824.0, (long long)usm_layers,
+                          (double)fallback_bytes / 1073741824.0, (long long)fallback_layers,
+                          (double)locked_bytes / 1073741824.0);
+        } else {
+            std::snprintf(msg, sizeof msg,
+                          "USM host allocation refused; %.2f GiB in %lld pageable host layer blocks (CPU-only, %.2f "
+                          "GiB locked)",
+                          (double)fallback_bytes / 1073741824.0, (long long)fallback_layers,
+                          (double)locked_bytes / 1073741824.0);
+        }
+        note_ = msg;
+        gib_per_s_ = st.gib_per_second();
+        load_seconds_ = st.seconds;
+        load_read_s_ = st.read_seconds;
+        load_copy_s_ = st.copy_seconds;
+        return true;
+    }
+
     PinnedArena* a = new PinnedArena(want + (uint64_t)blob, bounds, max_pinned_bytes, shared_arena_file, pack_hash);
     if (!a->valid()) {
         const std::string why = a->note;
@@ -2994,16 +3244,10 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     arena_ = a;
     base_ = a->data();
     pinned_bytes_ = a->registered_bytes;
-    // plan v0.3 P6: device aliases of the mapped registration, for the PCIe share of the misses
+    // mmap() + prepare_for_device_copy is DMA-only on SYCL/Level Zero and is NOT GPU-kernel-dereferenceable,
+    // so keep dev_slice_ empty (device_alias() returns nullptr).
     dev_slice_.clear();
     slice_bytes_ = a->slice_bytes;
-    if (a->registered_bytes > 0) {
-        std::vector<uint64_t> starts = a->slice_bytes > 0 ? a->slice_starts : std::vector<uint64_t>{0};
-        for (uint64_t off : starts) {
-            void* d = (void*)(base_ + off);
-            dev_slice_.push_back((const uint8_t*)d);
-        }
-    }
     blobs_ = n_layers * n_expert;
     n_expert_ = n_expert;
     reads_ = 0;
@@ -3019,35 +3263,65 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 }
 
 void ArenaExpertSource::close() {
+    for (size_t l = 0; l < layer_ptrs_.size(); ++l) {
+        uint8_t* p = layer_ptrs_[l];
+        if (p == nullptr) continue;
+        if (l < layer_usm_.size() && layer_usm_[l] != 0) {
+            try {
+                sycl::free(p, default_queue());
+            } catch (...) {
+            }
+        } else {
+            if (l < layer_locked_.size() && layer_locked_[l] > 0)
+                strata::platform::unlock_resident(p, layer_locked_[l]);
+            std::free(p);
+        }
+    }
+    layer_ptrs_.clear();
+    layer_usm_.clear();
+    layer_locked_.clear();
+    dev_slice_.clear();
     if (arena_ != nullptr) {
         delete (PinnedArena*)arena_;
         arena_ = nullptr;
     }
     base_ = nullptr;
+    pinned_bytes_ = 0;
     blobs_ = 0;
     n_expert_ = 0;
 }
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
-    if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
+    if (layer < 0 || expert < 0 || expert >= n_expert_) return false;
+    if (!layer_ptrs_.empty()) {
+        return (size_t)layer < layer_usm_.size() && layer_usm_[(size_t)layer] != 0;
+    }
+    if (base_ == nullptr) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
     return lay.blob_offset(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
-    if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
-    const auto& lay = strata::kernels::cpu::expert_layout();
-    if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
-    // one registration slice per layer
-    if ((size_t)layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t)layer] + (uint64_t)expert * lay.blob_bytes(layer);
+    if (layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
+    if (!layer_ptrs_.empty()) {
+        if ((size_t)layer >= layer_ptrs_.size() || (size_t)layer >= layer_usm_.size() || !layer_usm_[(size_t)layer])
+            return nullptr;
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        return layer_ptrs_[(size_t)layer] + (uint64_t)expert * lay.blob_bytes(layer);
+    }
+    return nullptr;
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
-    if (base_ == nullptr) return nullptr;
     if (layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
+    if (!layer_ptrs_.empty()) {
+        if ((size_t)layer >= layer_ptrs_.size() || layer_ptrs_[(size_t)layer] == nullptr) return nullptr;
+        ++reads_;
+        return layer_ptrs_[(size_t)layer] + (uint64_t)expert * strata::kernels::cpu::expert_layout().blob_bytes(layer);
+    }
+    if (base_ == nullptr) return nullptr;
     ++reads_;
     // Pointer arithmetic into resident memory.  No fault, no copy, no mapping - which is the entire point of
     // this class over `FileExpertSource`.

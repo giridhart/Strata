@@ -305,9 +305,16 @@ uint64_t fnv1a64(const uint8_t* p, uint64_t n, uint64_t seed) {
     return h;
 }
 
+bool arena_no_register() {
+    const char* e = std::getenv("STRATA_ARENA_PIN_GIB");
+    if (e != nullptr && *e != '\0') return std::string(e) == "none";
+    return arena_uma_no_register_flag().load(std::memory_order_relaxed);
+}
+
 int arena_pin_cap_gib() {
     const char* e = std::getenv("STRATA_ARENA_PIN_GIB");
     if (e == nullptr || *e == '\0') return -1;
+    if (std::string(e) == "none") return -1;
     if (std::string(e) == "auto") return -2;  // #243: the Windows shared-memory budget sets the sliced pin's cap
     const int v = std::atoi(e);
     return v < 0 ? -1 : v;

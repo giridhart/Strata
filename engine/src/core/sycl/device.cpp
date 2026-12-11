@@ -274,14 +274,21 @@ sycl::context get_device_context(int ordinal) {
     std::lock_guard<std::recursive_mutex> lock(g_streams_mutex);
     auto it = g_contexts.find(ordinal);
     if (it != g_contexts.end()) return it->second;
+    auto make_default_ctx = [](const sycl::device& dev) -> sycl::context {
+        try {
+            return dev.get_platform().khr_get_default_context();
+        } catch (...) {
+            return sycl::context(dev);
+        }
+    };
     auto devs = get_devices_list();
     if (ordinal >= 0 && ordinal < static_cast<int>(devs.size())) {
-        sycl::context ctx(devs[ordinal]);
+        sycl::context ctx = make_default_ctx(devs[ordinal]);
         g_contexts.emplace(ordinal, ctx);
         return ctx;
     }
     sycl::device def_dev{sycl::default_selector_v};
-    sycl::context ctx(def_dev);
+    sycl::context ctx = make_default_ctx(def_dev);
     g_contexts.emplace(ordinal, ctx);
     return ctx;
 }
