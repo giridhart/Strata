@@ -23,6 +23,7 @@ constexpr int GDN_HV = strata::core::kCompiledGeometry.ssm_v_heads;
 constexpr int GDN_C = strata::core::kCompiledGeometry.ssm_conv_channels;
 constexpr int GDN_CK = 16;                                 // Tokens per chunk (matching Xe2 SIMD16 subgroup)
 constexpr int GDN_VPK = GDN_HV / GDN_HK;                   // 3 (Flash-Next) or 2 (q4_lite) value heads per key head
+constexpr int GDN_PREP_WG = GDN_VPK * 16;                  // 48 (Flash-Next) or 32 (q4_lite) threads per prep WG
 
 inline float sigm(float x) {
     return 1.0f / (1.0f + sycl::native::exp(-x));
@@ -140,7 +141,7 @@ public:
         const int64_t t0 = (int64_t)ch * GDN_CK;
 
         // 1. Collaborative loading of K and Q tiles for the 16 tokens
-        for (int idx = tid; idx < GDN_CK * GDN_S; idx += 48) {
+        for (int idx = tid; idx < GDN_CK * GDN_S; idx += GDN_PREP_WG) {
             const int t = idx / GDN_S;
             const int d = idx % GDN_S;
             const bool valid = (t0 + t < T);
@@ -151,8 +152,8 @@ public:
         item.barrier(sycl::access::fence_space::local_space);
 
         // 2. Collaborative dot product computation for kk_slm and qk_slm
-        // 48 threads compute 256 matrix entries (only i <= t needed)
-        for (int p = tid; p < GDN_CK * GDN_CK; p += 48) {
+        // GDN_PREP_WG threads compute 256 matrix entries (only i <= t needed)
+        for (int p = tid; p < GDN_CK * GDN_CK; p += GDN_PREP_WG) {
             const int t = p / GDN_CK;
             const int i = p % GDN_CK;
             if (i <= t) {
@@ -458,8 +459,8 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
 
     // 1. Launch preparation kernel
     {
-        const auto prep_global = sycl::range<2>((size_t)n_chunks, (size_t)GDN_HK * 48);
-        const auto prep_local = sycl::range<2>(1, 48);
+        const auto prep_global = sycl::range<2>((size_t)n_chunks, (size_t)GDN_HK * GDN_PREP_WG);
+        const auto prep_local = sycl::range<2>(1, GDN_PREP_WG);
         q->submit([&](sycl::handler& cgh) {
             GdnChunkPrepFunctor functor{
                 h, gate, beta, ws.ws_T, ws.ws_P, ws.ws_gamma, ws.ws_beta, T, n_chunks,
@@ -530,8 +531,8 @@ bool gdn_chunk_step(float* state, const float* h, const float* gate, const float
 
     // 1. Launch preparation kernel
     {
-        const auto prep_global = sycl::range<2>((size_t)n_chunks, (size_t)GDN_HK * 48);
-        const auto prep_local = sycl::range<2>(1, 48);
+        const auto prep_global = sycl::range<2>((size_t)n_chunks, (size_t)GDN_HK * GDN_PREP_WG);
+        const auto prep_local = sycl::range<2>(1, GDN_PREP_WG);
         q->submit([&](sycl::handler& cgh) {
             GdnChunkPrepFunctor functor{
                 h, gate, beta, ws.ws_T, ws.ws_P, ws.ws_gamma, ws.ws_beta, T, n_chunks,
