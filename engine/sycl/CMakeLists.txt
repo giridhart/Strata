@@ -529,6 +529,11 @@ if(MSVC)
   target_link_options(strata PRIVATE "LINKER:/STACK:8388608")
 endif()
 
+# Dense prompt GEMM selector benchmark and STRATA_XMX_GEMM_TABLE generator (build on demand with --target xmx_dense_gemm_select)
+add_executable(xmx_dense_gemm_select EXCLUDE_FROM_ALL
+               ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/xmx_dense_gemm_select.cpp)
+target_link_libraries(xmx_dense_gemm_select PRIVATE strata_engine strata_prefill)
+
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)
   enable_testing()
@@ -882,6 +887,9 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(esimd_moe_mode_test ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/esimd_moe_mode_test.cpp)   # 151-b70: the default choice of the expert chain (no GPU)
   target_include_directories(esimd_moe_mode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME esimd_moe_mode_test COMMAND esimd_moe_mode_test)
+  add_executable(xmx_dense_gemm_table_test ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/xmx_dense_gemm_table_test.cpp)   # STRATA_XMX_GEMM_TABLE parser & matcher (no GPU)
+  target_link_libraries(xmx_dense_gemm_table_test PRIVATE strata_includes)
+  add_test(NAME xmx_dense_gemm_table_test COMMAND xmx_dense_gemm_table_test)
   add_executable(pipeline_auto_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/pipeline_auto_test.cpp)   # the default of --pipeline-windows (no GPU)
   target_include_directories(pipeline_auto_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME pipeline_auto_test COMMAND pipeline_auto_test)

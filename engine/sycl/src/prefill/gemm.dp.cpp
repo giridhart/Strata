@@ -828,25 +828,49 @@ uint8_t* gemm_stage(size_t need, sycl::queue& q) {
 }
 
 // One dense GEMM, Y[t][n] = alpha * sum_k X[t][k] W[n][k] + beta Y[t][n] (the column-major call Y^T = W^T X).  oneMKL where this
-// build has it (STRATA_DENSE_XMX=1 takes the engine's own XMX kernel instead, for A/B runs); without oneMKL
+// build has it (STRATA_DENSE_XMX=1 takes the engine's own XMX kernel instead, for A/B runs; STRATA_XMX_GEMM_TABLE /
+// STRATA_XMX_GEMM_MODE select per-shape or forced mkl|esimd16|esimd32|pk|jm|plain kernels); without oneMKL
 // (STRATA_SYCL_NO_ONEMKL, the Windows build) the own kernel always.
 enum class GemmDt { f16, bf16 };
 inline void gemm_run(sycl::queue& q, void* handle, GemmDt dt, const uint16_t* W, int64_t lda, const uint16_t* X, int64_t ldx,
                      float* Y, int64_t ldy, int64_t N, int64_t T, int64_t K, float alpha, float beta) {
+    const auto elem = dt == GemmDt::bf16 ? strata::prefill::xmxd::Elem::bf16 : strata::prefill::xmxd::Elem::f16;
 #ifndef STRATA_SYCL_NO_ONEMKL
     static const bool own = [] { const char* v = std::getenv("STRATA_DENSE_XMX"); return v && v[0] == '1'; }();
-    if (!own) {
+    auto run_mkl = [&]() {
         const auto lt = dt == GemmDt::bf16 ? dpct::library_data_t::real_bfloat16 : dpct::library_data_t::real_half;
         dpct::blas::gemm((dpct::blas::descriptor_ptr) handle, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
                          (int) N, (int) T, (int) K, &alpha, W, lt, (int) lda, X, lt, (int) ldx, &beta, Y,
                          dpct::library_data_t::real_float, (int) ldy, dpct::compute_type::f32);
+    };
+    if (strata::prefill::xmxd::has_dispatch_override()) {
+        const auto k = strata::prefill::xmxd::resolve_dispatch(elem, N, T, K);
+        if (k == strata::prefill::xmxd::Kernel::mkl) {
+            run_mkl();
+            return;
+        }
+        if (k == strata::prefill::xmxd::Kernel::auto_) {
+            if (!own) { run_mkl(); return; }
+            strata::prefill::xmxd::gemm_tn_kernel(q, elem, k, W, lda, X, ldx, Y, ldy, N, T, K, alpha, beta);
+            return;
+        }
+        if (strata::prefill::xmxd::kernel_eligible(q.get_device(), k, W, lda, X, ldx, Y, ldy, N, T, K)) {
+            strata::prefill::xmxd::gemm_tn_kernel(q, elem, k, W, lda, X, ldx, Y, ldy, N, T, K, alpha, beta);
+            return;
+        }
+        if (!own) { run_mkl(); return; }
+        strata::prefill::xmxd::gemm_tn_kernel(q, elem, strata::prefill::xmxd::Kernel::auto_,
+                                              W, lda, X, ldx, Y, ldy, N, T, K, alpha, beta);
+        return;
+    }
+    if (!own) {
+        run_mkl();
         return;
     }
 #else
     (void) handle;
 #endif
-    strata::prefill::xmxd::gemm_tn(q, dt == GemmDt::bf16 ? strata::prefill::xmxd::Elem::bf16 : strata::prefill::xmxd::Elem::f16,
-                                   W, lda, X, ldx, Y, ldy, N, T, K, alpha, beta);
+    strata::prefill::xmxd::gemm_tn(q, elem, W, lda, X, ldx, Y, ldy, N, T, K, alpha, beta);
 }
 inline bool staged_gemm(sycl::queue& q, void* handle, const uint16_t* W, int lda, const uint16_t* X, int ldb,
                         GemmDt dt, int64_t N, int64_t T, int64_t K, float alpha, float beta,

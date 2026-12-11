@@ -13,9 +13,25 @@
 
 #include <sycl/sycl.hpp>
 
+#include "strata/prefill/xmx_dense_gemm_table.hpp"
+
 namespace strata::prefill::xmxd {
 
-enum class Elem { f16, bf16 };
+/// True when STRATA_XMX_GEMM_TABLE or STRATA_XMX_GEMM_MODE is set to a non-empty value.
+bool has_dispatch_override();
+
+/// Resolve STRATA_XMX_GEMM_MODE (if forced) or STRATA_XMX_GEMM_TABLE for (e, N, T, K).
+/// Returns Kernel::auto_ when no override or matching table rule applies.
+Kernel resolve_dispatch(Elem e, int64_t N, int64_t T, int64_t K);
+
+/// True when `k` can legally execute this call on `dev` (arch, alignment, divisibility, 2D surface limits).
+bool kernel_eligible(const sycl::device& dev, Kernel k, const uint16_t* W, int64_t lda, const uint16_t* X, int64_t ldx,
+                     const float* Y, int64_t ldy, int64_t N, int64_t T, int64_t K);
+
+/// Execute a specific XMX/ESIMD/PK/JM/plain kernel (or Kernel::auto_ for stock dispatch).
+/// Falls back to Kernel::auto_ if an explicit kernel is ineligible for the shape or alignment.
+bool gemm_tn_kernel(sycl::queue& q, Elem e, Kernel k, const uint16_t* W, int64_t lda, const uint16_t* X, int64_t ldx,
+                    float* Y, int64_t ldy, int64_t N, int64_t T, int64_t K, float alpha, float beta);
 
 /// true: the product was enqueued on `q`. false: the shape is not one the kernels take (nothing was enqueued).
 bool gemm_tn(sycl::queue& q, Elem e, const uint16_t* W, int64_t lda, const uint16_t* X, int64_t ldx, float* Y, int64_t ldy,
