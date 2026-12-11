@@ -173,6 +173,10 @@ Add these blocks to `strata_q4.json` or `strata_fn.json` to enable the ported Co
 
 - Set `"codemode_lang"` to `"python"`, `"javascript"` (QuickJS), or `"both"` (hybrid — exposes both `run_python` and `run_javascript`).
 - In `run_python`, calling `render_interactive_plot(fig)` on a Plotly figure renders an interactive chart directly in the web chat UI.
+- **`uv` support:** `run_python` automatically detects `uv` on `PATH` and uses `uv run -q --with ...` whenever the model requests extra PyPI packages (e.g. `plotly`, `pandas`, `numpy`). If you launch `server.py` via `uv run`, child `"command": "python3"` MCP servers also inherit your `uv` venv automatically. For tools needing packages outside your main venv (such as `sympy` for `mcp_symbolic.py`), invoke `uv` directly:
+  ```json
+  "symbolic": { "command": "uv", "args": ["run", "-q", "--with", "sympy", "python", "terminal/tools/mcp_symbolic.py"] }
+  ```
 - Runtime telemetry is available at `GET http://127.0.0.1:8095/v1/runtime`.
 
 ---
@@ -196,6 +200,19 @@ env -u STRATA_VERIFY_NO_HOST \
     python3 -m serve.server --engine strata --config strata_q4.json --port 8095
 ```
 
+With `uv` (add `--with quickjs` if using `codemode_lang: "javascript"` or `"both"`):
+
+```bash
+env -u STRATA_VERIFY_NO_HOST \
+    -u STRATA_VERIFY_DEVICE_PLAN \
+    -u STRATA_XMX_GEMM_TABLE \
+    -u STRATA_XMX_GEMM_MODE \
+    -u STRATA_DENSE_XMX \
+    SYCL_CACHE_PERSISTENT=1 \
+    PYTHONPATH=terminal \
+    uv run --with quickjs python -m serve.server --engine strata --config strata_q4.json --port 8095
+```
+
 ### Launch Qwen3.8-Flash-Next
 
 ```bash
@@ -210,6 +227,8 @@ env -u STRATA_VERIFY_NO_HOST \
     PYTHONPATH=terminal \
     python3 -m serve.server --engine strata --config strata_fn.json --port 8095
 ```
+
+*(Replace `python3` with `uv run --with quickjs python` to launch under `uv`.)*
 
 Open `http://127.0.0.1:8095` in your browser once the server prints that it is ready.
 
