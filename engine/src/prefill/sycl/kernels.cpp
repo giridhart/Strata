@@ -23,6 +23,7 @@ constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;
 constexpr int64_t FFC = strata::core::kCompiledGeometry.n_ff;
 constexpr int S = strata::core::kCompiledGeometry.ssm_state_size, HK = strata::core::kCompiledGeometry.ssm_k_heads,
               HV = strata::core::kCompiledGeometry.ssm_v_heads, C = strata::core::kCompiledGeometry.ssm_conv_channels;
+constexpr int NH = strata::core::kCompiledGeometry.n_head, HD = strata::core::kCompiledGeometry.head_dim;
 
 inline float warp_sum(float v) {
     return sycl::reduce_over_group(sycl::ext::oneapi::this_work_item::get_sub_group(), v, sycl::plus<float>());
@@ -731,7 +732,7 @@ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, f
         if (sycl::isnan(v[i])) v[i] = -FLT_MAX;
     }
     float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < 10; ++rank) {
+    for (int rank = 0; rank < KU; ++rank) {
         float best = v[0];
         int ex = lane;
 #pragma unroll
@@ -753,11 +754,11 @@ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, f
             v[ex / 32] = -INFINITY;
             selected_sum += best;
         }
-        if (lane == 0) ids[t * 10 + rank] = ex;
+        if (lane == 0) ids[t * KU + rank] = ex;
         if (rank == lane) selected = best;
     }
     selected_sum = sycl::fmax(warp_sum(selected_sum), 6.103515625e-5f);
-    if (lane < 10) wout[t * 10 + lane] = selected / selected_sum;
+    if (lane < KU) wout[t * KU + lane] = selected / selected_sum;
 }
 // Strata blob: gate/up codes [1280][640 B], down codes [2560][160 B], gate/up scales [1280][40] f16, down scales
 // [2560][10] f16
@@ -840,10 +841,10 @@ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict_
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
-        const int64_t r = slot[t * 10 + k];
+    for (int k = 0; k < KU; ++k) {
+        const int64_t r = slot[t * KU + k];
         const float v = row_sd ? Dm[r * N + d] * row_sd[r] : Dm[r * N + d];
-        s = sycl::fma((float)(w[t * 10 + k]), v, s);
+        s = sycl::fma((float)(w[t * KU + k]), v, s);
     }
     bo[i] = s + shared[i] * sigm(sg[t]);
 }
@@ -858,12 +859,12 @@ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t* __restrict
     if (i >= T * (N / 4)) return;
     const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
     sycl::float4 s(0.0f, 0.0f, 0.0f, 0.0f);
-    sycl::float4 v[10];
-    float ww[10];
+    sycl::float4 v[KU];
+    float ww[KU];
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
-        ww[k] = w[t * 10 + k];
-        const int64_t r = slot[t * 10 + k];
+    for (int k = 0; k < KU; ++k) {
+        ww[k] = w[t * KU + k];
+        const int64_t r = slot[t * KU + k];
         v[k] = *reinterpret_cast<const sycl::float4*>(Dm + r * N + d);
         if (row_sd) {
             const float sd = row_sd[r];
@@ -871,7 +872,7 @@ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t* __restrict
         }
     }
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
+    for (int k = 0; k < KU; ++k) {
         s.x() = sycl::fma(ww[k], v[k].x(), s.x());
         s.y() = sycl::fma(ww[k], v[k].y(), s.y());
         s.z() = sycl::fma(ww[k], v[k].z(), s.z());
@@ -947,17 +948,17 @@ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, 
 void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t i = (int64_t)item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2);
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    q[i] = qf[t * 24 * 512 + h * 512 + d];
+    if (i >= T * NH * HD) return;
+    const int64_t t = i / (NH * HD), h = (i / HD) % NH, d = i % HD;
+    q[i] = qf[t * NH * (2 * HD) + h * (2 * HD) + d];
 }
 void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                       int64_t T) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t i = (int64_t)item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2);
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    o16[i] = hf(a[i] * (1.0f / (1.0f + sycl::native::exp(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
+    if (i >= T * NH * HD) return;
+    const int64_t t = i / (NH * HD), h = (i / HD) % NH, d = i % HD;
+    o16[i] = hf(a[i] * (1.0f / (1.0f + sycl::native::exp(-qf[t * NH * (2 * HD) + h * (2 * HD) + HD + d]))));
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
@@ -1556,7 +1557,7 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     static_cast<sycl::queue*>(stream)->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(T * 24 * 256)) * sycl::range<3>(1, 1, 256),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(T * NH * HD)) * sycl::range<3>(1, 1, 256),
                           sycl::range<3>(1, 1, 256)),
         [=](sycl::nd_item<3> /*item_ct1*/) { split_q_kernel(q_full, q, T); });
     check("split_q");
@@ -1564,7 +1565,7 @@ void split_q(const float* q_full, float* q, int64_t T, void* stream) {
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ldo) {
     (void)ldo;
     static_cast<sycl::queue*>(stream)->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(T * 24 * 256)) * sycl::range<3>(1, 1, 256),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, blocks_for(T * NH * HD)) * sycl::range<3>(1, 1, 256),
                           sycl::range<3>(1, 1, 256)),
         [=](sycl::nd_item<3> /*item_ct1*/) { gate_attn_kernel(attn, q_full, out16, T); });
     check("gate_attn");

@@ -20,6 +20,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "strata/core/geometry.hpp"
 #include "strata/core/sycl_arch.hpp"
 #include <sycl/sycl.hpp>
 #include "strata/kernels/native_moe.hpp"
@@ -33,6 +34,7 @@ namespace strata::kernels {
 namespace {
 
 constexpr int SG_SIZE = strata::sycl_arch::SUB_GROUP_SIZE;
+constexpr int KU = (int)strata::core::kCompiledGeometry.n_expert_used;
 
 inline sycl::queue& get_default_in_order_queue() {
     static sycl::queue q(sycl::property::queue::in_order{});
@@ -153,17 +155,17 @@ void combine_k10_vec4_hits(sycl::nd_item<2> item, sycl::local_accessor<int, 1> h
     const int nh = *count;
     for (int h = tid; h < nh; h += (int)item.get_local_range(1)) {
         const int r = dst[h];
-        if (r / 10 == (int)tk) {
+        if (r / KU == (int)tk) {
             auto a_mask = sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                            sycl::access::address_space::local_space>(hit_mask_acc[0]);
-            a_mask.fetch_or(1 << (r % 10));
+            a_mask.fetch_or(1 << (r % KU));
         }
     }
     sycl::group_barrier(item.get_group());
     const int mask = hit_mask_acc[0];
-    parts4 += tk * 10 * n4;
-    hits4 += tk * 10 * n4;
-    weights += tk * 10;
+    parts4 += tk * KU * n4;
+    hits4 += tk * KU * n4;
+    weights += tk * KU;
     shared4 += tk * n4;
     output4 += tk * n4;
     const int64_t c4 = int64_t(item.get_group(1)) * item.get_local_range(1) + tid;
@@ -176,7 +178,7 @@ void combine_k10_vec4_hits(sycl::nd_item<2> item, sycl::local_accessor<int, 1> h
     }
     sycl::vec<float, 4> sum = p0 * w0;
 #pragma unroll
-    for (int expert = 1; expert < 10; ++expert) {
+    for (int expert = 1; expert < KU; ++expert) {
         const float w = weights[expert];
         sycl::vec<float, 4> p = parts4[int64_t(expert) * n4 + c4];
         if ((mask >> expert) & 1) {
@@ -216,7 +218,7 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
 
 bool native_moe_combine_hits_supported(const float* parts, const float* shared, const float* output, int64_t n_embd,
                                        int64_t k, int n_tok) {
-    return k == 10 && shared != nullptr && n_tok >= 1 && n_tok <= 8 && n_embd > 0 && (n_embd & 3) == 0 &&
+    return k == KU && shared != nullptr && n_tok >= 1 && n_tok <= 8 && n_embd > 0 && (n_embd & 3) == 0 &&
            (((uintptr_t)parts | (uintptr_t)shared | (uintptr_t)output) & 15u) == 0;
 }
 
@@ -225,7 +227,7 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
                                          float* output, int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) ||
         ((uintptr_t)hits & 15u) != 0)
-        throw std::invalid_argument("native MoE combine (hits added) requires k = 10, aligned spans, 1..8 tokens");
+        throw std::invalid_argument("native MoE combine (hits added) requires k = KU, aligned spans, 1..8 tokens");
     sycl::queue* q = stream ? static_cast<sycl::queue*>(stream) : &get_default_in_order_queue();
     const int64_t n4 = n_embd >> 2;
     const size_t cols = ((size_t)n4 + 127) / 128 * 128;
