@@ -1044,9 +1044,18 @@ def settings_from(cfg: dict) -> dict:
             out["codemode"] = value
         elif key in ("codemode_lang", "codemode_language"):
             lang_val = str(value).lower()
-            if lang_val not in ("python", "javascript", "js"):
-                raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected 'python' or 'javascript'")
-            out["codemode_lang"] = "javascript" if lang_val in ("javascript", "js") else "python"
+            if lang_val not in ("python", "javascript", "js", "both", "auto", "all", "hybrid"):
+                raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected 'python', 'javascript', or 'both'")
+            if lang_val in ("javascript", "js"):
+                out["codemode_lang"] = "javascript"
+            elif lang_val in ("both", "auto", "all", "hybrid"):
+                out["codemode_lang"] = "both"
+            else:
+                out["codemode_lang"] = "python"
+        elif key == "codemode_show_vars":
+            if not isinstance(value, bool):
+                raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected a boolean")
+            out["codemode_show_vars"] = value
         elif key in ("timeout_s", "start_timeout_s"):
             if not number or value <= 0:
                 raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected a number of seconds > 0")

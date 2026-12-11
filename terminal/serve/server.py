@@ -10181,8 +10181,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                                          "the config)")
     ap.add_argument("--codemode", action="store_true",
                     help="enable Code Mode for MCP tools (synthesizes a single execution tool to reduce tokens)")
-    ap.add_argument("--codemode-lang", "--codemode-language", choices=["python", "javascript", "js"], default=None,
-                    help="execution language for Code Mode ('python' or 'javascript'; default: javascript)")
+    ap.add_argument("--codemode-lang", "--codemode-language",
+                    choices=["python", "javascript", "js", "both", "auto", "all", "hybrid"], default=None,
+                    help="execution language for Code Mode ('python', 'javascript', or 'both'; default: javascript)")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded (the engine and the vision encoder start with the first request)")
     ap.add_argument("--api-monitor", action="store_true",
                     help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
@@ -10356,7 +10357,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.codemode and hub is not None:
         hub.settings["codemode"] = True
     if getattr(a, "codemode_lang", None) and hub is not None:
-        hub.settings["codemode_lang"] = "javascript" if a.codemode_lang in ("javascript", "js") else "python"
+        if a.codemode_lang in ("javascript", "js"):
+            hub.settings["codemode_lang"] = "javascript"
+        elif a.codemode_lang in ("both", "auto", "all", "hybrid"):
+            hub.settings["codemode_lang"] = "both"
+        else:
+            hub.settings["codemode_lang"] = "python"
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
     if a.offline:

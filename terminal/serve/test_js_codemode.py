@@ -433,6 +433,15 @@ class TestCodeModeFallbackIsolation(unittest.TestCase):
         self.assertTrue(res2["ok"], res2.get("text"))
         self.assertIn("hello 2", res2["text"])
 
+    def test_settings_from_accepts_both_and_show_vars(self):
+        from serve.mcp import settings_from
+        for alias in ("both", "auto", "all", "hybrid"):
+            s = settings_from({"mcp": {"codemode": True, "codemode_lang": alias, "codemode_show_vars": True}})
+            self.assertEqual(s["codemode_lang"], "both")
+            self.assertTrue(s["codemode_show_vars"])
+        with self.assertRaises(SystemExit):
+            settings_from({"mcp": {"codemode_lang": "ruby"}})
+
 
 if __name__ == "__main__":
     unittest.main()
