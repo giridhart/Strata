@@ -156,11 +156,8 @@ Add these blocks to `strata_q4.json` or `strata_fn.json` to enable the ported Co
 
 ```json
   "mcp_servers": {
-    "math":     { "command": "uv", "args": ["run", "-q", "python", "terminal/tools/mcp_math.py"] },
-    "symbolic": { "command": "uv", "args": ["run", "-q", "--with", "sympy", "--with", "pint", "python", "terminal/tools/mcp_symbolic.py"] },
-    "logic":    { "command": "uv", "args": ["run", "-q", "--with", "z3-solver", "python", "terminal/tools/mcp_logic.py"] },
-    "linter":   { "command": "uv", "args": ["run", "-q", "python", "terminal/tools/mcp_linter.py"] },
-    "devtools": { "command": "uv", "args": ["run", "-q", "--with", "python-dateutil", "python", "terminal/tools/mcp_devtools.py"] }
+    "math":   { "command": "python3", "args": ["terminal/tools/mcp_math.py"] },
+    "linter": { "command": "python3", "args": ["terminal/tools/mcp_linter.py"] }
   },
   "mcp": {
     "codemode": true,
@@ -171,9 +168,15 @@ Add these blocks to `strata_q4.json` or `strata_fn.json` to enable the ported Co
   }
 ```
 
+- **Standalone stdio MCP servers:** `terminal/tools/mcp_math.py` and `terminal/tools/mcp_linter.py` (stdlib-only — do **not** put `mcp_symbolic.py`, `mcp_logic.py`, or `mcp_devtools.py` in `mcp_servers`).
+- **Built-in `run_python` sandbox helpers:** `mcp_symbolic.py` (`sympy` + `pint`), `mcp_logic.py` (`z3-solver`), and `mcp_devtools.py` (`python-dateutil`) are imported automatically inside `sandbox.py` whenever `run_python` runs — just install their packages into `.venv`:
+  ```bash
+  uv venv .venv --python 3.11
+  uv pip install --python .venv/bin/python -r terminal/requirements.txt \
+    quickjs sympy pint z3-solver python-dateutil plotly
+  ```
 - Set `"codemode_lang"` to `"python"`, `"javascript"` (QuickJS), or `"both"` (hybrid — exposes both `run_python` and `run_javascript`).
-- In `run_python`, calling `render_interactive_plot(fig)` on a Plotly figure renders an interactive chart directly in the web chat UI.
-- **`uv` support:** `run_python` automatically detects `uv` on `PATH` and uses `uv run -q --with ...` whenever the model requests extra PyPI packages (e.g. `plotly`, `pandas`, `numpy`). The `uv run -q --with ...` entries above install and cache each MCP tool's dependencies automatically (`mcp_symbolic` needs `sympy` + `pint`, `mcp_logic` needs `z3-solver`, `mcp_devtools` needs `python-dateutil`; `mcp_math` and `mcp_linter` are stdlib-only). If you prefer plain `"command": "python3"`, install `sympy pint z3-solver python-dateutil quickjs` into your venv once.
+- In `run_python`, calling `render_interactive_plot(fig)` on a Plotly figure renders an interactive chart directly in the web chat UI, and `run_python` automatically invokes `uv` if the model requests extra PyPI packages.
 - Runtime telemetry is available at `GET http://127.0.0.1:8095/v1/runtime`.
 
 ---
