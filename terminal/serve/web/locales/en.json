@@ -1,7 +1,10 @@
 {
   "branch.back": "Back to it",
+  "branch.feedbackTitle": "Retry of {title}",
   "branch.from": "Branched from “{title}”",
   "branch.open": "Open the original",
+  "branch.retryStarted": "Retry started in new chat",
+  "branch.retryStartedText": "The original chat is preserved in your saved chats.",
   "branch.started": "Branch started",
   "branch.startedText": "The chat you were in is unchanged, in the list on the left.",
   "branch.title": "Branch of {title}",
@@ -137,6 +140,7 @@
   "hist.editedOnly": "Answer edited",
   "hist.empty": "The answer is empty",
   "hist.emptyText": "Write something before saving.",
+  "hist.feedbackRetry": "Retrying with error feedback",
   "hist.finishFirst": "Finish what is open first",
   "hist.finishFirstText": "Save it or press Cancel.",
   "hist.hidden": {
@@ -152,6 +156,8 @@
   "hist.regenerate": "Regenerate",
   "hist.regenerateTitle": "Ask for a new answer to this question. Tools may run again.",
   "hist.replaced": "The answer was replaced",
+  "hist.retryWithFeedback": "Retry with feedback",
+  "hist.retryWithFeedbackTitle": "Retry this question with failure feedback in a clean chat, avoiding context bloat from failed attempts",
   "hist.rewind": "Rewind to here",
   "hist.rewindTitle": "Go back to this point in the chat",
   "hist.save": "Save",

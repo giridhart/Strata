@@ -1,7 +1,10 @@
 {
   "branch.back": "Voltar a ele",
+  "branch.feedbackTitle": "Nova tentativa de {title}",
   "branch.from": "Ramificado de “{title}”",
   "branch.open": "Abrir o original",
+  "branch.retryStarted": "Nova tentativa iniciada em novo chat",
+  "branch.retryStartedText": "O chat original é preservado nos seus chats salvos.",
   "branch.started": "Ramificação criada",
   "branch.startedText": "O chat em que você estava não mudou; ele está na lista à esquerda.",
   "branch.title": "Ramificação de {title}",
@@ -14,6 +17,9 @@
   "chat.deleted": "Chat excluído",
   "chat.empty": "Pergunte o que quiser",
   "chat.emptyModel": "{model} roda neste PC. Nada sai dele.",
+  "chat.finishFromThinking": "Responder a partir deste raciocínio",
+  "chat.finishFromThinkingTitle": "Escreve uma resposta com o que o modelo tinha descoberto antes de você pará-lo. Ele não pensa mais.",
+  "chat.fromStoppedThinking": "resposta a partir do raciocínio interrompido",
   "chat.image": "imagem",
   "chat.interrupted": "Interrompida",
   "chat.interruptedLower": "interrompida",
@@ -24,8 +30,14 @@
   "chat.projectionOn": "projeção ativada",
   "chat.stopped": "Parada",
   "chat.stoppedLower": "parada",
-  "chat.tokens": {"one": "{n} token", "other": "{n} tokens"},
-  "chat.toolCalls": {"one": "{n} chamada de ferramenta", "other": "{n} chamadas de ferramenta"},
+  "chat.tokens": {
+    "one": "{n} token",
+    "other": "{n} tokens"
+  },
+  "chat.toolCalls": {
+    "one": "{n} chamada de ferramenta",
+    "other": "{n} chamadas de ferramenta"
+  },
   "chat.toolLimit": "parada no limite de {n} rodadas de ferramentas (mcp.max_rounds)",
   "chat.untitled": "Novo chat",
   "chat.you": "Você",
@@ -116,15 +128,25 @@
   "hist.editAnswerTitle": "Corrija o texto da resposta. Nenhuma solicitação é enviada.",
   "hist.editLabel": "Editar a resposta",
   "hist.editNote": "O raciocínio e as chamadas de ferramenta anteriores da resposta são removidos. Nenhuma solicitação é enviada.",
-  "hist.editRemoves": {"one": "Ao salvar, a {n} mensagem seguinte fica oculta. ", "other": "Ao salvar, as {n} mensagens seguintes ficam ocultas. "},
+  "hist.editRemoves": {
+    "one": "Ao salvar, a {n} mensagem seguinte fica oculta. ",
+    "other": "Ao salvar, as {n} mensagens seguintes ficam ocultas. "
+  },
   "hist.edited": "Editada",
-  "hist.editedHidden": {"one": "Resposta editada, {n} mensagem oculta", "other": "Resposta editada, {n} mensagens ocultas"},
+  "hist.editedHidden": {
+    "one": "Resposta editada, {n} mensagem oculta",
+    "other": "Resposta editada, {n} mensagens ocultas"
+  },
   "hist.editedOnly": "Resposta editada",
   "hist.empty": "A resposta está vazia",
   "hist.emptyText": "Escreva algo antes de salvar.",
+  "hist.feedbackRetry": "Tentando novamente com feedback de erro",
   "hist.finishFirst": "Termine primeiro o que está aberto",
   "hist.finishFirstText": "Salve ou pressione Cancelar.",
-  "hist.hidden": {"one": "{n} mensagem oculta", "other": "{n} mensagens ocultas"},
+  "hist.hidden": {
+    "one": "{n} mensagem oculta",
+    "other": "{n} mensagens ocultas"
+  },
   "hist.lostText": "Este navegador guardou os nomes, não o conteúdo. Comece um novo chat e anexe-os de novo.",
   "hist.lostText2": "Este navegador guardou os nomes, não o conteúdo. Anexe-os de novo.",
   "hist.lostTitle": "É preciso anexar os arquivos de novo",
@@ -134,6 +156,8 @@
   "hist.regenerate": "Gerar de novo",
   "hist.regenerateTitle": "Pedir uma nova resposta a esta pergunta. As ferramentas podem rodar de novo.",
   "hist.replaced": "A resposta foi substituída",
+  "hist.retryWithFeedback": "Tentar com feedback",
+  "hist.retryWithFeedbackTitle": "Tentar esta pergunta novamente com feedback de falha em um chat limpo, evitando inflar o contexto com tentativas falhas",
   "hist.rewind": "Voltar até aqui",
   "hist.rewindTitle": "Voltar a este ponto do chat",
   "hist.save": "Salvar",
@@ -209,7 +233,14 @@
   "sidebar.delete": "Excluir este chat",
   "sidebar.deleteShort": "Excluir",
   "sidebar.expand": "Abrir a lista de chats",
-  "sidebar.foot": {"one": "{n} chat · guardado neste navegador", "other": "{n} chats · guardados neste navegador"},
+  "sidebar.foot": {
+    "one": "{n} chat · guardado neste navegador",
+    "other": "{n} chats · guardados neste navegador"
+  },
+  "sidebar.import": "Recuperar uma conversa salva",
+  "sidebar.importFailed": "Nada a recuperar",
+  "sidebar.importFailedText": "Este arquivo não tem mensagens de chat. Escolha um arquivo salvo com “Salvar este chat como Markdown”.",
+  "sidebar.imported": "Conversa recuperada",
   "sidebar.nameFor": "Nome deste chat",
   "sidebar.noMatch": "Nenhum chat corresponde",
   "sidebar.none": "Ainda não há chats",
@@ -238,8 +269,8 @@
   "toast.keyAbout2": "Falta a chave de API: adicione-a em Sobre > Configurações.",
   "toast.keyFrom": "É a chave com a qual o servidor foi iniciado: --api-key, STRATA_API_KEY, api_key da configuração de execução ou a chave sk-strata- que o strata launch criou ao compartilhar além deste computador.",
   "toast.keyNeeded": "Este servidor precisa de uma chave de API: adicione-a em Sobre > Configurações.",
-  "toast.requestFailed": "A solicitação falhou",
   "toast.pictureDraft": "Remova a imagem ilegível da caixa de mensagem e envie novamente.",
+  "toast.requestFailed": "A solicitação falhou",
   "tool.arguments": "Argumentos",
   "tool.beingWritten": "(sendo escrito)",
   "tool.chars": "{n} caracteres",
@@ -250,12 +281,5 @@
   "tool.running": "Em execução",
   "tool.skipped": "Não executada",
   "tool.writing": "Escrevendo",
-  "undo": "Desfazer",
-  "sidebar.import": "Recuperar uma conversa salva",
-  "sidebar.imported": "Conversa recuperada",
-  "sidebar.importFailed": "Nada a recuperar",
-  "sidebar.importFailedText": "Este arquivo não tem mensagens de chat. Escolha um arquivo salvo com “Salvar este chat como Markdown”.",
-  "chat.finishFromThinking": "Responder a partir deste raciocínio",
-  "chat.finishFromThinkingTitle": "Escreve uma resposta com o que o modelo tinha descoberto antes de você pará-lo. Ele não pensa mais.",
-  "chat.fromStoppedThinking": "resposta a partir do raciocínio interrompido"
+  "undo": "Desfazer"
 }

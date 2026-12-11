@@ -1,7 +1,10 @@
 {
   "branch.back": "元に戻る",
+  "branch.feedbackTitle": "{title} の再試行",
   "branch.from": "「{title}」から分岐",
   "branch.open": "元のチャットを開く",
+  "branch.retryStarted": "新しいチャットで再試行を開始しました",
+  "branch.retryStartedText": "元のチャットは保存済みチャットに残っています。",
   "branch.started": "分岐を作成しました",
   "branch.startedText": "元のチャットは変わらず、左の一覧にあります。",
   "branch.title": "{title} の分岐",
@@ -14,6 +17,9 @@
   "chat.deleted": "チャットを削除しました",
   "chat.empty": "なんでも聞いてください",
   "chat.emptyModel": "{model} はこの PC で動いています。外部には何も送られません。",
+  "chat.finishFromThinking": "この思考から回答する",
+  "chat.finishFromThinkingTitle": "停止する前にモデルが考えた内容から回答を書きます。これ以上は考えません。",
+  "chat.fromStoppedThinking": "停止した思考からの回答",
   "chat.image": "画像",
   "chat.interrupted": "中断しました",
   "chat.interruptedLower": "中断",
@@ -24,8 +30,12 @@
   "chat.projectionOn": "プロジェクションオン",
   "chat.stopped": "停止しました",
   "chat.stoppedLower": "停止",
-  "chat.tokens": {"other": "{n} トークン"},
-  "chat.toolCalls": {"other": "ツール呼び出し {n} 回"},
+  "chat.tokens": {
+    "other": "{n} トークン"
+  },
+  "chat.toolCalls": {
+    "other": "ツール呼び出し {n} 回"
+  },
   "chat.toolLimit": "ツールのラウンド上限 {n} 回で停止 (mcp.max_rounds)",
   "chat.untitled": "新しいチャット",
   "chat.you": "あなた",
@@ -116,15 +126,22 @@
   "hist.editAnswerTitle": "回答の文章を直します。リクエストは送られません。",
   "hist.editLabel": "回答を編集",
   "hist.editNote": "回答のこれまでの思考とツール呼び出しは削除されます。リクエストは送られません。",
-  "hist.editRemoves": {"other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"},
+  "hist.editRemoves": {
+    "other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"
+  },
   "hist.edited": "編集済み",
-  "hist.editedHidden": {"other": "回答を編集しました。{n} 件のメッセージを非表示"},
+  "hist.editedHidden": {
+    "other": "回答を編集しました。{n} 件のメッセージを非表示"
+  },
   "hist.editedOnly": "回答を編集しました",
   "hist.empty": "回答が空です",
   "hist.emptyText": "保存する前に何か入力してください。",
+  "hist.feedbackRetry": "エラーフィードバック付きで再試行中",
   "hist.finishFirst": "先に開いているものを終えてください",
   "hist.finishFirstText": "保存するか、キャンセルを押してください。",
-  "hist.hidden": {"other": "{n} 件のメッセージを非表示"},
+  "hist.hidden": {
+    "other": "{n} 件のメッセージを非表示"
+  },
   "hist.lostText": "このブラウザーには名前だけが残り、内容は残っていません。新しいチャットを始めて、もう一度添付してください。",
   "hist.lostText2": "このブラウザーには名前だけが残り、内容は残っていません。もう一度添付してください。",
   "hist.lostTitle": "添付をもう一度追加してください",
@@ -134,6 +151,8 @@
   "hist.regenerate": "再生成",
   "hist.regenerateTitle": "この質問に新しい回答を求めます。ツールがもう一度動くことがあります。",
   "hist.replaced": "回答を置き換えました",
+  "hist.retryWithFeedback": "フィードバック付きで再試行",
+  "hist.retryWithFeedbackTitle": "失敗のフィードバックを添えて新しいチャットで質問を再試行し、失敗履歴によるコンテキスト肥大化を防ぎます",
   "hist.rewind": "ここまで戻す",
   "hist.rewindTitle": "チャットのこの時点まで戻ります",
   "hist.save": "保存",
@@ -209,7 +228,13 @@
   "sidebar.delete": "このチャットを削除",
   "sidebar.deleteShort": "削除",
   "sidebar.expand": "チャット一覧を開く",
-  "sidebar.foot": {"other": "{n} 件のチャット · このブラウザーに保存"},
+  "sidebar.foot": {
+    "other": "{n} 件のチャット · このブラウザーに保存"
+  },
+  "sidebar.import": "保存したチャットを戻す",
+  "sidebar.importFailed": "戻せるものがありません",
+  "sidebar.importFailedText": "このファイルにはチャットのやり取りがありません。「このチャットを Markdown で保存」で保存したファイルを選んでください。",
+  "sidebar.imported": "チャットを戻しました",
   "sidebar.nameFor": "このチャットの名前",
   "sidebar.noMatch": "一致するチャットはありません",
   "sidebar.none": "チャットはまだありません",
@@ -238,8 +263,8 @@
   "toast.keyAbout2": "API キーが必要です。「情報」>「設定」で入力してください。",
   "toast.keyFrom": "これはサーバーを起動したときのキーです。--api-key、STRATA_API_KEY、実行設定の api_key、またはこのコンピューターの外へ共有するときに strata launch が作成した sk-strata- のキーのいずれかです。",
   "toast.keyNeeded": "このサーバーには API キーが必要です。「情報」>「設定」で入力してください。",
-  "toast.requestFailed": "リクエストに失敗しました",
   "toast.pictureDraft": "読み取れない画像をメッセージ欄から削除して、もう一度送信してください。",
+  "toast.requestFailed": "リクエストに失敗しました",
   "tool.arguments": "引数",
   "tool.beingWritten": "(書き込み中)",
   "tool.chars": "{n} 文字",
@@ -250,12 +275,5 @@
   "tool.running": "実行中",
   "tool.skipped": "未実行",
   "tool.writing": "書き込み中",
-  "undo": "元に戻す",
-  "sidebar.import": "保存したチャットを戻す",
-  "sidebar.imported": "チャットを戻しました",
-  "sidebar.importFailed": "戻せるものがありません",
-  "sidebar.importFailedText": "このファイルにはチャットのやり取りがありません。「このチャットを Markdown で保存」で保存したファイルを選んでください。",
-  "chat.finishFromThinking": "この思考から回答する",
-  "chat.finishFromThinkingTitle": "停止する前にモデルが考えた内容から回答を書きます。これ以上は考えません。",
-  "chat.fromStoppedThinking": "停止した思考からの回答"
+  "undo": "元に戻す"
 }

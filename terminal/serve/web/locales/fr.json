@@ -1,7 +1,10 @@
 {
   "branch.back": "Y retourner",
+  "branch.feedbackTitle": "Nouvel essai de {title}",
   "branch.from": "Créée à partir de « {title} »",
   "branch.open": "Ouvrir l’originale",
+  "branch.retryStarted": "Nouvel essai lancé dans un nouveau chat",
+  "branch.retryStartedText": "Le chat d’origine est conservé dans vos chats enregistrés.",
   "branch.started": "Branche créée",
   "branch.startedText": "La conversation où vous étiez reste inchangée, dans la liste à gauche.",
   "branch.title": "Branche de {title}",
@@ -14,6 +17,9 @@
   "chat.deleted": "Conversation supprimée",
   "chat.empty": "Posez n’importe quelle question",
   "chat.emptyModel": "{model} tourne sur ce PC. Rien n’en sort.",
+  "chat.finishFromThinking": "Répondre à partir de cette réflexion",
+  "chat.finishFromThinkingTitle": "Rédige une réponse à partir de ce que le modèle avait trouvé avant que vous ne l’arrêtiez. Il ne réfléchit pas davantage.",
+  "chat.fromStoppedThinking": "réponse tirée de la réflexion arrêtée",
   "chat.image": "image",
   "chat.interrupted": "Interrompue",
   "chat.interruptedLower": "interrompue",
@@ -24,7 +30,10 @@
   "chat.projectionOn": "projection activée",
   "chat.stopped": "Arrêtée",
   "chat.stoppedLower": "arrêtée",
-  "chat.tokens": {"one": "{n} token", "other": "{n} tokens"},
+  "chat.tokens": {
+    "one": "{n} token",
+    "other": "{n} tokens"
+  },
   "chat.toolCalls": {
     "one": "{n} appel d’outil",
     "other": "{n} appels d’outils"
@@ -131,6 +140,7 @@
   "hist.editedOnly": "Réponse modifiée",
   "hist.empty": "La réponse est vide",
   "hist.emptyText": "Écrivez quelque chose avant d’enregistrer.",
+  "hist.feedbackRetry": "Nouvel essai avec retour d’erreur",
   "hist.finishFirst": "Terminez d’abord ce qui est ouvert",
   "hist.finishFirstText": "Enregistrez-le ou appuyez sur Annuler.",
   "hist.hidden": {
@@ -146,6 +156,8 @@
   "hist.regenerate": "Régénérer",
   "hist.regenerateTitle": "Demander une nouvelle réponse à cette question. Les outils peuvent se relancer.",
   "hist.replaced": "La réponse a été remplacée",
+  "hist.retryWithFeedback": "Réessayer avec retour",
+  "hist.retryWithFeedbackTitle": "Réessayer cette question avec un retour sur l’échec dans un chat propre, sans encombrer le contexte d’essais ratés",
   "hist.rewind": "Revenir ici",
   "hist.rewindTitle": "Revenir à ce point de la conversation",
   "hist.save": "Enregistrer",
@@ -225,6 +237,10 @@
     "one": "{n} conversation · gardée dans ce navigateur",
     "other": "{n} conversations · gardées dans ce navigateur"
   },
+  "sidebar.import": "Récupérer une conversation enregistrée",
+  "sidebar.importFailed": "Rien à récupérer",
+  "sidebar.importFailedText": "Ce fichier ne contient aucun échange de conversation. Choisissez un fichier enregistré avec « Enregistrer cette conversation en Markdown ».",
+  "sidebar.imported": "Conversation récupérée",
   "sidebar.nameFor": "Nom de cette conversation",
   "sidebar.noMatch": "Aucune conversation ne correspond",
   "sidebar.none": "Aucune conversation pour l’instant",
@@ -253,8 +269,8 @@
   "toast.keyAbout2": "Clé API requise : ajoutez-la dans À propos > Paramètres.",
   "toast.keyFrom": "C’est la clé avec laquelle le serveur a été démarré : --api-key, STRATA_API_KEY, api_key de la configuration d’exécution, ou la clé sk-strata- créée par strata launch lors d’un partage au-delà de cet ordinateur.",
   "toast.keyNeeded": "Ce serveur a besoin d’une clé API : ajoutez-la dans À propos > Paramètres.",
-  "toast.requestFailed": "La requête a échoué",
   "toast.pictureDraft": "Retirez l'image illisible du champ de message, puis envoyez à nouveau.",
+  "toast.requestFailed": "La requête a échoué",
   "tool.arguments": "Arguments",
   "tool.beingWritten": "(en cours d’écriture)",
   "tool.chars": "{n} caractères",
@@ -265,12 +281,5 @@
   "tool.running": "En cours",
   "tool.skipped": "Non exécuté",
   "tool.writing": "Écriture",
-  "undo": "Annuler",
-  "sidebar.import": "Récupérer une conversation enregistrée",
-  "sidebar.imported": "Conversation récupérée",
-  "sidebar.importFailed": "Rien à récupérer",
-  "sidebar.importFailedText": "Ce fichier ne contient aucun échange de conversation. Choisissez un fichier enregistré avec « Enregistrer cette conversation en Markdown ».",
-  "chat.finishFromThinking": "Répondre à partir de cette réflexion",
-  "chat.finishFromThinkingTitle": "Rédige une réponse à partir de ce que le modèle avait trouvé avant que vous ne l’arrêtiez. Il ne réfléchit pas davantage.",
-  "chat.fromStoppedThinking": "réponse tirée de la réflexion arrêtée"
+  "undo": "Annuler"
 }
